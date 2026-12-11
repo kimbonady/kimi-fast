@@ -1692,6 +1692,9 @@ struct EngineInit {
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
         if (eng->l2_counts) local_d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck;
 #endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+        local_d.switch_flags |= kimi::kStartupSwitchPrefillCommOpt;
+#endif
 #if KIMI_MOE_DOWN_PIPELINED
         local_d.switch_flags |= kimi::kStartupSwitchDecodePipeline;
         if (KIMI_MOE_DOWN_PIPELINED_CHECK) local_d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck;

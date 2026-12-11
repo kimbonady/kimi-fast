@@ -110,6 +110,44 @@ int kimi_comm_v5_router_owner_merge(
     uint32_t half_rows,
     cudaStream_t stream);
 
+// Split-half [H0_own | H1_own] variants of MoE Down finalize + row/col FP32 scatter & owner reduce
+// (used by KIMI_PREFILL_COMM_OPT=1 so routed_fp8(H1) all-gather overlaps with up_proj(H0)).
+void kimi_comm_v5_prefill_row_col_scatter_send_f32_split(
+    const CommV5DevMem* mem,
+    const float* local_in,
+    uint32_t total_rows,
+    uint32_t split_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_postwht_scatter_send_split(
+    const CommV5DevMem* mem,
+    const float* accum_q14,
+    const uint32_t* sign_ok,
+    const uint32_t* sign_mask,
+    uint32_t total_rows,
+    uint32_t split_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t discard_accum,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_row_col_owner_reduce_f32_split(
+    const CommV5DevMem* mem,
+    float* owner_out_f32,
+    uint32_t total_rows,
+    uint32_t split_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

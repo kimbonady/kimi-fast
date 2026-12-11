@@ -68,5 +68,13 @@ void compact_router_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& de
                          __nv_bfloat16* down, float* gates, uint32_t* ids,
                          uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream);
 
+// Winning-only router wire ({float gate, uint32_t id} = 8 B/cand vs 12 B; zero receive sort).
+void compact_router_win_send(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                             const __nv_bfloat16* down, const CommV5RouterCand* cands,
+                             uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream);
+void compact_router_win_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                             __nv_bfloat16* down, float* gates, uint32_t* ids,
+                             uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream);
+
 }  // namespace kimi_comm_v5
 #endif

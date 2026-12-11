@@ -178,6 +178,8 @@ enum class DsaSeedPhase { local, seed, finish, reference };
 bool launch_dsa_seed_samples(const float* sorted, uint32_t rows, float* samples, cudaStream_t stream);
 bool launch_dsa_wire_width(const float* scores, const float* floor, unsigned rows, unsigned* out, cudaStream_t st);
 bool launch_dsa_seed_floor(const float* rank_samples, uint32_t rows, float* floor, cudaStream_t stream);
+bool launch_dsa_wire_samples_16(const float* sorted, uint32_t rows, float* samples, cudaStream_t stream);
+bool launch_dsa_wire_floor_16(const float* rank_samples, uint32_t rows, float* floor, cudaStream_t stream);
 #endif
 
 // 3. Complete Query-Block (B_q=64) Certified Lossless Page Pruning + TC Scoring + Exact Top-K!

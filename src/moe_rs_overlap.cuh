@@ -59,6 +59,7 @@ struct MoeRsOverlapState {
     const float*        moe_f32      = nullptr;
     float*              owner_rt     = nullptr;
     uint32_t            M            = 0u;
+    uint32_t            split_rows   = 0u;  // 0: flat [0..M); >0: split-half [0..split_rows) + [split_rows..M)
     uint32_t            my_rt_rows   = 0u;
     cudaEvent_t         ev_join      = nullptr;
     bool*               side_pending = nullptr;
@@ -92,11 +93,33 @@ struct MoeRsOverlapState {
         if (postwht) {
             // moe_f32 is dead after this pack (the owner reduce reads staging only; every later user of the
             // region writes it first), so its consumed lines are dropped from L2 instead of written back.
-            kimi_comm_v5_prefill_postwht_scatter_send(comm_mem, moe_f32, &postwht->sign_out_ok,
-                                                      postwht->sign_out_mask, M, KIMI_ROUTED_HIDDEN,
-                                                      col0, cols, 1u, slot, cst);
+            if (split_rows != 0u) {
+                kimi_comm_v5_prefill_postwht_scatter_send_split(comm_mem, moe_f32, &postwht->sign_out_ok,
+                                                                postwht->sign_out_mask, M, split_rows,
+                                                                KIMI_ROUTED_HIDDEN, col0, cols, 1u, slot, cst);
+            } else {
+                kimi_comm_v5_prefill_postwht_scatter_send(comm_mem, moe_f32, &postwht->sign_out_ok,
+                                                          postwht->sign_out_mask, M, KIMI_ROUTED_HIDDEN,
+                                                          col0, cols, 1u, slot, cst);
+            }
         } else {
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(comm_mem, moe_f32, M, KIMI_ROUTED_HIDDEN,
+            if (split_rows != 0u) {
+                kimi_comm_v5_prefill_row_col_scatter_send_f32_split(comm_mem, moe_f32, M, split_rows,
+                                                                    KIMI_ROUTED_HIDDEN, col0, cols, slot, cst);
+            } else {
+                kimi_comm_v5_prefill_row_col_scatter_send_f32(comm_mem, moe_f32, M, KIMI_ROUTED_HIDDEN,
+                                                              col0, cols, slot, cst);
+            }
+        }
+    }
+
+    void reduce_slice(uint32_t col0, uint32_t cols, uint32_t slot, cudaStream_t cst) const {
+        float* dst = my_rt_rows ? owner_rt : nullptr;
+        if (split_rows != 0u) {
+            kimi_comm_v5_prefill_row_col_owner_reduce_f32_split(comm_mem, dst, M, split_rows,
+                                                                KIMI_ROUTED_HIDDEN, col0, cols, slot, cst);
+        } else {
+            kimi_comm_v5_prefill_row_col_owner_reduce_f32(comm_mem, dst, M, KIMI_ROUTED_HIDDEN,
                                                           col0, cols, slot, cst);
         }
     }
@@ -156,24 +179,14 @@ struct MoeRsOverlapState {
             *(s->sc_live_mask) |= (1u << cur_slot);
             *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
 
-            kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-                s->comm_mem,
-                s->my_rt_rows ? s->owner_rt : nullptr,
-                s->M, KIMI_ROUTED_HIDDEN,
-                s->prev_col0, s->prev_slice_c,
-                s->prev_slot, cst);
+            s->reduce_slice(s->prev_col0, s->prev_slice_c, s->prev_slot, cst);
             *(s->sc_live_mask) = (1u << s->prev_slot) | (1u << cur_slot) |
                                  (s->has_prev2 ? (1u << s->prev2_slot) : 0u);
             *(s->ga_live_mask) = 0u;
         } else {
             // Safe fallback if all 8 slots were live at pass == 1 (shared_col_reduce filled 7 + pass 0 took 1):
             // retire prior slots via owner_reduce(pass - 1) first so >= 6 clean slots open without a barrier.
-            kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-                s->comm_mem,
-                s->my_rt_rows ? s->owner_rt : nullptr,
-                s->M, KIMI_ROUTED_HIDDEN,
-                s->prev_col0, s->prev_slice_c,
-                s->prev_slot, cst);
+            s->reduce_slice(s->prev_col0, s->prev_slice_c, s->prev_slot, cst);
             *(s->sc_live_mask) = (1u << s->prev_slot) |
                                  (s->has_prev2 ? (1u << s->prev2_slot) : 0u);
             *(s->ga_live_mask) = 0u;
@@ -211,12 +224,7 @@ struct MoeRsOverlapState {
 
     uint32_t send_gather(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc,
                          uint32_t max_owner_rows, cudaStream_t st) {
-        kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-            comm_mem,
-            my_rt_rows ? owner_rt : nullptr,
-            M, KIMI_ROUTED_HIDDEN,
-            prev_col0, prev_slice_c,
-            prev_slot, st);
+        reduce_slice(prev_col0, prev_slice_c, prev_slot, st);
         *sc_live_mask = (1u << prev_slot) |
                        (has_prev2 ? (1u << prev2_slot) : 0u);
         *ga_live_mask = 0u;
@@ -247,6 +255,61 @@ struct MoeRsOverlapState {
             comm_mem,
             routed_fp8, routed_sc,
             M, KIMI_ROUTED_HIDDEN, 0u, max_owner_rows, ag_slot, st);
+        *sc_live_mask = 0u;
+        *ga_live_mask = (1u << ag_slot);
+        *pf_slot_cur  = (ag_slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
+    }
+
+    // Split-half finish: reduce pass 3, normalize + gather H0 on `st` so up_proj(H0) starts immediately,
+    // then caller runs finish_split_h1() on `st_side` concurrently with up_proj(H0).
+    void finish_split_h0(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc,
+                         uint8_t* routed_fp8, uint8_t* routed_sc,
+                         uint32_t pp_m0, uint32_t my_h0, uint32_t max_h0, cudaStream_t st) {
+        reduce_slice(prev_col0, prev_slice_c, prev_slot, st);
+        *sc_live_mask = (1u << prev_slot) | (has_prev2 ? (1u << prev2_slot) : 0u);
+        *ga_live_mask = 0u;
+        if (my_h0 > 0u) {
+            kimi::launch_routed_norm_quant(owner_rt, norm, owner_fp8, owner_sc, nullptr, my_h0, st);
+        }
+        uint32_t ag_slot = 0u;
+        if (collect_fn(collect_ctx, *ga_live_mask, 1u, &ag_slot) == 0u) {
+            barrier_fn(barrier_ctx, st);
+            (void)collect_fn(collect_ctx, *ga_live_mask, 1u, &ag_slot);
+        }
+        kimi_comm_v5_prefill_sp_ag_mxfp8_send(
+            comm_mem, my_h0 ? owner_fp8 : nullptr, my_h0 ? owner_sc : nullptr,
+            pp_m0, KIMI_ROUTED_HIDDEN, 0u, max_h0, ag_slot, st);
+        kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
+            comm_mem, routed_fp8, routed_sc,
+            pp_m0, KIMI_ROUTED_HIDDEN, 0u, max_h0, ag_slot, st);
+        *sc_live_mask = 0u;
+        *ga_live_mask = (1u << ag_slot);
+        *pf_slot_cur  = (ag_slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
+    }
+
+    void finish_split_h1(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc,
+                         uint8_t* routed_fp8, uint8_t* routed_sc,
+                         uint32_t pp_m0, uint32_t pp_m1, uint32_t my_h0, uint32_t my_h1,
+                         uint32_t max_h1, cudaStream_t st_side) {
+        uint8_t* o_fp8 = owner_fp8 + uint64_t(my_h0) * KIMI_ROUTED_HIDDEN;
+        uint8_t* o_sc  = owner_sc  + uint64_t(my_h0) * (KIMI_ROUTED_HIDDEN / 32u);
+        if (my_h1 > 0u) {
+            kimi::launch_routed_norm_quant(owner_rt + uint64_t(my_h0) * KIMI_ROUTED_HIDDEN,
+                                           norm, o_fp8, o_sc, nullptr, my_h1, st_side);
+        }
+        uint32_t ag_slot = 0u;
+        if (collect_fn(collect_ctx, *ga_live_mask, 1u, &ag_slot) == 0u) {
+            barrier_fn(barrier_ctx, st_side);
+            (void)collect_fn(collect_ctx, *ga_live_mask, 1u, &ag_slot);
+        }
+        kimi_comm_v5_prefill_sp_ag_mxfp8_send(
+            comm_mem, my_h1 ? o_fp8 : nullptr, my_h1 ? o_sc : nullptr,
+            pp_m1, KIMI_ROUTED_HIDDEN, 0u, max_h1, ag_slot, st_side);
+        kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
+            comm_mem,
+            routed_fp8 + uint64_t(pp_m0) * KIMI_ROUTED_HIDDEN,
+            routed_sc  + uint64_t(pp_m0) * (KIMI_ROUTED_HIDDEN / 32u),
+            pp_m1, KIMI_ROUTED_HIDDEN, 0u, max_h1, ag_slot, st_side);
         *sc_live_mask = 0u;
         *ga_live_mask = (1u << ag_slot);
         *pf_slot_cur  = (ag_slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);

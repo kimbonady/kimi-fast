@@ -21,6 +21,8 @@ constexpr uint8_t dsa_check_bit = 4;
 constexpr uint8_t dsa_threshold_vote = dsa_threshold_bit | (KIMI_DSA_GLOBAL_THRESHOLD_CHECK ? dsa_check_bit : 0);
 constexpr unsigned dsa_sample_count = 8;
 constexpr unsigned dsa_group_size = 256;
+constexpr unsigned dsa_wire_sample_count = 16;
+constexpr unsigned dsa_wire_group_size = 128;
 constexpr unsigned dsa_threshold_ranks = 6;
 
 // Equal scores can still win on logical position, so include the entire tie.
@@ -37,19 +39,18 @@ inline unsigned dsa_prefix_width(const float* sorted, float floor) {
     return lo;
 }
 
-// Each endpoint in a sorted row certifies a distinct group of 256 keys at or above
-// its score. The eighth largest endpoint therefore certifies 2048 keys. Padded
-// endpoints have score -FLT_MAX, so a short causal seed row cannot inflate the count.
+template <unsigned SampleCount>
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-inline float dsa_seed_floor(const float* first_row, unsigned rank_stride) {
+inline float dsa_certified_floor_n(const float* first_row, unsigned rank_stride) {
     unsigned consumed[dsa_threshold_ranks]{};
     float floor = -FLT_MAX;
-    for (unsigned group = 0; group < dsa_sample_count; ++group) {
+    for (unsigned group = 0; group < SampleCount; ++group) {
         floor = -FLT_MAX;
         unsigned best = 0;
         for (unsigned r = 0; r < dsa_threshold_ranks; ++r) {
+            if (consumed[r] >= SampleCount) continue;
             float s = first_row[r * rank_stride + consumed[r]];
             if (s > floor) {
                 floor = s;
@@ -59,6 +60,24 @@ inline float dsa_seed_floor(const float* first_row, unsigned rank_stride) {
         ++consumed[best];
     }
     return floor;
+}
+
+// Each endpoint in a sorted row certifies a distinct group of 256 keys at or above
+// its score. The eighth largest endpoint therefore certifies 2048 keys. Padded
+// endpoints have score -FLT_MAX, so a short causal seed row cannot inflate the count.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float dsa_seed_floor(const float* first_row, unsigned rank_stride) {
+    return dsa_certified_floor_n<dsa_sample_count>(first_row, rank_stride);
+}
+
+// Finer 16 x 128 certified floor (max +128 slack vs +256) for pre-merge wire trimming.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float dsa_wire_floor(const float* first_row, unsigned rank_stride) {
+    return dsa_certified_floor_n<dsa_wire_sample_count>(first_row, rank_stride);
 }
 }  // namespace kimi_v7
 #endif

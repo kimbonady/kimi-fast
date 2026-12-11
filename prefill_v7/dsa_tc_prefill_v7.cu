@@ -1412,6 +1412,31 @@ bool launch_dsa_seed_floor(const float* samples, uint32_t rows, float* floor, cu
     return cudaGetLastError() == cudaSuccess;
 }
 
+static_assert(dsa_wire_sample_count * dsa_wire_group_size == DSA_V7_KEEP);
+
+__global__ void dsa_sample_wire16_kernel(const float* sorted, uint32_t n, float* samples) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) samples[i] = sorted[(size_t(i) + 1) * dsa_wire_group_size - 1];
+}
+
+bool launch_dsa_wire_samples_16(const float* sorted, uint32_t rows, float* samples, cudaStream_t stream) {
+    if (!sorted || !samples || !rows || rows > UINT32_MAX / dsa_wire_sample_count) return false;
+    unsigned n = rows * dsa_wire_sample_count;
+    dsa_sample_wire16_kernel<<<(n - 1) / 128 + 1, 128, 0, stream>>>(sorted, n, samples);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ void dsa_wire16_floor_kernel(const float* samples, unsigned rows, float* floor) {
+    unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows) floor[row] = dsa_wire_floor(samples + row * dsa_wire_sample_count, rows * dsa_wire_sample_count);
+}
+
+bool launch_dsa_wire_floor_16(const float* samples, uint32_t rows, float* floor, cudaStream_t stream) {
+    if (!samples || !floor || !rows || rows > UINT32_MAX / (dsa_threshold_ranks * dsa_wire_sample_count)) return false;
+    dsa_wire16_floor_kernel<<<(rows + 63) / 64, 64, 0, stream>>>(samples, rows, floor);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 #endif
 
 static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num_pages, uint32_t M,

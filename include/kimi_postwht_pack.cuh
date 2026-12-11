@@ -29,6 +29,7 @@ struct PostWhtPackArgs {
     uint32_t        slice_cols;   // multiple of 128
     uint32_t        ranks;        // >= 1
     uint32_t        discard;      // 1: drop consumed accumulator lines from L2 (accum 128 B aligned)
+    uint32_t        split_rows;   // 0: flat [0..rows); >0: split-half [0..split_rows) + [split_rows..rows)
 };
 
 __device__ __forceinline__ void postwht_owner_of_row(uint32_t row, uint32_t rows, uint32_t ranks,
@@ -42,6 +43,25 @@ __device__ __forceinline__ void postwht_owner_of_row(uint32_t row, uint32_t rows
     } else {
         owner     = rem + (row - big) / base;  // base > 0 here because row < rows
         local_row = row - big - (owner - rem) * base;
+    }
+}
+
+__device__ __forceinline__ uint32_t postwht_owner_count(uint32_t owner, uint32_t rows, uint32_t ranks) {
+    const uint32_t base = rows / ranks;
+    const uint32_t rem  = rows - base * ranks;
+    return base + ((owner < rem) ? 1u : 0u);
+}
+
+__device__ __forceinline__ void postwht_owner_of_row_split(uint32_t row, uint32_t rows, uint32_t split_rows,
+                                                           uint32_t ranks, uint32_t& owner, uint32_t& local_row) {
+    if (split_rows == 0u || split_rows >= rows) {
+        postwht_owner_of_row(row, rows, ranks, owner, local_row);
+    } else if (row < split_rows) {
+        postwht_owner_of_row(row, split_rows, ranks, owner, local_row);
+    } else {
+        uint32_t lr_b = 0u;
+        postwht_owner_of_row(row - split_rows, rows - split_rows, ranks, owner, lr_b);
+        local_row = postwht_owner_count(owner, split_rows, ranks) + lr_b;
     }
 }
 
@@ -71,7 +91,7 @@ __device__ __forceinline__ void postwht_pack_rows(const PostWhtPackArgs& a, uint
                 const uint32_t row = u / obs;
                 const uint32_t obr = u - row * obs;
                 uint32_t owner = 0u, lr = 0u;
-                postwht_owner_of_row(row, a.rows, a.ranks, owner, lr);
+                postwht_owner_of_row_split(row, a.rows, a.split_rows, a.ranks, owner, lr);
                 float4* dst = reinterpret_cast<float4*>(
                     a.dst + uint64_t(owner) * a.peer_stride +
                     (uint64_t(lr) * a.slice_cols + (obr << 7u)) * 4ull);
