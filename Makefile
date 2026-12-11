@@ -987,15 +987,21 @@ test-host-horizon-variant: | build
 POLICY_HOST_FLAGS = $(filter-out -DKIMI_POLICY_FILE=% -DKIMI_STEP_TRACE=%,$(EXTRA_CXXFLAGS)) -DKIMI_POLICY_FILE=1
 build/host/test_policy: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
-	$(CXX) $(HOST_TEST_CXXFLAGS) $(POLICY_HOST_FLAGS) $< -o $@
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) $< -o $@
 
 build/host/test_step_trace: bench/test_step_trace_host.cpp src/kimi_trace.h include/kimi_policy_switch.h | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_STEP_TRACE=1 $< -lpthread -o $@
 
+# The band-aware horizon (KIMI_HORIZON_CTX_BANDS) is tested in its own binary, whatever this build selects.
+build/host/test_policy_bands: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) -DKIMI_HORIZON_CTX_BANDS=1 $< -o $@
+
 .PHONY: test-host-policy
-test-host-policy: build/host/test_policy build/host/test_step_trace
+test-host-policy: build/host/test_policy build/host/test_policy_bands build/host/test_step_trace
 	./build/host/test_policy
+	./build/host/test_policy_bands bench/data/horizon_recorded_trees.txt
 	./build/host/test_step_trace build/host/test_step_trace.ktrace 20000
 	python3 scripts/step_trace_dump.py --check build/host/test_step_trace.ktrace --expect-steps 20000
 	python3 scripts/step_trace_dump.py build/host/test_step_trace.ktrace --limit 8 > build/host/test_step_trace.txt

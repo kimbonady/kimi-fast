@@ -143,7 +143,8 @@ headroom. A shortfall on any rank clears both bytes.
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
 thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`), and the `KIMIPL01`
 run-time policy record (`KIMI_POLICY_FILE`, decision-policy bit 31; the mismatch report names the differing knobs).
-`KIMI_STEP_TRACE` claims no bit: rank 0 only writes the trace, and no decision reads it.
+`KIMI_STEP_TRACE` claims no bit: rank 0 only writes the trace, and no decision reads it. `KIMI_HORIZON_CTX_BANDS`
+(needs `KIMI_POLICY_FILE`) claims none either: the record's `compiled` word and its band table carry it.
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 

@@ -636,8 +636,9 @@ uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_
                                           [[maybe_unused]] uint32_t kv_len) {
 #if KIMI_POLICY_FILE
     // The run-time parameters (kimi_policy.h); without a policy file they equal the constant form below.
-    spec_boost::SpecHorizonPolicy policy = policy::horizon_policy(turbo_edv, kv_len);
-    [[maybe_unused]] constexpr uint8_t band = 0xFF;
+    // With KIMI_HORIZON_CTX_BANDS and horizon.bands=1 the step's context band picks the cost table.
+    [[maybe_unused]] const uint8_t band = policy::horizon_band(turbo_edv, kv_len);
+    spec_boost::SpecHorizonPolicy policy = policy::horizon_policy(turbo_edv, band);
 #else
     spec_boost::SpecHorizonPolicy policy = turbo_edv ? spec_boost::spec_horizon_turbo_edv_policy()
                                                      : spec_boost::SpecHorizonPolicy{};
@@ -1073,6 +1074,7 @@ struct EngineInit {
 #if KIMI_POLICY_FILE
         h.policy_hash = kimi::policy::hash(kimi::policy::active().params);
         h.switches |= kimi::trace::kSwPolicyFile | (kimi::policy::active().from_file ? kimi::trace::kSwPolicyFromFile : 0u);
+        if (KIMI_HORIZON_CTX_BANDS && kimi::policy::active().params.bands.enable) h.switches |= kimi::trace::kSwHorizonBands;
 #endif
         const auto* b = reinterpret_cast<const unsigned char*>(&local_d);
         uint64_t id = 0xcbf29ce484222325ull;

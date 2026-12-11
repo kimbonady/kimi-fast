@@ -196,6 +196,30 @@ def aggregates(recs: List[dict], seq: Optional[int]) -> None:
     for p, (n, t, a, rows) in sorted(by_path.items()):
         print(f"{p:>8} {n:>8} {t:>9} {t / n:>9.3f} {a / n:>9.3f} {rows / n:>10.2f}")
 
+    # C=1 horizon by context band: rows chosen, extension past 6 rows, modelled J against the default, accepted
+    # length, and the censored share (every verified depth accepted: the step could have gone deeper).
+    hz = defaultdict(lambda: [0, 0, 0, 0.0, 0, 0, 0])  # steps, horizon rows, >6, J ratio sum, J n, accepted, censored
+    for r in steps:
+        if r["path"] not in ("narrow", "sam") or not r["horizon_rows"]:
+            continue
+        e = hz[band_of(r["kv"])]
+        e[0] += 1
+        e[1] += r["horizon_rows"]
+        e[2] += r["horizon_rows"] > 6
+        if r["j_chosen"] > 0 and r["j_default"] > 0:
+            e[3] += r["j_chosen"] / r["j_default"]
+            e[4] += 1
+        e[5] += r["n_acc"]
+        deepest = max((c["depth"] for c in r["candidates"] if c["verified"]), default=0)
+        e[6] += deepest > 0 and r["n_acc"] >= deepest
+    if hz:
+        print("\n== C=1 horizon by context band ==")
+        print(f"{'band':>6} {'steps':>7} {'rows':>6} {'>6 rows':>8} {'J/Jdef':>7} {'acc':>6} {'censored':>9}")
+        order = {name: i for i, (_, name) in enumerate(BANDS)}
+        for b, (n, rows, ext, jr, jn, acc, cen) in sorted(hz.items(), key=lambda kv: order[kv[0]]):
+            print(f"{b:>6} {n:>7} {rows / n:>6.2f} {ext / n:>8.3f} {jr / jn if jn else 0:>7.3f} {acc / n:>6.2f} "
+                  f"{cen / n:>9.3f}")
+
     # Step time: the C=1 steps (one sequence in the batch step) by path, context band and verify rows.
     cells = defaultdict(list)
     for r in steps:

@@ -6,8 +6,13 @@
 //   3. hashing: changing any single knob changes the record and the hash;
 //   4. decisions: the horizon built from the default parameters takes the same decision as the compiled policy on
 //      every case of the spec_horizon corpus (and gives its golden fingerprint), a file's cost pair acts exactly like
-//      spec_horizon_policy_for_cost, and the adaptive dynamic K level follows the constant form step by step.
-// Build: make build/host/test_policy (always with -DKIMI_POLICY_FILE=1; see the Makefile).
+//      spec_horizon_policy_for_cost, and the adaptive dynamic K level follows the constant form step by step;
+//   5. KIMI_HORIZON_CTX_BANDS (build/host/test_policy_bands): band selection; every band at the single old cost pair
+//      (and horizon.bands=0) reproduces the old decisions on the corpus and on recorded trees
+//      (bench/data/horizon_recorded_trees.txt) at their recorded context lengths; measured cells replace the linear
+//      cost; the J-only mode picks the J-maximising count under its margin rule; the default band table validates.
+// Build: make build/host/test_policy build/host/test_policy_bands (-DKIMI_POLICY_FILE=1, the second also
+// -DKIMI_HORIZON_CTX_BANDS=1; see the Makefile). Usage: test_policy [recorded-trees-file].
 #include "../src/kimi_policy.h"
 
 #include <algorithm>
@@ -97,7 +102,9 @@ void test_defaults() {
           "dynamic K scalars differ from include/kimi_decode_dynk.h");
     for (uint32_t i = 0; i < 5u; ++i)
         CHECK(int(d.dynk.breaks[i]) == decode_dynk::kBreaks[i], "dynk.break.%u", i);
-    CHECK(d.compiled == policy::kCompiledPolicyFile, "compiled switches 0x%x", d.compiled);
+    CHECK(d.compiled == (policy::kCompiledPolicyFile | (KIMI_HORIZON_CTX_BANDS ? policy::kCompiledHorizonBands : 0u)),
+          "compiled switches 0x%x", d.compiled);
+    CHECK(d.bands.enable == uint32_t(KIMI_HORIZON_CTX_BANDS) && d.bands.j_only == 0u, "band defaults");
     CHECK(policy::validate(d).empty(), "defaults fail validation: %s", policy::validate(d).c_str());
 
     CHECK(same_bytes(parse_ok(""), d), "empty file changes the record");
@@ -118,7 +125,7 @@ void test_defaults() {
     std::printf("  default record %zu bytes, hash 0x%016llx\n", sizeof(r), (unsigned long long)hd);
     if (spec_boost::spec_horizon_cost_is_default() && decode_dynk::kFixedLevel < 0) {
         // Pinned: a change of any default, of the layout or of the key set must update this value deliberately.
-        constexpr uint64_t kDefaultHash = 0x74fc579d05511115ull;
+        constexpr uint64_t kDefaultHash = KIMI_HORIZON_CTX_BANDS ? 0xbdfa53715596a221ull : 0x9c6cddf1f10348e6ull;
         CHECK(hd == kDefaultHash, "default policy hash 0x%016llx, pinned 0x%016llx",
               (unsigned long long)hd, (unsigned long long)kDefaultHash);
     }
@@ -183,6 +190,18 @@ void test_parse_errors() {
         {"dynk.hysteresis=40\n", "must increase"},
         {"dynk.break.0=5\ndynk.hysteresis=8\n", "must exceed"},
         {"wide.max_bet=32\n", "wide-copy bet section is reserved"},
+#if KIMI_HORIZON_CTX_BANDS
+        {"horizon.band_edge.1=1000\n", "must increase"},
+        {"horizon.band.3.step_ms=30\nhorizon.band.3.row_ms=7\n", "step > 5 * row"},
+        {"horizon.band.0.ms.10=90\n", "cost falls"},
+        {"horizon.band.1.ms.4=3\n", ">= 5 ms"},
+        {"horizon.extend_margin=0.9\n", "outside"},
+        {"horizon.bands=2\n", "outside"},
+#else
+        {"horizon.bands=1\n", "not built in"},
+        {"horizon.band.0.row_ms=5\n", "not built in"},
+        {"horizon.j_only=1\n", "not built in"},
+#endif
     };
     for (const auto& c : cases) {
         const std::string err = parse_err(c.text);
@@ -304,16 +323,26 @@ spec_boost::SpecHorizonPolicy constant_policy(bool turbo, bool static_buckets) {
 
 constexpr uint64_t kHorizonGoldenFingerprint = KIMI_HORIZON_CONF_FLOOR ? 0x41d1a9c7d87f6299ull : 0x68f336560c09cf19ull;
 
+#if KIMI_HORIZON_CTX_BANDS
+void test_horizon_defaults_bands_off() { policy::apply(parse_ok("horizon.bands=0\n"), true); }
+#endif
+
 void test_horizon_defaults() {
     std::printf("[TEST] policy: default parameters reproduce every compiled horizon decision\n");
+#if KIMI_HORIZON_CTX_BANDS
+    // A band build without bands (the H0 file) is the single-pair horizon.
+    test_horizon_defaults_bands_off();
+    CHECK(policy::horizon_band(false, 40000u) == 0xFF, "horizon.bands=0 still selects a band");
+#else
     policy::apply(PolicyParams{}, false);
+#endif
     const auto cases = horizon_corpus();
     uint32_t diff = 0, total = 0;
     uint64_t h = 0xcbf29ce484222325ull;
     for (const auto& c : cases) {
         for (bool turbo : {false, true}) {
             for (bool sb : {true, false}) {
-                auto p = policy::horizon_policy(turbo, 0u);
+                auto p = policy::horizon_policy(turbo, policy::horizon_band(turbo, 40000u));
                 p.static_buckets = sb;
                 const uint32_t got = spec_boost::spec_horizon_rows(c.tree, true, c.cap, p);
                 const uint32_t want = spec_boost::spec_horizon_rows(c.tree, true, c.cap, constant_policy(turbo, sb));
@@ -334,7 +363,8 @@ void test_horizon_defaults() {
     }
     // The built policies are field-for-field the compiled ones.
     for (bool turbo : {false, true}) {
-        const auto a = policy::horizon_policy(turbo, 0u), b = constant_policy(turbo, true);
+        const auto a = policy::horizon_policy(turbo, policy::horizon_band(turbo, 40000u));
+        const auto b = constant_policy(turbo, true);
         CHECK(a.step_ms == b.step_ms && a.row_ms == b.row_ms && a.exit_path_p == b.exit_path_p &&
                   a.deep_entry_p == b.deep_entry_p && a.deep_floor_p == b.deep_floor_p &&
                   a.default_rows == b.default_rows && a.low_conf_rows == b.low_conf_rows &&
@@ -344,10 +374,12 @@ void test_horizon_defaults() {
     }
 
     // A file's cost pair acts as spec_horizon_policy_for_cost of that pair (same gate scaling).
-    policy::apply(parse_ok("horizon.step_ms=84.6\nhorizon.row_ms=5.39\n"), true);
+    policy::apply(parse_ok(std::string(KIMI_HORIZON_CTX_BANDS ? "horizon.bands=0\n" : "") +
+                           "horizon.step_ms=84.6\nhorizon.row_ms=5.39\n"), true);
     diff = 0;
     for (const auto& c : cases) {
-        auto p = policy::horizon_policy(false, 0u), q = spec_boost::spec_horizon_policy_for_cost(84.6f, 5.39f);
+        auto p = policy::horizon_policy(false, policy::horizon_band(false, 40000u));
+        auto q = spec_boost::spec_horizon_policy_for_cost(84.6f, 5.39f);
         q.low_conf = 0.35f;
         q.deep_conf = 0.80f;
         diff += spec_boost::spec_horizon_rows(c.tree, true, c.cap, p) != spec_boost::spec_horizon_rows(c.tree, true, c.cap, q);
@@ -431,15 +463,177 @@ void test_dynk() {
     policy::apply(PolicyParams{}, false);
 }
 
+#if KIMI_HORIZON_CTX_BANDS
+struct Recorded {
+    uint32_t kv;
+    DSparkDraftTree tree;
+};
+
+std::vector<Recorded> load_recorded(const char* path) {
+    std::vector<Recorded> out;
+    FILE* f = std::fopen(path, "r");
+    if (!f) return out;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (line[0] == '#') continue;
+        unsigned kv = 0;
+        float p1 = 0.0f;
+        int used = 0;
+        if (std::sscanf(line, "%u %f %n", &kv, &p1, &used) < 2) continue;
+        std::vector<float> pp;
+        for (char* c = line + used; *c && *c != '\n';) {
+            char* end = nullptr;
+            pp.push_back(std::strtof(c, &end));
+            if (end == c) break;
+            c = *end == ',' ? end + 1 : end;
+        }
+        if (pp.empty() || pp.size() > 16u) continue;
+        // Confidence was not logged: one weak, the recorded root p1, one strong head per tree.
+        for (float c : {0.2f, p1 < 0.0f ? 0.6f : p1, 0.95f}) out.push_back({kv, tree_from_paths(pp, c, c, c)});
+    }
+    std::fclose(f);
+    return out;
+}
+
+// The policy-file horizon (band chosen by kv) against the compiled constant policy, over cases and caps.
+uint32_t band_vs_constant(const std::vector<HorizonCase>& cases, const std::vector<uint32_t>& kvs, uint32_t* total) {
+    uint32_t diff = 0;
+    for (const auto& c : cases) {
+        for (uint32_t kv : kvs) {
+            const bool sb = kv < 2048u;  // the engine's static buckets below KIMI_IDX_KEEP
+            const uint8_t band = policy::horizon_band(false, kv);
+            auto p = policy::horizon_policy(false, band);
+            p.static_buckets = sb;
+            diff += spec_boost::spec_horizon_rows(c.tree, true, c.cap, p) !=
+                    spec_boost::spec_horizon_rows(c.tree, true, c.cap, constant_policy(false, sb));
+            ++*total;
+        }
+    }
+    return diff;
+}
+
+void test_bands(const char* recorded_path) {
+    std::printf("[TEST] policy bands: selection, single-cost equivalence (corpus + recorded trees), cells, J-only\n");
+    // Defaults: bands on, the survey table, edges 2K / 8K / 32K; --turbo keeps its pair.
+    policy::apply(PolicyParams{}, false);
+    CHECK(policy::horizon_band(false, 0) == 0 && policy::horizon_band(false, 2047) == 0 &&
+              policy::horizon_band(false, 2048) == 1 && policy::horizon_band(false, 8191) == 1 &&
+              policy::horizon_band(false, 8192) == 2 && policy::horizon_band(false, 32768) == 3 &&
+              policy::horizon_band(false, 1u << 22) == 3 && policy::horizon_band(true, 40000) == 0xFF,
+          "band selection");
+    CHECK(policy::validate(PolicyParams{}).empty(), "default band table invalid: %s",
+          policy::validate(PolicyParams{}).c_str());
+    {
+        auto p = policy::horizon_policy(false, 3);
+        p.static_buckets = false;
+        CHECK(spec_boost::spec_horizon_step_cost(8, p) == 146.6f && spec_boost::spec_horizon_step_cost(6, p) == 124.5f &&
+                  spec_boost::spec_horizon_step_cost(7, p) == 132.5f && spec_boost::spec_horizon_step_cost(16, p) == 210.6f,
+              "band 3 costs %.4g %.4g %.4g", double(spec_boost::spec_horizon_step_cost(6, p)),
+              double(spec_boost::spec_horizon_step_cost(7, p)), double(spec_boost::spec_horizon_step_cost(8, p)));
+        auto q = policy::horizon_policy(false, 0);
+        CHECK(spec_boost::spec_horizon_step_cost(7, q) == 95.1f && spec_boost::spec_horizon_step_cost(5, q) == 83.96f,
+              "band 0 on static buckets: 7 rows launch the measured 8-row cell");
+    }
+
+    // Every band at the old pair, no cells: the old decisions at every context length.
+    std::string same = "horizon.bands=1\n";
+    for (int b = 0; b < 4; ++b) {
+        same += "horizon.band." + std::to_string(b) + ".step_ms=94.6\nhorizon.band." + std::to_string(b) +
+                ".row_ms=7.0\n";
+        for (int r = 8; r <= 16; ++r) same += "horizon.band." + std::to_string(b) + ".ms." + std::to_string(r) + "=0\n";
+    }
+    policy::apply(parse_ok(same), true);
+    const auto cases = horizon_corpus();
+    const std::vector<uint32_t> kvs = {0u, 1000u, 2047u, 2048u, 5000u, 8192u, 20000u, 32768u, 100000u};
+    uint32_t total = 0;
+    uint32_t diff = band_vs_constant(cases, kvs, &total);
+    CHECK(diff == 0u, "corpus: %u of %u band decisions differ from the old single cost", diff, total);
+    const auto recorded = load_recorded(recorded_path);
+    CHECK(recorded.size() >= 2000u, "recorded trees: %zu loaded from %s", recorded.size(), recorded_path);
+    uint32_t rdiff = 0, rtotal = 0;
+    for (const auto& r : recorded) {
+        for (uint32_t cap : {16u, 12u, 8u, 4u}) {
+            const bool sb = r.kv < 2048u;
+            auto p = policy::horizon_policy(false, policy::horizon_band(false, r.kv));
+            p.static_buckets = sb;
+            rdiff += spec_boost::spec_horizon_rows(r.tree, true, cap, p) !=
+                     spec_boost::spec_horizon_rows(r.tree, true, cap, constant_policy(false, sb));
+            ++rtotal;
+        }
+    }
+    CHECK(rdiff == 0u, "recorded: %u of %u band decisions differ from the old single cost", rdiff, rtotal);
+    std::printf("  single-cost bands: %u corpus and %u recorded decisions identical\n", total, rtotal);
+
+    // The survey table changes decisions (it prices rows lower relative to the step than 7.0 / 94.6 in every band).
+    policy::apply(PolicyParams{}, false);
+    uint32_t t2 = 0;
+    const uint32_t moved = band_vs_constant(cases, kvs, &t2);
+    CHECK(moved > 0u, "the default band table never changes a decision");
+    std::printf("  default band table: %u of %u corpus decisions differ from the single cost\n", moved, t2);
+
+    // The example files of docs/policy parse, and H0 / H1 are what they say.
+    const auto load = [](const char* name) {
+        PolicyParams p{};
+        std::string err;
+        const std::string path = std::string("docs/policy/") + name;
+        CHECK(policy::load_file(path.c_str(), p, &err), "%s: %s", path.c_str(), err.c_str());
+        return p;
+    };
+    CHECK(load("h0-single-cost.kv").bands.enable == 0u, "h0 keeps bands on");
+    CHECK(same_bytes(load("h1-bands-fit.kv"), PolicyParams{}), "h1-bands-fit.kv is not the band build's default");
+    const PolicyParams h1s = load("h1s-long-row12.kv");
+    CHECK(h1s.bands.row_ms[3] == 12.0f && h1s.bands.ms[3][7] == 0.0f && h1s.bands.ms[0][8] == 0.0f, "h1s values");
+    const PolicyParams h2 = load("h2-j-only.kv");
+    CHECK(h2.bands.j_only == 1u && h2.horizon.max_rows == 16u, "h2 values");
+
+    // J-only: the chosen count maximises J at or below default_rows, and an extension needs the margin.
+    policy::apply(parse_ok("horizon.j_only=1\nhorizon.max_rows=16\n"), true);
+    uint32_t bad = 0, ext = 0, n = 0;
+    for (const auto& c : cases) {
+        for (uint32_t kv : {1000u, 40000u}) {
+            auto p = policy::horizon_policy(false, policy::horizon_band(false, kv));
+            p.static_buckets = kv < 2048u;
+            const uint32_t m = spec_boost::spec_horizon_rows(c.tree, true, c.cap, p);
+            const uint32_t cap = std::min({c.cap, c.tree.num_nodes, 16u});
+            if (m < 1u || m > c.cap || (cap >= 3u && m < 3u)) ++bad;
+            float tok = 1.0f, best = 0.0f;
+            std::vector<float> jv(cap + 1u, 0.0f);
+            for (uint32_t k = 1; k <= cap; ++k) {
+                if (k > 1) tok += c.tree.path_prob[k - 1];
+                jv[k] = tok / spec_boost::spec_horizon_step_cost(k, p);
+                if (k >= std::min(3u, cap) && k <= 6u) best = std::max(best, jv[k]);
+            }
+            if (cap >= 1u && m <= cap) {
+                if (m <= 6u && jv[m] < best) ++bad;
+                if (m > 6u) {
+                    ++ext;
+                    if (!(jv[m] > 1.02f * best)) ++bad;
+                }
+            }
+            ++n;
+        }
+    }
+    CHECK(bad == 0u, "%u of %u J-only decisions break the J / margin rule", bad, n);
+    CHECK(ext > 100u, "J-only extended past 6 rows only %u times", ext);
+    std::printf("  J-only: %u of %u decisions verify more than 6 rows\n", ext, n);
+    policy::apply(PolicyParams{}, false);
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const char* recorded = argc > 1 ? argv[1] : "bench/data/horizon_recorded_trees.txt";
+    (void)recorded;
     test_defaults();
     test_parse_values();
     test_parse_errors();
     test_hash_and_diff();
     test_horizon_defaults();
     test_dynk();
+#if KIMI_HORIZON_CTX_BANDS
+    test_bands(recorded);
+#endif
     if (g_fail) {
         std::printf("[FAIL] test_policy_host: %d check(s) failed\n", g_fail);
         return 1;
