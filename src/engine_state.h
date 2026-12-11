@@ -939,8 +939,10 @@ struct KimiEngine {
     static constexpr float spec_dyn_m8_conf = 0.80f;
     // C=1 adaptive verify horizon (spec_boost_v7/spec_horizon.hpp); never exceeds row_cap. turbo_edv (edv_max_u > 0,
     // --turbo only) prices rows with the Foveated-EDV cost profile; false keeps the default policy unchanged.
+    // kv_len (the step's context) selects the cost band with KIMI_HORIZON_CTX_BANDS; unused otherwise.
     static uint32_t choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
-                                         uint32_t row_cap, bool static_buckets = true, bool turbo_edv = false);
+                                         uint32_t row_cap, bool static_buckets = true, bool turbo_edv = false,
+                                         uint32_t kv_len = 0u);
     uint32_t conc_pf_chunk        = 2048u;  // Page-aligned, bounded by pf_v7_chunk_m and 2048 rows
     static constexpr uint32_t conc_pf_min_rem = 128u;
     static constexpr uint32_t conc_pf_dec_burst = 4u;

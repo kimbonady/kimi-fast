@@ -75,6 +75,14 @@ fn run() -> Result<(), String> {
             );
         }
     }
+    if let Some(path) = &args.policy_file {
+        // Safety: invoked once on the main thread before any worker threads spawn.
+        unsafe { std::env::set_var("KIMI_FAST_POLICY", path) };
+    }
+    if let Some(path) = &args.step_trace {
+        // Safety: invoked once on the main thread before any worker threads spawn.
+        unsafe { std::env::set_var("KIMI_FAST_TRACE", path) };
+    }
     let use_dspark =
         args.draft.is_some() || std::env::var("KIMI_FAST_DSPARK").is_ok_and(|v| !v.is_empty());
 

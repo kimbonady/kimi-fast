@@ -141,7 +141,9 @@ digest exchange. On these boots the final readiness vote includes a second byte 
 headroom. A shortfall on any rank clears both bytes.
 
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
-thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
+thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`), and the `KIMIPL01`
+run-time policy record (`KIMI_POLICY_FILE`, decision-policy bit 31; the mismatch report names the differing knobs).
+`KIMI_STEP_TRACE` claims no bit: rank 0 only writes the trace, and no decision reads it.
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
@@ -186,7 +188,7 @@ back from `v1.6.0` claims a policy bit.
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
-| 31 | free |
+| 31 | `KIMI_POLICY_FILE` (`work/o-policy`): the decision constants come from the run-time policy record, which every rank exchanges after the digest ([policy-and-trace.md](policy-and-trace.md)); later run-time knobs go into that record, not into new bits |
 
 ## Other shared tables
 

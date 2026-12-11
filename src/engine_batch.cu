@@ -9,6 +9,10 @@
 #if KIMI_BATCH_DRAFT_TRIM
 #include "../dspark_tree/batch_draft_trim.h"
 #endif
+#include "../include/kimi_policy_switch.h"
+#if KIMI_STEP_TRACE
+#include "kimi_trace.h"
+#endif
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -6542,7 +6546,36 @@ struct BatchStep {
         if (total_obs > 0u) dspark_tree_step_irls(engine.dspark_ctx);
     }
 
+#if KIMI_STEP_TRACE
+    // Rank-0 step trace (kimi_trace.h): each decoding sequence's verified tree, accepted drafts and SAM rows; the
+    // API layer writes them with the step's committed tokens.
+    void trace_batched_trees(const BatchCommit& result) {
+        auto& s = kimi::trace::state();
+        for (uint32_t si = 0u; si < S; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            if (sid >= kimi::trace::kMaxSeqs || batch.seqs[si].is_prefill != 0u || copy_count[sid] != 0u ||
+                seq_tree_idx[sid] < 0) {
+                continue;
+            }
+            const auto& tree = batch_trees[seq_tree_idx[sid]];
+            auto& c = s.batched[sid];
+            c = kimi::trace::Capture{};
+            c.valid = true;
+            c.seq = sid;
+            c.path = kimi::trace::kPathBatched;
+            c.rows = uint8_t(batch.seqs[si].row_count);
+            c.n_acc = uint8_t(result.seq_acc_draft[si]);
+            c.sam_mask = seq_sam_mask[sid];
+            kimi::trace::capture_tree(c, tree, tree.num_nodes);
+            s.batched_stamp[sid] = s.step + 1u;
+        }
+    }
+#endif
+
     int32_t publish_results(const BatchCommit& result) {
+#if KIMI_STEP_TRACE
+        if (kimi::trace::active()) trace_batched_trees(result);
+#endif
 #if KIMI_TURBO_DECODE_DYNK
         for (uint32_t si = 0; si < S; ++si) {
             if (dynk_armed[si]) engine.commit_dynk(engine.batch_seqs[batch.seqs[si].seq_id].dynk, result.seq_acc_draft[si]);

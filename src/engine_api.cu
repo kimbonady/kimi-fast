@@ -3,6 +3,13 @@
 #include "short_routed.cuh"
 #include "engine_ctrl.h"
 #include "spec_horizon.hpp"
+#include "../include/kimi_policy_switch.h"
+#if KIMI_POLICY_FILE
+#include "kimi_policy.h"
+#endif
+#if KIMI_STEP_TRACE
+#include "kimi_trace.h"
+#endif
 #include "d2_sibling.h"
 #include "dspark_passes.h"
 #include "../sched_v7/sched_internal.h"
@@ -224,6 +231,9 @@ bool KimiEngine::w6_check_report(bool release) {
 #endif
 
 KimiEngine::~KimiEngine() {
+#if KIMI_STEP_TRACE
+    trace::close(stderr, "[kimi_fast r0]");
+#endif
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
@@ -591,15 +601,163 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 }
 
 
+#if KIMI_STEP_TRACE
+// Modelled tokens per ms of verifying rows [0, m) under `p` (0 when a probability on the way is unknown).
+static float trace_horizon_j(const DSparkDraftTree& t, uint32_t m, const spec_boost::SpecHorizonPolicy& p) {
+    if (m == 0u || m > t.num_nodes || m > DSPARK_MAX_TREE_NODES) return 0.0f;
+    float tok = 1.0f;
+    for (uint32_t i = 1u; i < m; ++i) {
+        if (!spec_boost::spec_horizon_valid_prob(t.path_prob[i])) return 0.0f;
+        tok += t.path_prob[i];
+    }
+    const float cost = spec_boost::spec_horizon_step_cost(m, p);
+    return cost > 0.0f ? tok / cost : 0.0f;
+}
+
+// Rank 0 with a trace open: the candidate tree before the trim and the horizon's choice (kimi_trace.h, C=1).
+static void trace_note_horizon(const DSparkDraftTree& tree, bool has_confidence, bool turbo_edv,
+                               const spec_boost::SpecHorizonPolicy& policy, uint32_t rows, uint8_t band) {
+    auto& c = trace::state().c1;
+    c = trace::Capture{};
+    c.valid = true;
+    c.path = trace::kPathNarrow;
+    c.horizon_rows = uint8_t(rows);
+    c.band = band;
+    c.flags = uint8_t((policy.static_buckets ? trace::kFlagStaticBuckets : 0u) |
+                      (has_confidence ? trace::kFlagConfHead : 0u) | (turbo_edv ? trace::kFlagTurboEdv : 0u));
+    trace::capture_tree(c, tree, rows);
+    c.j_chosen = trace_horizon_j(tree, rows, policy);
+    c.j_default = trace_horizon_j(tree, policy.default_rows, policy);
+}
+#endif
+
 uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
-                                          uint32_t row_cap, bool static_buckets, bool turbo_edv) {
+                                          uint32_t row_cap, bool static_buckets, bool turbo_edv,
+                                          [[maybe_unused]] uint32_t kv_len) {
+#if KIMI_POLICY_FILE
+    // The run-time parameters (kimi_policy.h); without a policy file they equal the constant form below.
+    spec_boost::SpecHorizonPolicy policy = policy::horizon_policy(turbo_edv, kv_len);
+    [[maybe_unused]] constexpr uint8_t band = 0xFF;
+#else
     spec_boost::SpecHorizonPolicy policy = turbo_edv ? spec_boost::spec_horizon_turbo_edv_policy()
                                                      : spec_boost::SpecHorizonPolicy{};
     policy.low_conf       = spec_dyn_m4_conf;
     policy.deep_conf      = spec_dyn_m8_conf;
+    [[maybe_unused]] constexpr uint8_t band = 0xFF;
+#endif
     policy.static_buckets = static_buckets;
+#if KIMI_STEP_TRACE
+    const uint32_t rows = spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
+    if (trace::active()) trace_note_horizon(tree, has_confidence, turbo_edv, policy, rows, band);
+    return rows;
+#else
     return spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
+#endif
 }
+
+#if KIMI_STEP_TRACE
+// ---- Rank-0 step trace (kimi_trace.h): one STEP record per sequence per kimi_fast_batch_step call. ----
+// Start of a step: what the records need from before the step (context, dynamic K level, the wide-copy proposal).
+// copy_rows() caches its answer per history length and broadcast_batch_step already asked it, so asking here changes
+// nothing the step decides (the P2WIDE trace relies on the same).
+static void trace_step_begin(KimiEngine* eng, const uint32_t* ids, uint32_t n) {
+    auto& s = trace::state();
+    s.c1 = trace::Capture{};
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t sid = ids[i];
+        if (sid >= trace::kMaxSeqs) continue;
+        auto& m = eng->batch_seqs[sid];
+        s.kv_before[sid] = m.committed_pos();
+#if KIMI_TURBO_DECODE_DYNK
+        s.dynk_before[sid] = eng->turbo ? m.dynk.level : uint8_t(0xFF);
+#else
+        s.dynk_before[sid] = 0xFF;
+#endif
+        const uint32_t rows = eng->wide_results ? eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS) : 0u;
+        const bool fresh = eng->wide_results && m.copy_history_len == m.all_tokens.size();
+        s.wide_rows[sid] = uint16_t(rows);
+        s.wide_src[sid] = fresh ? uint8_t(m.copy_bet.source) : 0u;
+        s.wide_held[sid] = fresh && m.copy_bet.held ? 1u : 0u;
+        s.wide_bet[sid] = fresh ? uint16_t(m.copy_bet.rows) : 0u;
+        s.wide_match[sid] = fresh ? uint16_t(m.copy_bet.match) : 0u;
+    }
+}
+
+static void trace_step_end(KimiEngine* eng, const uint32_t* ids, uint32_t n, const KimiBatchSeqResult* res,
+                           int32_t rc, uint64_t t0_us) {
+    auto& s = trace::state();
+    const auto a0 = std::chrono::steady_clock::now();
+    const uint64_t t_end = trace::now_us();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t sid = ids[i];
+        if (sid >= trace::kMaxSeqs) continue;
+        const KimiBatchSeqResult& r = res[i];
+        trace::StepRecord h{};
+        h.step = s.step;
+        h.t_us = t_end;
+        h.step_us = uint32_t(t_end - t0_us);
+        h.seq = sid;
+        h.kv = s.kv_before[sid];
+        h.n_seqs = uint8_t(n);
+        h.band = 0xFF;
+        h.dynk_level = s.dynk_before[sid];
+        h.step_conf[0] = h.step_conf[1] = h.step_conf[2] = 0xFFFF;
+        h.wide_src = s.wide_src[sid];
+        h.wide_held = s.wide_held[sid];
+        h.wide_bet = s.wide_bet[sid];
+        h.wide_match = s.wide_match[sid];
+        const bool ok = rc == KIMI_BATCH_OK && r.status >= 0;
+        uint8_t flags = uint8_t(((r.flags & KIMI_BATCH_RES_FINISHED) ? trace::kFlagFinished : 0u) |
+                                (ok ? 0u : trace::kFlagStatusError));
+        const trace::Capture* cap = nullptr;
+        if (r.flags & KIMI_BATCH_RES_PREFILLING) {
+            h.path = trace::kPathPrefill;
+        } else if (s.c1.valid && s.c1.seq == sid) {
+            cap = &s.c1;
+        } else if (s.wide_rows[sid]) {
+            h.path = trace::kPathWide;
+            h.rows = uint8_t(std::min<uint32_t>(s.wide_rows[sid], 255u));
+            h.n_acc = uint8_t(r.accepted_draft_tokens);
+        } else if (s.batched_stamp[sid] == s.step + 1u) {
+            cap = &s.batched[sid];
+        }
+        if (cap) {
+            h.path = cap->path;
+            h.rows = cap->rows;
+            h.n_acc = cap->n_acc;
+            h.horizon_rows = cap->horizon_rows;
+            h.band = cap->band;
+            flags |= cap->flags;
+            h.recycled = cap->recycled;
+            h.sam_nodes = cap->sam_nodes;
+            h.sam_mask = cap->sam_mask;
+            h.j_chosen = cap->j_chosen;
+            h.j_default = cap->j_default;
+            std::copy_n(cap->step_conf, 3, h.step_conf);
+        }
+        h.flags = flags;
+        uint32_t toks[trace::kMaxOut];
+        const uint32_t n_out = ok ? std::min<uint32_t>(r.num_tokens, trace::kMaxOut) : 0u;
+        const uint32_t head = std::min<uint32_t>(n_out, KIMI_BATCH_MAX_STEP_TOKENS);
+        std::copy_n(r.tokens, head, toks);
+        if (n_out > head) std::copy_n(eng->result_tail[sid], n_out - head, toks + head);
+        trace::write_step(h, cap ? cap->cand : nullptr, cap ? cap->n_cand : 0u, toks, n_out);
+    }
+    s.writer.commit();
+    ++s.step;
+    s.append_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - a0).count());
+}
+
+// REQ record: event 0 after a successful acquire, 1 before a release (the slot still holds the request).
+static void trace_request(const KimiEngine* eng, uint32_t sid, uint8_t event) {
+    if (sid >= SCHED_MAX_SEQS || !eng->batch_seqs[sid].active) return;
+    const auto& m = eng->batch_seqs[sid];
+    const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
+    trace::write_req(sid, event, n_prompt, m.prefix_hit_tokens, m.generated, m.max_tokens, m.temp,
+                     trace::token_hash(m.prompt_tokens.data(), n_prompt));
+}
+#endif
 
 #if defined(KIMI_HAS_PREFILL_V7) || KIMI_MLA_LOCAL_MIRROR
 // Prefer Linux MemAvailable on unified-memory hosts.
@@ -866,6 +1024,70 @@ struct EngineInit {
         }
         return KIMI_FAST_OK;
     }
+
+#if KIMI_POLICY_FILE || KIMI_STEP_TRACE
+    // Run-time policy file (every rank) and the rank-0 step trace file, before any collective: a bad policy file or
+    // an unwritable trace path fails this rank's boot at once.
+    KimiFastStatus init_policy_and_trace() {
+#if KIMI_POLICY_FILE
+        kimi::policy::PolicyParams params{};
+        const char* path = std::getenv("KIMI_FAST_POLICY");
+        const bool from_file = path && path[0] != '\0';
+        if (from_file) {
+            std::string err;
+            if (!kimi::policy::load_file(path, params, &err)) {
+                std::fprintf(stderr, "[kimi_fast r%u] policy file %s: %s\n", cfg->rank, path, err.c_str());
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+        }
+        kimi::policy::apply(params, from_file);
+#if KIMI_TURBO_DECODE_DYNK
+        eng->single_dynk = {};  // constructed with the engine, before the tuning was installed
+#endif
+        if (cfg->rank == 0u) {
+            kimi::policy::echo(stderr, "[kimi_fast r0]", params, from_file ? path : "compiled defaults");
+        } else {
+            std::fprintf(stderr, "[kimi_fast r%u] policy hash=0x%016llx (%s)\n", cfg->rank,
+                         (unsigned long long)kimi::policy::hash(params), from_file ? path : "compiled defaults");
+        }
+#endif
+#if KIMI_STEP_TRACE
+        const char* trace_path = std::getenv("KIMI_FAST_TRACE");
+        if (cfg->rank == 0u && trace_path && trace_path[0] != '\0') {
+            if (!kimi::trace::open_file(trace_path)) {
+                std::fprintf(stderr, "[kimi_fast r0] step trace %s: cannot open: %s\n", trace_path, std::strerror(errno));
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+            std::fprintf(stderr, "[kimi_fast r0] step trace -> %s (KIMI_FAST_TRACE)\n", trace_path);
+        }
+#endif
+        return KIMI_FAST_OK;
+    }
+#endif
+
+#if KIMI_STEP_TRACE
+    // Rank 0 after the startup agreement: the trace header (policy hash, digest hash as the build id, drafter limits).
+    void start_step_trace() {
+        if (cfg->rank != 0u || !kimi::trace::state().writer.is_open()) return;
+        kimi::trace::FileHeader h{};
+#if KIMI_POLICY_FILE
+        h.policy_hash = kimi::policy::hash(kimi::policy::active().params);
+        h.switches |= kimi::trace::kSwPolicyFile | (kimi::policy::active().from_file ? kimi::trace::kSwPolicyFromFile : 0u);
+#endif
+        const auto* b = reinterpret_cast<const unsigned char*>(&local_d);
+        uint64_t id = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < sizeof(local_d); ++i) id = (id ^ b[i]) * 0x100000001b3ull;
+        h.build_id = id;
+        h.start_unix_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        if (eng->turbo) h.switches |= kimi::trace::kSwTurbo;
+        h.world_size = cfg->world_size;
+        h.spec_budget_B = spec_B;
+        h.spec_width_W = spec_W;
+        h.spec_depth_D = spec_D;
+        kimi::trace::start(h);
+    }
+#endif
 
     KimiFastStatus init_profile() {
         const char* value = std::getenv("KIMI_FAST_PROFILE_EVERY");
@@ -1195,7 +1417,11 @@ struct EngineInit {
         if (cfg->rank == 0u) {
             std::fprintf(stderr, "[turbo r0] decode dynamic K %s, initial mass %u%%, layers 9..84\n",
                          kimi::decode_dynk::kFixedLevel < 0 ? "adaptive" : "fixed",
+#if KIMI_POLICY_FILE
+                         kimi::decode_dynk::percent(kimi::decode_dynk::Policy{}.level));
+#else
                          kimi::decode_dynk::percent(kimi::decode_dynk::kInitialLevel));
+#endif
             eng->report_dynk_steps("boot");
         }
 #if KIMI_TURBO_DECODE_DYNK_STATS
@@ -2063,10 +2289,19 @@ struct EngineInit {
             // A startup record after the digest (switch_flags is full): reject mixed tuning sweeps before
             // consuming committed history locally.
             constexpr unsigned header = 5;
+#if KIMI_POLICY_FILE
+            // The values in force (the policy file's, else the compiled ones); the policy record follows anyway.
+            const Tuning& t = kimi::decode_dynk::tuning();
+            uint32_t tuning[header + kLevels + std::size(kBreaks)] = {
+                t.initial_level, uint32_t(t.initial_ema), kScale, uint32_t(tuned_weight()), uint32_t(t.hysteresis)};
+            for (unsigned i = 0; i < kLevels; ++i) tuning[header + i] = percent(i);
+            std::copy(std::begin(t.breaks), std::end(t.breaks), tuning + header + kLevels);
+#else
             uint32_t tuning[header + kLevels + std::size(kBreaks)] = {
                 kInitialLevel, kInitialEma, kScale, uint32_t(ema_weight()), kHysteresis};
             for (unsigned i = 0; i < kLevels; ++i) tuning[header + i] = percent(i);
             std::copy(std::begin(kBreaks), std::end(kBreaks), tuning + header + kLevels);
+#endif
             st = exchange_startup_record("dynamic K policy", tuning, [](FILE* f, const char* prefix,
                                                                         const auto&, const auto&) {
                 std::fprintf(f, "%s dynamic K policy parameters differ\n", prefix);
@@ -2117,6 +2352,17 @@ struct EngineInit {
                                          const DeepConfig& a, const DeepConfig& b) {
                 for (unsigned i = 0; i < 7; ++i) if (a.words[i] != b.words[i])
                     std::fprintf(f, "%s deep chain word %u local=%x root=%x\n", prefix, i, a.words[i], b.words[i]);
+            });
+        }
+#endif
+#if KIMI_POLICY_FILE
+        // Decision-policy bit 31 is in the digest just agreed, so every rank sends the policy record (kimi_policy.h).
+        if (st == KIMI_FAST_OK) {
+            const kimi::policy::PolicyRecord record = kimi::policy::make_record(kimi::policy::active().params);
+            st = exchange_startup_record("policy", record, [](FILE* f, const char* prefix,
+                                                              const kimi::policy::PolicyRecord& a,
+                                                              const kimi::policy::PolicyRecord& b) {
+                kimi::policy::print_diff(f, prefix, a, b);
             });
         }
 #endif
@@ -2881,6 +3127,10 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
         std::unique_ptr<KimiFastHandle> h(new (std::nothrow) KimiFastHandle{eng});
         auto rc = init.init_profile();
         if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+#if KIMI_POLICY_FILE || KIMI_STEP_TRACE
+        rc = init.init_policy_and_trace();
+        if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+#endif
         rc = init.init_streams_and_buffers();
         if (rc != KIMI_FAST_OK) return rc;
 
@@ -2898,6 +3148,9 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.agree_startup_digest();
             if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_STEP_TRACE
+            init.start_step_trace();
+#endif
             rc = init.init_prefill_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.open_nvme_cache();
@@ -3504,7 +3757,10 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
                                           host_state->kv_len >= KIMI_IDX_KEEP);
             const auto budget = eng->choose_verify_budget(draft_tree, true, sam_cap, static_buckets,
-                                                          eng->edv_max_u > 0u);
+                                                          eng->edv_max_u > 0u, host_state->kv_len);
+#if KIMI_STEP_TRACE
+            if (kimi::trace::active()) kimi::trace::state().c1.path = kimi::trace::kPathSam;
+#endif
             if (trim_draft_tree(draft_tree, budget)) {
                 if (spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state) != KIMI_FAST_OK) {
                     sam_bypassed = 0u;
@@ -3583,12 +3839,12 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
 // into the freed rows, SAM / Skeleton fusion, then the hard spec_cap trim.
 static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t* h_tail, uint32_t h_len,
                                            uint32_t spec_cap, uint32_t greedy_flag, bool static_buckets,
-                                           KimiStepState& eff_state, DSparkDraftTree& draft_tree,
+                                           uint32_t kv_len, KimiStepState& eff_state, DSparkDraftTree& draft_tree,
                                            SamFuseStats& sam_stats, bool& out_changed) {
     const uint32_t orig_nodes = draft_tree.num_nodes;
     const bool confidence_head = eng->dspark.conf_w && eng->dspark.conf_b;
     const auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets,
-                                                      eng->edv_max_u > 0u);
+                                                      eng->edv_max_u > 0u, kv_len);
     const bool dyn_trimmed = trim_draft_tree(draft_tree, eff_budget);
     uint32_t recycled = 0u;
     if (eng->has_prev_draft_tree && draft_tree.num_nodes < eff_budget) {
@@ -3600,6 +3856,13 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
                             &draft_tree, nullptr, &sam_stats);
     }
     const bool trimmed = trim_draft_tree(draft_tree, spec_cap);
+#if KIMI_STEP_TRACE
+    if (kimi::trace::active()) {
+        auto& c = kimi::trace::state().c1;
+        c.recycled = uint8_t(recycled);
+        c.sam_nodes = uint8_t(sam_stats.sam_nodes_added);
+    }
+#endif
     out_changed = trimmed || dyn_trimmed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
                   sam_stats.stitched_nodes > 0u || draft_tree.num_nodes != orig_nodes;
     kimi::spec_boost::clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
@@ -3699,7 +3962,7 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
                                           host_state->kv_len >= KIMI_IDX_KEEP);
             KimiFastStatus rrc = c1_refine_draft_tree(eng, h_tail, h_len, spec_cap, greedy_flag, static_buckets,
-                                                      eff_state, draft_tree, sam_stats, changed);
+                                                      host_state->kv_len, eff_state, draft_tree, sam_stats, changed);
             if (rrc != KIMI_FAST_OK) return rrc;
             if (!use_local_sam && eng->has_ctrl) {
                 uint8_t tree_ov = (eng->debug_bcast_tree || changed) ? 1u : 0u;
@@ -3857,6 +4120,23 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
         dspark_tree_ttt_update_async(eng->dspark_ctx, ttt_toks, total_out, eng->stream_side);
     }
 }
+
+#if KIMI_STEP_TRACE
+// Rank 0 with a trace open: what the C=1 speculative step whose horizon choice was captured committed.
+static void trace_note_c1_commit([[maybe_unused]] const kimi::KimiEngine* eng, const KimiStepState* host_state,
+                                 const DSparkDraftTree& tree, uint32_t n_draft, uint32_t sam_bypassed,
+                                 const SamFuseStats& sam_stats) {
+    auto& c = kimi::trace::state().c1;
+    if (!kimi::trace::active() || !c.valid) return;
+    c.seq = host_state->seq_id;
+    c.rows = uint8_t(tree.num_nodes);
+    c.n_acc = uint8_t(n_draft);
+    c.sam_mask = sam_bypassed ? kimi::spec_boost::sam_tree_rows_mask(tree.num_nodes) : sam_stats.sam_node_mask;
+#if KIMI_TREE_DEEP_CHAIN
+    if (eng->deep_verify) c.flags |= kimi::trace::kFlagDeepChain;
+#endif
+}
+#endif
 
 // exec_verify_local drafts exactly when this holds; the drafted tree's rows (kv_len + depth, below pos_cap by
 // spec_cap) then replace the caller's row positions. Shared with the pre-broadcast check of kimi_fast_step_verify.
@@ -4120,6 +4400,9 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
 
         c1_note_spec_commit(eng, host_state, draft_tree, acc_draft, acc_path, n_draft, total_out,
                             bonus, sam_bypassed, sam_stats);
+#if KIMI_STEP_TRACE
+        trace_note_c1_commit(eng, host_state, draft_tree, n_draft, sam_bypassed, sam_stats);
+#endif
 #if KIMI_SPEC_STEP_LOG > 0
         if (eng->cfg.rank == 0u) {
             DSparkAcceptanceEstimator ctx_est{};
@@ -8368,8 +8651,15 @@ static int32_t acquire_batch(
                                                      sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
 #endif
     }
+#if KIMI_STEP_TRACE
+    const int32_t arc = exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
+                                                 out_seq_id, out_prefix_hit_tokens, image_rows);
+    if (arc == KIMI_BATCH_OK && kimi::trace::active()) kimi::trace_request(eng, *out_seq_id, 0u);
+    return arc;
+#else
     return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
                                     out_seq_id, out_prefix_hit_tokens, image_rows);
+#endif
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
         return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
@@ -8465,6 +8755,9 @@ int32_t kimi_fast_batch_step_wide(
     try {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto* eng = h->eng;
+#if KIMI_STEP_TRACE
+    const uint64_t trace_t0 = kimi::trace::active() ? kimi::trace::now_us() : 0u;
+#endif
     if (eng->profile) eng->profile->start_wall();
     if (!active_seqs || !out_results || !eng->sched || n_active == 0u ||
         n_active > KIMI_BATCH_MAX_CONCURRENCY || n_active > eng->max_concurrency) return KIMI_BATCH_ERR_INVALID_ARG;
@@ -8493,6 +8786,10 @@ int32_t kimi_fast_batch_step_wide(
 #endif
     if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active))
         return abort_step(*eng, KIMI_BATCH_ERR_RDMA);
+#if KIMI_STEP_TRACE
+    const bool tracing = kimi::trace::active();
+    if (tracing) kimi::trace_step_begin(eng, active_seqs, n_active);
+#endif
     int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
     if (rc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) rc = abort_step(*eng, KIMI_BATCH_ERR_CUDA);
@@ -8508,6 +8805,9 @@ int32_t kimi_fast_batch_step_wide(
                 std::copy_n(eng->result_tail[active_seqs[i]], count - KIMI_BATCH_MAX_STEP_TOKENS, tail[i]);
         }
     }
+#if KIMI_STEP_TRACE
+    if (tracing) kimi::trace_step_end(eng, active_seqs, n_active, out_results, rc, trace_t0);
+#endif
     if (rc == KIMI_BATCH_OK) {
         for (uint32_t i = 0; i < n_active; ++i) {
             uint64_t* gs = out_results[i].graph_stats;
@@ -8552,6 +8852,9 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
     // After a fatal failure (a release that failed late included) a retry must not read as an accepted release.
     if (eng->has_ctrl && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+#if KIMI_STEP_TRACE
+    if (kimi::trace::active()) kimi::trace_request(eng, seq_id, 1u);
+#endif
     if (eng->cfg.rank == 0u && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_BATCH_RELEASE, seq_id, 0u, 0u};
         if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0) {

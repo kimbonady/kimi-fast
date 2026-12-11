@@ -27,6 +27,11 @@ pub struct Args {
     pub incremental_tokenize: IncrementalTokenize,
     pub nvme_cache_dir: Option<PathBuf>,
     pub nvme_cache_max_gib: u64,
+    /// Run-time decision-policy file (`KIMI_FAST_POLICY`; libraries built with `KIMI_POLICY_FILE`). Every rank
+    /// loads its own copy and the ranks compare the values at startup.
+    pub policy_file: Option<PathBuf>,
+    /// Rank-0 per-step trace output (`KIMI_FAST_TRACE`; libraries built with `KIMI_STEP_TRACE`).
+    pub step_trace: Option<PathBuf>,
 }
 
 /// Outcome of parsing `kimi-serve` CLI arguments.
@@ -76,6 +81,8 @@ impl Args {
         let mut incremental_tokenize = IncrementalTokenize::Off;
         let mut nvme_cache_dir: Option<PathBuf> = None;
         let mut nvme_cache_max_gib: u64 = 200;
+        let mut policy_file: Option<PathBuf> = None;
+        let mut step_trace: Option<PathBuf> = None;
 
         let mut i = 0usize;
         while i < raw.len() {
@@ -148,6 +155,8 @@ impl Args {
                 "--turbo" => enable_turbo = true,
                 "--kv-admission-cap" => kv_admission_cap = true,
                 "--nvme-cache-dir" => nvme_cache_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+                "--policy-file" => policy_file = Some(PathBuf::from(next(&mut i, arg)?)),
+                "--step-trace" => step_trace = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--nvme-cache-max-gib" => {
                     let v = next(&mut i, arg)?;
                     nvme_cache_max_gib = v
@@ -203,6 +212,8 @@ impl Args {
             incremental_tokenize,
             nvme_cache_dir,
             nvme_cache_max_gib,
+            policy_file,
+            step_trace,
         })))
     }
 
@@ -244,6 +255,9 @@ fn usage() -> String {
         "                            MXFP4/MXFP6 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
         "  --nvme-cache-max-gib <n>  Per-node L2 NVMe prefix cache budget in GiB (default: 200)\n",
+        "  --policy-file <path>      Run-time decision-policy file (KIMI_FAST_POLICY; KIMI_POLICY_FILE builds;\n",
+        "                            pass on every rank)\n",
+        "  --step-trace <path>       Rank-0 per-step binary trace (KIMI_FAST_TRACE; KIMI_STEP_TRACE builds)\n",
     )
     .to_string()
 }
@@ -271,6 +285,24 @@ mod tests {
             raw.pop();
         }
         raw.push("invalid".into());
+        assert!(Args::parse_from(&raw).is_err());
+    }
+
+    #[test]
+    fn policy_file_and_step_trace_are_opt_in_paths() {
+        let mut raw = vec!["--model".into(), "/tmp/model".into()];
+        let args = Args::parse_from(&raw).unwrap();
+        assert!(args.policy_file.is_none() && args.step_trace.is_none());
+        raw.extend([
+            "--policy-file".into(),
+            "/etc/kimi/h1.kv".into(),
+            "--step-trace".into(),
+            "/tmp/run.ktrace".into(),
+        ]);
+        let args = Args::parse_from(&raw).unwrap();
+        assert_eq!(args.policy_file, Some(PathBuf::from("/etc/kimi/h1.kv")));
+        assert_eq!(args.step_trace, Some(PathBuf::from("/tmp/run.ktrace")));
+        raw.push("--policy-file".into());
         assert!(Args::parse_from(&raw).is_err());
     }
 
