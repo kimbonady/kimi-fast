@@ -1644,6 +1644,16 @@ struct PrefillCollectives {
     uint32_t sc_live_mask = 0u;  // COMM_V5_PREFILL_SLOTS-bit mask of phase-0 slots possibly still read by lagging peers (popcount <= PF_W_MAX)
     uint32_t ga_live_mask = 0u;  // COMM_V5_PREFILL_SLOTS-bit mask of phase-1 slots possibly still read by lagging peers (popcount <= PF_W_MAX)
 
+#if KIMI_PREFILL_COMM_OPT
+    // Host dispatch counts for this chunk. Report only after GPU and comm completion.
+    struct {
+        uint32_t trim16_slabs{}, overlap_slabs{};
+        uint32_t dsa_width_min{KIMI_IDX_KEEP}, dsa_width_max{};
+        uint32_t prefix_tiles{}, router_win_sends{}, router_cand_sends{}, router_overlap_layers{};
+        uint32_t aligned_rs_layers{}, split_rs_layers{}, routed_overlap_layers{};
+    } hits{};
+#endif
+
     uint32_t max_owner_chunk_rows(uint32_t row_bytes, uint32_t soft_cap) {
         uint32_t peer_b = args.comm_mem->prefill_peer_bytes;
         uint32_t o_cap  = std::max<uint32_t>(1u, peer_b / std::max<uint32_t>(1u, row_bytes));
@@ -1791,6 +1801,7 @@ struct PrefillCollectives {
             (void)collect_clean_slots(ga_live_mask, 1u, &sl);
         }
         auto layout = kimi_comm_v5::router_row_layout(sp_ranks, total_rows, split, first, count);
+        ++hits.router_win_sends;
         kimi_comm_v5::compact_router_win_send(*args.comm_mem, *args.dr_desc,
             ws.down_loc + uint64_t(first) * down_cols_me,
             reinterpret_cast<const CommV5RouterCand*>(ws.r_cands + uint64_t(first) * KIMI_TOP_K),
@@ -1861,6 +1872,7 @@ struct PrefillCollectives {
                 if (router_split) {
                     auto layout = kimi_comm_v5::router_row_layout(sp_ranks, rows, router_split, cr0, crm);
 #if KIMI_PREFILL_COMM_OPT
+                    ++hits.router_win_sends;
                     kimi_comm_v5::compact_router_win_send(*args.comm_mem, *args.dr_desc,
                         ws.down_loc + uint64_t(cr0) * down_cols_me,
                         reinterpret_cast<const CommV5RouterCand*>(ws.r_cands + uint64_t(cr0) * KIMI_TOP_K),
@@ -1873,6 +1885,9 @@ struct PrefillCollectives {
 #endif
                     continue;
                 }
+#endif
+#if KIMI_PREFILL_COMM_OPT
+                ++hits.router_cand_sends;
 #endif
                 kimi_comm_v5_prefill_bulk_ag_down_router_send(
                     args.comm_mem, args.dr_desc,
@@ -2523,6 +2538,10 @@ struct PrefillCollectives {
         if (!result_k) result_k = keep_k;
 #else
         const uint32_t result_k = keep_k;
+#endif
+#if KIMI_PREFILL_COMM_OPT
+        hits.dsa_width_min = std::min(hits.dsa_width_min, keep_k);
+        hits.dsa_width_max = std::max(hits.dsa_width_max, keep_k);
 #endif
         if (const uint32_t owner_m = dsa_owner_chunk_rows(qm, result_k); owner_m > 0u) {
             return comm_dsa_owner_merge(local_scores, local_pos, qm, keep_k, owner_m, out_global_pos, cst
@@ -4009,6 +4028,7 @@ struct PrefillChunk {
 #if KIMI_PREFILL_COMM_OPT
         const auto& sb = *args.sharded_bulk_kv;
         if (sb.pf_sharded_lps_dev != nullptr && tile.kv_start_pos > 0u) {
+            ++collectives.hits.prefix_tiles;
             if (sb.pf_repl_count > 0u && sb.pf_repl_lps_dev != nullptr) {
                 tmr->record(prof ? prof->ms_mla_kv : dummy_ms, [&]() {
                     const uint32_t g = pf2_grid(args.comm_mem, uint64_t(sb.pf_repl_count) * 128ull);
@@ -4566,10 +4586,10 @@ struct PrefillChunk {
             if (rc != KIMI_FAST_OK) return rc;
         }
 #if KIMI_PREFILL_COMM_OPT
+        // At <=32 pages per shard, fall through to the full-width overlap/fallback below.
+        // Preserve the long-context trim when global pruning is disabled.
         else if ((ws.dsa_threshold_vote & kimi_v7::dsa_threshold_bit) &&
-                 world == kimi_v7::dsa_threshold_ranks && collectives.dsa_owner_merge && sb.min_own_pages > 0u) {
-            // 16K..48K (min_own_pages <= 32): 1-pass local scoring (zero extra DSA compute) + 16-group certified
-            // global floor wire trim cuts Phase A (score, pos) scatter ~3.5-4x bit-identically.
+                 world == kimi_v7::dsa_threshold_ranks && collectives.dsa_owner_merge && sb.min_own_pages > 32u) {
             auto& sc = ws.dsa_sc;
             for (uint32_t q0 = 0u; q0 < tile.sub_m; q0 += dsa_slab) {
                 const uint32_t qm = std::min<uint32_t>(dsa_slab, tile.sub_m - q0);
@@ -4612,6 +4632,7 @@ struct PrefillChunk {
 #endif
                 if (mrc == KIMI_FAST_ERR_CUDA) return fail_cuda("dsa_wire_trim_merge", l);
                 if (mrc != KIMI_FAST_OK) { drain_all(); return mrc; }
+                ++collectives.hits.trim16_slabs;
             }
         }
 #endif
@@ -4668,6 +4689,9 @@ struct PrefillChunk {
                         ws.dsa_topk_pos + uint64_t(q0) * KIMI_IDX_KEEP, st_side);
                 });
                 if (!ok) return fail_cuda("dsa_2stage_ag_merge_ov", l);
+#if KIMI_PREFILL_COMM_OPT
+                ++collectives.hits.overlap_slabs;
+#endif
                 if (cudaEventRecord(ev_buf_free[buf], st_side) != cudaSuccess) {
                     return fail_cuda("dsa_2stage_s1_ev_free", l);
                 }
@@ -4737,6 +4761,7 @@ struct PrefillChunk {
 #if KIMI_PREFILL_COMM_OPT
                 const auto& sb1 = *args.sharded_bulk_kv;
                 if (sb1.pf_sharded_lps_dev != nullptr) {
+                    ++collectives.hits.prefix_tiles;
                     if (sb1.pf_repl_count > 0u && sb1.pf_repl_lps_dev != nullptr) {
                         tmr->record(prof ? prof->ms_mla_kv : dummy_ms, [&]() {
                             const uint32_t g = pf2_grid(args.comm_mem, uint64_t(sb1.pf_repl_count) * 128ull);
@@ -5493,6 +5518,9 @@ struct PrefillChunk {
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
                 collectives.comm_sp_rs_add_bf16(ws.proj_out, layer.prefix_ptr, pp_M0, KIMI_HIDDEN, st_side);
             });
+#if KIMI_PREFILL_COMM_OPT
+            if (pp_M0 < ((M / 2u) & ~255u)) ++collectives.hits.aligned_rs_layers;
+#endif
             if (!normalize_pp_mlp_half(layer, 0u, rt_local)) return fail_cuda("pp_mlp_norm_h0", l);
 
 #if KIMI_PREFILL_KDA_L2
@@ -5844,6 +5872,7 @@ struct PrefillChunk {
                     collectives.can_overlap_dr_win(pp_M0, pp_M1);
                 uint32_t dr_sl_h0 = 0u;
                 if (ov_dr_h0) {
+                    ++collectives.hits.router_overlap_layers;
                     // H0 down_loc & r_cands are ready from route_first_half_moe: start H0 RDMA BEFORE router(H1)+down_proj(H1)!
                     tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
                         dr_sl_h0 = collectives.comm_dr_win_send_half(M, pp_M0, 0u, pp_M0, L.down_count, st);
@@ -6090,6 +6119,7 @@ struct PrefillChunk {
                     }
                     side_pending = true;
                     tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
+                        ++collectives.hits.routed_overlap_layers;
                         split_routed_ov->finish_split_h1(L.routed_norm, owner_fp8, owner_sc,
                                                          ws.routed_fp8, ws.routed_sc,
                                                          pp_M0, pp_M1, my_h0, my_h1, moe_rs_max_h1, st_side);
@@ -6439,6 +6469,7 @@ struct PrefillChunk {
 #endif
 #if KIMI_PREFILL_COMM_OPT
                     if (use_split_moe_rs) {
+                        ++collectives.hits.split_rs_layers;
                         ov_state.finish_split_h0(L.routed_norm, owner_fp8, owner_sc, ws.routed_fp8, ws.routed_sc,
                                                  pp_M0, my_h0, moe_rs_max_h0, st);
                     } else
@@ -6776,6 +6807,21 @@ struct PrefillChunk {
             std::fflush(stderr);
         }
 
+#if KIMI_PREFILL_COMM_OPT
+        if (rdma && args.comm_mem->rank == 0u) {
+            const auto& h = collectives.hits;
+            std::fprintf(stderr,
+                "[prefill_comm_opt] rows=%u kv=%u h0_rows=%u h1_rows=%u trim16_slabs=%u dsa_overlap_slabs=%u "
+                "dsa_wire_k_min=%u dsa_wire_k_max=%u prefix_tiles=%u router_win_sends=%u win_bytes=%zu "
+                "router_cand_sends=%u cand_bytes=%zu router_overlap_layers=%u aligned_rs_layers=%u "
+                "split_rs_layers=%u routed_overlap_layers=%u\n",
+                M, total_kv_len, pingpong_active ? pp_M0 : 0u, pingpong_active ? pp_M1 : 0u,
+                h.trim16_slabs, h.overlap_slabs, h.dsa_width_max ? h.dsa_width_min : 0u, h.dsa_width_max,
+                h.prefix_tiles, h.router_win_sends, sizeof(kimi_comm_v5::CompactRouterWin),
+                h.router_cand_sends, sizeof(CommV5RouterCand), h.router_overlap_layers, h.aligned_rs_layers,
+                h.split_rs_layers, h.routed_overlap_layers);
+        }
+#endif
         // Publish committed_kv_len and *out_next_token ONLY AFTER GPU & comm have fully succeeded!
         if (!sharded_mla) {
             for (uint32_t m = 0u; m < total_mla_layers; m++) {

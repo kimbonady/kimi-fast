@@ -1,7 +1,7 @@
 // comm_v5/prefill_comm_opt.h — Opt-in lossless prefill communication optimizations (KIMI_PREFILL_COMM_OPT).
 //
 // Compile-time switch, default 0 (baseline v1.5.2 unchanged). Build with -DKIMI_PREFILL_COMM_OPT=1 to enable:
-//   1. 16-group (128-key) certified global-floor DSA wire trim at 16K..48K (and tightened >48K) before owner merge.
+//   1. Keep the existing full-width DSA overlap at 16K..48K. The 16-group trim requires >32 pages on every shard.
 //   2. Skip replicated head pages (SCHED_PAGE_REPL_BIT) + current-chunk tokens in MLA Stage-2 prefix bulk gather.
 //   3. Compact winning-only router wire ({float gate, uint32_t id}, 8 B vs 12 B, zero receive bitonic sort) +
 //      overlapped H0 down_proj+router send during router(H1)+down_proj(H1).
@@ -109,7 +109,7 @@ struct PrefillCommStats {
     }
 };
 
-// Computes exact rank-0 outbound bytes & collective wave counts for a 32K cold-prefill chunk (e.g. M=3820, kv=32768).
+// Models the original five-stage experiment, including the 16-group trim bypassed in serving at 32K.
 // `dsa_wire_width`: effective per-rank scatter width (2048 baseline; e.g. measured ~512 with 16-group global floor).
 inline PrefillCommStats model_prefill_chunk_comm(uint32_t M, uint32_t total_kv_len, uint32_t ranks,
                                                  uint32_t peer_bytes, bool opt_enabled,
