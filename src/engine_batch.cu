@@ -6637,6 +6637,20 @@ struct BatchStep::Recorder {
         return true;
     }
 
+    // KIMI_WIDE_DECODE_ROWEXACT: merged rows [r0, r0 + rw) whose candidates all fit go to position order.
+    bool order_allfit_rows(uint32_t r0, uint32_t rw, uint32_t l) {
+#if KIMI_WIDE_DECODE_ROWEXACT
+        const uint64_t o = uint64_t(r0) * KIMI_IDX_KEEP;
+        return launch_dsa_allfit_position_order(ba.dsa_glb_slots + o, ba.dsa_glb_pos + o, ba.dsa_glb_scores + o,
+                                                ba.dsa_glb_counts + r0, ba.dsa_rk_counts + uint64_t(r0) * step.kv_world,
+                                                engine.cfg.world_size, rw, KIMI_IDX_KEEP, st) == cudaSuccess ||
+               fail_body("dsa_allfit_position_order", l, int32_t(KIMI_BATCH_ERR_CUDA));
+#else
+        (void)r0; (void)rw; (void)l;
+        return true;
+#endif
+    }
+
     bool record_mla(const LoadedLayer& L, uint32_t l) {
         const bool layer_has_dsa = (step.any_seq_needs_dsa && L.w_idx_wq != nullptr && L.w_idx_w != nullptr && step.dsa_slab != nullptr);
         if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
@@ -6825,18 +6839,8 @@ struct BatchStep::Recorder {
                         ba.dsa_glb_scores + uint64_t(r0) * KIMI_IDX_KEEP,
                         ba.dsa_glb_counts + r0,
                         st);
-                    if (mrg_st != KIMI_FAST_OK) {
-                        return fail_body("dsa_merge_ranks_topk", l, int32_t(mrg_st));
-                    }
-#if KIMI_WIDE_DECODE_ROWEXACT
-                    if (launch_dsa_allfit_position_order(
-                            ba.dsa_glb_slots + uint64_t(r0) * KIMI_IDX_KEEP, ba.dsa_glb_pos + uint64_t(r0) * KIMI_IDX_KEEP,
-                            ba.dsa_glb_scores + uint64_t(r0) * KIMI_IDX_KEEP, ba.dsa_glb_counts + r0,
-                            ba.dsa_rk_counts + uint64_t(r0) * step.kv_world, engine.cfg.world_size, rw,
-                            KIMI_IDX_KEEP, st) != cudaSuccess) {
-                        return fail_body("dsa_allfit_position_order", l, int32_t(KIMI_BATCH_ERR_CUDA));
-                    }
-#endif
+                    if (mrg_st != KIMI_FAST_OK) return fail_body("dsa_merge_ranks_topk", l, int32_t(mrg_st));
+                    if (!order_allfit_rows(r0, rw, l)) return false;
                 }
             }
 
