@@ -698,6 +698,20 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"
 #endif
 
+// Row-exact sharded DSA key order (compile time, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_ROWEXACT=1).
+// A step runs DSA when committed + rows > 2048, so the switch depends on the step's row count. A row whose
+// candidates all fit the top-2048 list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA
+// step and in position order in a step without DSA. Within about 64 tokens below 2048 the same row thus gets other
+// bits in a wide step than in narrow steps, and in narrow steps of different sizes. With the switch, the sharded
+// decode passes (C=1 and batched) put such rows' merged lists in position order (src/dsa_allfit_order.cuh), the
+// order of the no-DSA kernels. Other arithmetic only in that band; no StartupDigest bit (measurement A/B only).
+#ifndef KIMI_WIDE_DECODE_ROWEXACT
+#define KIMI_WIDE_DECODE_ROWEXACT 0
+#endif
+#if !(KIMI_WIDE_DECODE_ROWEXACT == 0 || KIMI_WIDE_DECODE_ROWEXACT == 1)
+#error "KIMI_WIDE_DECODE_ROWEXACT must be 0 or 1"
+#endif
+
 // Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
 // weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
 // rows: [M, 16, 3584].

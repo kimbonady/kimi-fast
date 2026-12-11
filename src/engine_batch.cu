@@ -866,6 +866,7 @@ void batch_gather_sample_banks_kernel(
 
 }  // namespace kimi
 #include "uu_union.cuh"
+#include "dsa_allfit_order.cuh"
 namespace kimi {
 
 // Scatter U gathered unique BF16 vectors (plus STAGED_BIT entries) back to sequential order via uu_remap_slots
@@ -3846,6 +3847,11 @@ struct C1ShardedPass {
                 M, kv_world, KIMI_IDX_KEEP,
                 ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores, ba.dsa_glb_counts, st);
             if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_WIDE_DECODE_ROWEXACT
+            if (launch_dsa_allfit_position_order(ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores,
+                                                 ba.dsa_glb_counts, ba.dsa_rk_counts, kv_world, M, KIMI_IDX_KEEP,
+                                                 st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+#endif
 
 #if KIMI_MLA_RANK_PARTIAL_LSE
             if (!rank_partial || KIMI_REMOTE_KV_CACHE_CHECK)
@@ -6822,6 +6828,15 @@ struct BatchStep::Recorder {
                     if (mrg_st != KIMI_FAST_OK) {
                         return fail_body("dsa_merge_ranks_topk", l, int32_t(mrg_st));
                     }
+#if KIMI_WIDE_DECODE_ROWEXACT
+                    if (launch_dsa_allfit_position_order(
+                            ba.dsa_glb_slots + uint64_t(r0) * KIMI_IDX_KEEP, ba.dsa_glb_pos + uint64_t(r0) * KIMI_IDX_KEEP,
+                            ba.dsa_glb_scores + uint64_t(r0) * KIMI_IDX_KEEP, ba.dsa_glb_counts + r0,
+                            ba.dsa_rk_counts + uint64_t(r0) * step.kv_world, engine.cfg.world_size, rw,
+                            KIMI_IDX_KEEP, st) != cudaSuccess) {
+                        return fail_body("dsa_allfit_position_order", l, int32_t(KIMI_BATCH_ERR_CUDA));
+                    }
+#endif
                 }
             }
 
