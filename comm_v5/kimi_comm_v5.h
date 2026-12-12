@@ -22,6 +22,7 @@
 #ifndef KIMI_COMM_V5_H
 #define KIMI_COMM_V5_H
 
+#include "../include/kimi_vision_switch.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <cuda_runtime.h>
@@ -364,6 +365,17 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
 void         kimi_comm_v5_get_proxy_cores(const CommV5Handle* handle, int out_cores[2]);
 
 // Lockstep TCP control channel (available after non-loopback init; bounded by 30s deadline)
+#if KIMI_VISION
+// Cold startup tolerates pack IO and graph capture before each rank's first byte.
+int kimi_comm_v5_vision_startup_gather(CommV5Handle*, void* records, size_t record_bytes);
+int kimi_comm_v5_vision_vote(CommV5Handle*, int status, uint64_t digest,
+                             int (*cancel)(const void*), const void* context);
+void kimi_comm_v5_close_vision_listener(CommV5Handle*);
+// Returns 1 on success, 0 on a payload failure, -1 on a control failure.
+int kimi_comm_v5_vision_transfer(CommV5Handle*, uint32_t tower, uint32_t count,
+                                 const void* const* send, void* const* recv, const size_t* sizes,
+                                 int (*cancel)(const void*), const void* context);
+#endif
 int kimi_comm_v5_bcast_ctrl(CommV5Handle* handle, const void* data, size_t len);
 int kimi_comm_v5_recv_ctrl(CommV5Handle* handle, void* data, size_t len);
 // Idle-capable variant for top-level follower command headers between requests: waits

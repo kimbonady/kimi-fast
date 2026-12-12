@@ -500,7 +500,7 @@ struct PrefillV7RunArgs {
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
 #if KIMI_VISION
-    // Optional rank-0 vision embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
+    // Optional tower embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
     // num_embeds == 0 (default): text-only path, zero extra kernels/collectives (bit-identical to KIMI_VISION=0).
     kimi::vision::InjectDesc     vision_inject{};
 #endif

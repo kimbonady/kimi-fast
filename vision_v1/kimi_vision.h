@@ -92,8 +92,17 @@ bool verify_vision_pack_host(const char* pack_path, PackVisionSummary* out_summa
 
 // Same grid-seeded XXH64 pair as the front. Used by ABI callers without a prepared digest.
 void image_content_hash(const float* patches, size_t count, uint32_t gh, uint32_t gw, uint64_t out[2]);
+// A valid header identifies the expected pack even on a node too small to
+// verify or upload the section. The header checksum covers the manifest hash.
+struct VisionPackIdentity {
+    uint64_t checksum{};
+    bool present{};
+};
+
 // Verify the standalone serving pack before reserving RAM. Returns zero on failure.
 uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out);
+uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out,
+                                    VisionPackIdentity& identity);
 
 // Loads SEC_VISION from a pack_v6 file (verifying every XXH64 checksum) into a single GPU allocation.
 bool load_vision_pack_cuda(const char* pack_path, VisionWeights& out, cudaStream_t stream = nullptr,

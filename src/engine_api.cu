@@ -8,6 +8,9 @@
 #include "../sched_v7/prefill_pick.h"
 #include "../sched_v7/restore_ancestors.h"
 #include "batch_step_control.h"
+#if KIMI_VISION
+#include "vision_transport.h"
+#endif
 #include "../sched_v7/prefill_plan.h"
 
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
@@ -728,91 +731,125 @@ struct EngineInit {
 #if KIMI_VISION
     std::string vision_pack;
     uint64_t vision_bytes{};
-    uint64_t vision_available{};
+    kimi::vision::PackOffer offers[KIMI_TP_RANKS]{};
     kimi::mla_mirror::PrefillBudget vision_prefill{};
 
-    // Only rank zero sees the optional pack. Share its resident cost before any
-    // scheduler clips its pool; StartupDigest then verifies the actual capacity.
     bool discover_vision() {
-        if (kimi::host_mem_available_bytes(vision_available) != cudaSuccess) vision_available = 0;
-        if (!cfg->rank && eng->use_prefill_v7 && (cfg->world_size == 1 || eng->has_ctrl)) {
+        auto& tower = eng->vision;
+        if (!eng->has_ctrl && cfg->world_size != 1) return true;
+        auto& local = offers[cfg->rank];
+        if (kimi::host_mem_available_bytes(local.available) != cudaSuccess) local.available = 0;
+        if (eng->use_prefill_v7) {
             try {
                 vision_pack = vision_pack.empty() ? std::string(cfg->pack_path) + "/vision.kimi"
                     : vision_pack.substr(0, vision_pack.rfind('/') + 1) + "vision.kimi";
-                vision_bytes = eng->vision.reservation(vision_pack, vision_available);
-            } catch (const std::exception&) { vision_bytes = 0; }
+                tower.probe(vision_pack, local);
+            } catch (const std::exception&) { local.reservation = 0; }
         }
-        return !eng->has_ctrl || (cfg->rank
-            ? kimi_comm_v5_recv_ctrl_idle(eng->comm, &vision_bytes, sizeof(vision_bytes))
-            : kimi_comm_v5_bcast_ctrl(eng->comm, &vision_bytes, sizeof(vision_bytes)));
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, offers, sizeof(local))) return false;
+        uint64_t available[KIMI_TP_RANKS]{};
+        for (uint32_t r = 0; r < cfg->world_size; ++r) available[r] = offers[r].available;
+        tower.preferred_rank = kimi::vision::preferred_rank(available, cfg->world_size);
+        return true;
     }
 
-    // Charge weights and the full lazy workspace before sizing the KV pool.
-    void reserve_vision(kimi::mla_mirror::PrefillBudget prefill, uint64_t ceiling, uint64_t min_kv_bytes,
-                        uint64_t& total, uint64_t& fixed, uint64_t& transport) {
-        vision_prefill = prefill;
-        const auto requested = vision_bytes;
-        vision_bytes = kimi::vision::fit_reservation(vision_bytes, ceiling, total, fixed, min_kv_bytes,
-                                                    env_pool_toks == 0);
-        if (requested && !vision_bytes && !cfg->rank)
-            std::fprintf(stderr, "[vision] refused: rank 0 memory plan cannot fit the tower and KV floor\n");
-        fixed += vision_bytes;
-        total += vision_bytes;
-        transport += vision_bytes;
-        ram_plan_lazy += vision_bytes;
+    using TowerBudget = kimi::vision::TowerBudget;
+    TowerBudget budgets[KIMI_TP_RANKS]{};
+    uint32_t planned_pages{};
+    bool vision_plan_available{};
+
+    bool plan_vision(uint64_t ceiling, uint64_t floor, uint64_t total, uint64_t fixed, uint64_t page,
+                     const SchedConfig& sc) {
+        auto& tower = eng->vision;
+        const auto rank = cfg->rank;
+        auto& b = budgets[rank];
+        const bool automatic = !env_pool_toks;
+        auto pages = [&](uint64_t charge) {
+            if (total + charge > ceiling && (fixed + charge > ceiling || floor > ceiling - fixed - charge)) return 0u;
+            return kimi::vision::plan_pages(ceiling, total + charge, fixed + charge, page,
+                                            sc.world_size, sc.kv_phys_pages, automatic);
+        };
+        const auto cost = offers[rank].reservation + (rank ? tower.input_bytes : 0);
+        b = {kimi::vision::reservation_room(ceiling, total, fixed, floor, automatic),
+             offers[rank].available, pages(0), pages(cost), b.cache_tokens};
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, budgets, sizeof(b))) return false;
+        tower.rank = kimi::vision::tower_rank(offers, cfg->world_size, budgets, tower.input_bytes);
+        planned_pages = kimi::vision::shared_pages(budgets, cfg->world_size, tower.rank);
+        for (uint32_t r = 0; r < cfg->world_size; ++r)
+            cache_pool_tokens = std::min(cache_pool_tokens, budgets[r].cache_tokens);
+        vision_bytes = rank == tower.rank ? cost : 0;
+        if (tower.rank == UINT32_MAX && !rank) {
+            std::fprintf(stderr, "[vision] refused: memory plan cannot fit the tower and KV floor\n");
+        }
+        return true;
     }
 
-    // Gather the pre-planner samples after StartupDigest has checked the protocol version.
-    // The rank-0 pack and control transport are still required for actual image service.
-    bool agree_vision_rank() {
-        uint64_t available[KIMI_TP_RANKS];
-        std::fill_n(available, cfg->world_size, UINT64_MAX);
-        available[cfg->rank] = vision_available;
-        auto* bytes = reinterpret_cast<uint8_t*>(available);
-        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, bytes, bytes,
-                                                                    cfg->world_size * sizeof(uint64_t))) return false;
-        if (eng->has_ctrl || cfg->world_size == 1)
-            eng->vision.preferred_rank = kimi::vision::preferred_rank(available, cfg->world_size);
+    bool select_live_tower(uint64_t& available) {
+        auto& tower = eng->vision;
+        if (tower.rank == UINT32_MAX) return true;
+        const auto rank = cfg->rank;
+        const auto keep = (256ull << 20) +
+            vision_prefill.outstanding(eng->pf_v7_ws.initialized, legacy_prefill_ready());
+        auto& b = budgets[rank];
+        b.upload_room = kimi::host_mem_available_bytes(available) == cudaSuccess && available > keep
+                            ? available - keep : 0;
+        available = b.upload_room;
+        if (b.owner_pages < planned_pages) b.room = 0;
+        if (rank != tower.rank) {
+            const auto used = eng->ram_plan.total();
+            const auto limit = eng->ram_plan.ceiling;
+            b.room = std::min(b.room, limit - std::min(used, limit));
+        }
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, budgets, sizeof(b))) return false;
+        const auto new_rank = kimi::vision::tower_rank(offers, cfg->world_size, budgets, tower.input_bytes);
+        const auto text_charge = eng->ram_plan.charged(Charge::startup) - vision_bytes;
+        vision_bytes = rank == new_rank ? offers[rank].reservation + (rank ? tower.input_bytes : 0) : 0;
+        eng->ram_plan.set(Charge::startup, text_charge + vision_bytes);
+        tower.rank = new_rank;
+        if (new_rank != UINT32_MAX) tower.pack_checksum = offers[new_rank].checksum;
         return true;
     }
 
     KimiFastStatus init_vision() {
-        if (!agree_vision_rank()) return KIMI_FAST_ERR_RDMA;
         auto& tower = eng->vision;
-        uint8_t ready = vision_bytes && eng->graphs_captured && eng->use_prefill_v7 && eng->sched &&
+        uint64_t available{};
+        if (!select_live_tower(available)) return KIMI_FAST_ERR_RDMA;
+        uint8_t ready = tower.rank != UINT32_MAX && eng->graphs_captured && eng->use_prefill_v7 && eng->sched &&
                         (cfg->world_size == 1 || (eng->has_ctrl && eng->rdma_enabled && !eng->comm_mem.loopback_mode));
-        if (!cfg->rank && ready) {
+        if (cfg->rank == tower.rank && ready) {
             try {
-                uint64_t avail = 0;
-                constexpr uint64_t runtime_margin = 256ull << 20;
-                const uint64_t keep = runtime_margin +
-                    vision_prefill.outstanding(eng->pf_v7_ws.initialized, legacy_prefill_ready());
-                ready = ram_plan_ok && kimi::host_mem_available_bytes(avail) == cudaSuccess && avail > keep;
-                if (!ready) std::fprintf(stderr, "[vision] refused: insufficient rank 0 runtime headroom\n");
-                if (ready) ready = tower.load(vision_pack, vision_bytes, avail - keep, eng->stream_main);
+                if (tower.rank) {
+                    tower.received.reset(new float[tower.input_bytes / sizeof(float)]);
+                    available -= tower.input_bytes;
+                }
+                ready = tower.load(vision_pack, offers[tower.rank].reservation, available, eng->stream_main) &&
+                        tower.encoder.weights().pack_checksum == tower.pack_checksum;
             } catch (const std::exception&) { ready = 0; }
         }
         if (ready) {
             try { tower.plan.dst_bank_rows.reserve(tower.max_rows); }
             catch (const std::bad_alloc&) { ready = 0; }
         }
-        // A cold read, verification and upload can outlast the readiness vote deadline.
-        uint8_t loaded = ready;
-        if (eng->has_ctrl && !(cfg->rank ? kimi_comm_v5_recv_ctrl_idle(eng->comm, &loaded, 1)
-                                         : kimi_comm_v5_bcast_ctrl(eng->comm, &loaded, 1)))
-            return KIMI_FAST_ERR_RDMA;
-        ready &= loaded;
-        uint8_t agreed = ready;
-        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &agreed, 1))
-            return KIMI_FAST_ERR_RDMA;
-        tower.enabled = agreed != 0;
-        if (!tower.enabled) tower.release();
+        struct Loaded { uint64_t checksum; uint32_t rank, ready; };
+        Loaded votes[KIMI_TP_RANKS]{};
+        votes[cfg->rank] = {tower.pack_checksum, tower.rank, ready};
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, votes, sizeof(Loaded))) return KIMI_FAST_ERR_RDMA;
+        tower.enabled = std::all_of(votes, votes + cfg->world_size, [&](const Loaded& peer) {
+            return peer.ready && peer.rank == votes[0].rank && peer.checksum == votes[0].checksum;
+        });
+        if (!tower.enabled) {
+            tower.release();
+            eng->ram_plan.set(Charge::startup, eng->ram_plan.charged(Charge::startup) - vision_bytes);
+        }
+        if (eng->has_ctrl && (!tower.enabled || !tower.rank)) kimi_comm_v5_close_vision_listener(eng->comm);
         if (!cfg->rank)
-            std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%s (rank-0 patch input)\n",
+            std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%d (rank-0 patch input)\n",
                          tower.enabled ? "on" : "off", tower.preferred_rank == UINT32_MAX ? -1 : int(tower.preferred_rank),
-                         tower.enabled ? "0" : "none");
-        if (!cfg->rank && tower.enabled)
-            std::fprintf(stderr, "[vision] workspace is lazy (%.1f MiB)\n", double(tower.workspace_bytes()) / (1u << 20));
+                         tower.enabled ? int(tower.rank) : -1);
+        if (tower.enabled && cfg->rank == tower.rank)
+            std::fprintf(stderr, "[vision r%u] loaded checksum=%016llx weights=%.1f MiB lazy_workspace=%.1f MiB\n",
+                         cfg->rank, static_cast<unsigned long long>(tower.pack_checksum),
+                         double(tower.encoder.weights().slab_bytes) / (1u << 20), double(tower.workspace_bytes()) / (1u << 20));
         return KIMI_FAST_OK;
     }
 #endif
@@ -1428,6 +1465,49 @@ struct EngineInit {
         return bytes;
     }
 
+    void set_pool_pages(SchedConfig& sc, uint32_t max_fit_pages) {
+        sc.kv_phys_pages    = max_fit_pages;
+        eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
+        if (eng->max_context_tokens > eng->kv_pool_tokens) {
+            eng->max_context_tokens = eng->kv_pool_tokens;
+        }
+        eng->max_seq_pages = std::max<uint32_t>(
+            (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, sc.kv_phys_pages);
+        sc.max_seq_pages   = eng->max_seq_pages;
+    }
+
+    SchedConfig scheduler_config() {
+        SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        sc.max_seqs               = std::max<uint32_t>(eng->max_concurrency * 2u, 16u);
+        sc.max_batch_rows         = SCHED_MAX_BATCH_ROWS;
+        sc.world_size             = (eng->sharded_kv && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u)
+                                        ? cfg->world_size : 1u;
+        sc.tree_log_decode        = 1u;
+        sc.repl_kv_pages           = sc.world_size > 1u ? 64u : 0u;
+        sc.rank                   = (sc.world_size > 1u) ? cfg->rank : 0u;
+        sc.num_kda_layers         = uint32_t(eng->kda_states.size());
+        sc.num_mla_layers         = uint32_t(eng->ctx_pools.size());
+        sc.kv_precision           = SCHED_KV_BF16_EXACT;
+        sc.kv_phys_pages          = std::max<uint32_t>((eng->kv_pool_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, 16u);
+        eng->max_seq_pages        = std::max<uint32_t>(eng->max_seq_pages, sc.kv_phys_pages);
+        sc.max_seq_pages          = eng->max_seq_pages;
+        if (eng->opt_kda_slots > 0u) {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->opt_kda_slots, 2u);
+        } else if (eng->num_layers >= 64u) {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
+        } else {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency * 2u + 16u, 32u);
+        }
+        sc.allocate_gpu_slabs     = 1u;
+        sc.gpu_kv_pages_cap       = 0u;
+        sc.resident_weights_bytes = 0ull;
+        sc.arena_bytes            = 0ull;
+        sc.reserve_bytes          = 0ull;
+        sc.usable_mem_bytes       = 128ull << 30;
+        sc.model_precision_id     = 0x4B33314B315035ull ^ uint64_t(eng->num_layers);
+        return sc;
+    }
+
     KimiFastStatus init_scheduler() {
         // Initialize SAM and sched_v7 before the mesh agrees on readiness.
         if (eng->sam_enabled && eng->has_dspark_loaded()) {
@@ -1451,34 +1531,7 @@ struct EngineInit {
             }
         }
         {
-            SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-            sc.max_seqs               = std::max<uint32_t>(eng->max_concurrency * 2u, 16u);
-            sc.max_batch_rows         = SCHED_MAX_BATCH_ROWS;
-            sc.world_size             = (eng->sharded_kv && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u)
-                                            ? cfg->world_size : 1u;
-            sc.tree_log_decode        = 1u;
-            sc.repl_kv_pages           = sc.world_size > 1u ? 64u : 0u;
-            sc.rank                   = (sc.world_size > 1u) ? cfg->rank : 0u;
-            sc.num_kda_layers         = uint32_t(eng->kda_states.size());
-            sc.num_mla_layers         = uint32_t(eng->ctx_pools.size());
-            sc.kv_precision           = SCHED_KV_BF16_EXACT;
-            sc.kv_phys_pages          = std::max<uint32_t>((eng->kv_pool_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, 16u);
-            eng->max_seq_pages        = std::max<uint32_t>(eng->max_seq_pages, sc.kv_phys_pages);
-            sc.max_seq_pages          = eng->max_seq_pages;
-            if (eng->opt_kda_slots > 0u) {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->opt_kda_slots, 2u);
-            } else if (eng->num_layers >= 64u) {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
-            } else {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency * 2u + 16u, 32u);
-            }
-            sc.allocate_gpu_slabs     = 1u;
-            sc.gpu_kv_pages_cap       = 0u;
-            sc.resident_weights_bytes = 0ull;
-            sc.arena_bytes            = 0ull;
-            sc.reserve_bytes          = 0ull;
-            sc.usable_mem_bytes       = 128ull << 30;
-            sc.model_precision_id     = 0x4B33314B315035ull ^ uint64_t(eng->num_layers);
+            SchedConfig sc = scheduler_config();
 
 #if KIMI_MLA_LOCAL_MIRROR
             const uint64_t mirror_bytes = eng->mirror_reservation_bytes();
@@ -1486,7 +1539,18 @@ struct EngineInit {
             // Node RAM OOM guard (default 116 GiB ceiling on 128 GB DGX Spark):
             // computes exact sched_v7 slab + weights + peak prefill/batch lazy workspaces!
             SchedPhysicalPlan plan{};
-            if (sched_v7_compute_physical_plan(&sc, &plan) == SCHED_OK) {
+            const bool have_plan = sched_v7_compute_physical_plan(&sc, &plan) == SCHED_OK;
+#if KIMI_VISION
+            if (kimi::vision::tower_rank(offers, cfg->world_size) != UINT32_MAX) {
+                uint8_t local = have_plan, all = local;
+                if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &all, 1)) {
+                    delete eng;
+                    return KIMI_FAST_ERR_RDMA;
+                }
+                vision_plan_available = all;
+            }
+#endif
+            if (have_plan) {
                 // Use the largest TP6 vocabulary shard for a rank-uniform admission decision.
                 const uint64_t draft_head_bytes = eng->has_dspark_loaded()
                     ? 27312ull * (DSPARK_HIDDEN / 32) * 18 +
@@ -1646,12 +1710,34 @@ struct EngineInit {
 #endif
                 ram_plan_lazy = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
 #if KIMI_VISION
-                reserve_vision({est_pf_v7, est_pf_ws}, NODE_RAM_CEILING, min_local_pages * per_local_page, est_total,
-                               base_fixed, transport_bytes);
+                vision_prefill = {est_pf_v7, est_pf_ws};
+                if (vision_plan_available) {
+                    const auto cache_transport = transport_bytes + est_checks
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                        + super_growth
 #endif
-                ram_plan_ok      = true;
+                        ;
+                    budgets[cfg->rank].cache_tokens = est_total <= NODE_RAM_CEILING || !per_local_page ? cache_pool_tokens :
+                        kimi::startup_digest_cache_pool_tokens(cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed,
+                            draft_growth, cache_transport, per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
+                    if (!plan_vision(NODE_RAM_CEILING, min_local_pages * per_local_page, est_total, base_fixed,
+                                     per_local_page, sc)) { delete eng; return KIMI_FAST_ERR_RDMA; }
+                }
+#endif
                 eng->ram_plan.set(Charge::startup, std::min<uint64_t>(est_total, NODE_RAM_CEILING));
+                ram_plan_ok      = true;
                 eng->ram_plan.ceiling = NODE_RAM_CEILING;
+#if KIMI_VISION
+                if (vision_plan_available) {
+                    if (planned_pages < 16u) return agree_ram_plan(false);
+                    if (planned_pages < sc.kv_phys_pages) {
+                        set_pool_pages(sc, planned_pages);
+                        est_total = base_fixed + ((planned_pages + sc.world_size - 1) / sc.world_size) * per_local_page;
+                    }
+                    ram_plan_lazy += vision_bytes;
+                    eng->ram_plan.set(Charge::startup, est_total + vision_bytes);
+                } else
+#endif
                 if (est_total > NODE_RAM_CEILING) {
 #if KIMI_MLA_LOCAL_MIRROR
                     // Fixed reservations survive automatic KV pool sizing. Leave enough pages to enter the window.
@@ -1685,14 +1771,7 @@ struct EngineInit {
                         transport_bytes + est_checks,
 #endif
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
-                    sc.kv_phys_pages    = max_fit_pages;
-                    eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
-                    if (eng->max_context_tokens > eng->kv_pool_tokens) {
-                        eng->max_context_tokens = eng->kv_pool_tokens;
-                    }
-                    eng->max_seq_pages = std::max<uint32_t>(
-                        (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, sc.kv_phys_pages);
-                    sc.max_seq_pages   = eng->max_seq_pages;
+                    set_pool_pages(sc, max_fit_pages);
                 }
             }
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
@@ -4981,7 +5060,7 @@ int32_t exec_batch_acquire_local(
     auto& m = reset_batch_seq(eng, sid, n_prompt);
     m.cache_images = acquire.images;
 #if KIMI_VISION
-    if (image_rows) eng->vision.lease.acquire(sid, eng->vision.descriptor(image_rows), pm.matched_tokens);
+    if (image_rows) eng->vision.begin_batch_image(sid, image_rows, pm.matched_tokens);
 #endif
     m.active            = true;
     m.seq_id            = sid;
@@ -7828,7 +7907,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     for (auto& m : eng->batch_seqs) m.cold_producers &= ~(uint64_t{1} << seq_id);
 #endif
 #if KIMI_VISION
-    if (!eng->cfg.rank && eng->batch_seqs[seq_id].cache_images)
+    if (eng->batch_seqs[seq_id].cache_images)
         eng->vision.finish_batch_image(seq_id);
     else
         eng->vision.lease.release(seq_id);
@@ -8162,18 +8241,17 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             break;
         }
 #if KIMI_VISION
-        if (cmd.op == CTRL_SINGLE_VISION) {
-            auto& v = eng->vision;
-            if (!v.enabled || cmd.count > v.max_rows) return KIMI_FAST_ERR_INVALID_ARG;
-            eng->clear_prefill_vision_inject();
-            v.single_active = cmd.count != 0;
-            if (cmd.count) {
-                if (!kimi_comm_v5_recv_ctrl(eng->comm, v.positions, size_t(cmd.count) * sizeof(uint32_t)))
-                    return KIMI_FAST_ERR_RDMA;
-                eng->pending_vision_inject = {nullptr, v.positions, cmd.count, kimi::vision::kPlaceholderTokenId, &v.plan};
-            }
+        if (cmd.op == CTRL_SINGLE_VISION || cmd.op == CTRL_VISION_PLAN) {
+            const int rc = kimi::vision::receive_vision(*eng, cmd);
+            if (rc && rc != KIMI_BATCH_ERR_VISION_WORKSPACE && rc != KIMI_BATCH_ERR_VISION_TRANSFER && rc != KIMI_BATCH_ERR_CUDA)
+                return KIMI_FAST_ERR_RDMA;
             continue;
         }
+        auto workspace_lock = (cmd.op == CTRL_PREFILL || cmd.op == CTRL_VERIFY || cmd.op == CTRL_BATCH_STEP
+#if KIMI_TURBO_PREFILL_DYNK
+                               || cmd.op == CTRL_PREFILL_REMAINING
+#endif
+                              ) ? eng->vision.lock_for_forward() : std::unique_lock<std::mutex>();
 #endif
         if (cmd.op == CTRL_PREFILL
 #if KIMI_TURBO_PREFILL_DYNK
@@ -8276,15 +8354,23 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_RDMA;
             }
 #if KIMI_VISION
-            if (cmd.start_pos && !kimi_comm_v5_recv_ctrl(eng->comm, &eng->vision.cache_images,
-                                                          sizeof(eng->vision.cache_images))) return KIMI_FAST_ERR_RDMA;
-            if (cmd.start_pos && eng->vision.cache_images.count > kimi::prefix::Images::capacity)
+            uint32_t image_sid{}, image_hit{};
+            if (cmd.start_pos && (cmd.start_pos != eng->vision.patch_plan.rows ||
+                !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos) || !eng->vision.bind_cache_images()))
                 return KIMI_FAST_ERR_INVALID_ARG;
-            if (cmd.start_pos && !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos)) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
+#if KIMI_VISION
+                                                   &image_sid, &image_hit, cmd.start_pos);
+            if (!arc && cmd.start_pos) {
+                arc = kimi::vision::project_batch(*eng, image_sid, image_hit, nullptr);
+                // Rank zero releases the admitted sequence on a projection failure.
+                if (arc == KIMI_BATCH_ERR_VISION_WORKSPACE || arc == KIMI_BATCH_ERR_VISION_TRANSFER || arc == KIMI_BATCH_ERR_CUDA) continue;
+            }
+#else
                                                    nullptr, nullptr, cmd.start_pos);
+#endif
 #if KIMI_COALESCE_COLD_PREFIX
             if (arc == KIMI_BATCH_ERR_PREFIX_WAIT) continue;
 #endif
@@ -8380,7 +8466,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
 #if KIMI_VISION
     out_caps->reserved[0] = eng->vision.enabled;
     if (eng->vision.preferred_rank != UINT32_MAX) out_caps->reserved[1] = eng->vision.preferred_rank + 1u;
-    out_caps->reserved[2] = eng->vision.enabled ? 1u : 0u; // actual rank 0, plus one
+    out_caps->reserved[2] = eng->vision.enabled ? eng->vision.rank + 1u : 0u;
 #endif
     out_caps->supports_logprobs     = 1u;
     out_caps->kv_pool_tokens        = eng->sched ? uint64_t(eng->kv_pool_tokens) : uint64_t(eng->kv_cap);
@@ -8438,10 +8524,6 @@ static int32_t acquire_batch(
             kimi_comm_v5_bcast_ctrl(eng->comm, prompt_tokens, uint64_t(n_prompt) * sizeof(uint32_t)) == 0) {
             return KIMI_BATCH_ERR_RDMA;
         }
-#if KIMI_VISION
-        if (cmd.start_pos && !kimi_comm_v5_bcast_ctrl(eng->comm, &eng->vision.cache_images,
-                                                     sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
-#endif
     }
     return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
                                     out_seq_id, out_prefix_hit_tokens, image_rows);
@@ -8458,34 +8540,28 @@ static int32_t acquire_batch(
 }
 
 #if KIMI_VISION
+void kimi_fast_set_image_cancel(KimiFastHandle* h, int (*cancel)(const void*), const void* context) {
+    h->eng->vision.cancel = cancel;
+    h->eng->vision.cancel_context = context;
+}
+
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n,
                                 const KimiVisionImage* images, uint32_t count) {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto& e = *h->eng;
     auto& v = e.vision;
     if (e.cfg.rank || !v.enabled || e.active_seq_count() || n > e.kv_cap) return KIMI_BATCH_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lock(v.workspace_mutex);
     const auto rows = v.validate(images, count);
     if (count) {
         if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
-        if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
-        e.pending_vision_inject = v.descriptor(rows);
-        bool ok = false;
-        try { ok = v.project(images, count, e.stream_main); }
-        catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
-        if (!ok) {
-            e.clear_prefill_vision_inject();
-            return KIMI_BATCH_ERR_CUDA;
-        }
-    } else {
-        e.clear_prefill_vision_inject();
+        const int rc = kimi::vision::send_plan(e, images, count, rows, nullptr);
+        if (rc) return rc;
     }
-    v.set_single_active(rows != 0);
     CtrlCmd cmd{CTRL_SINGLE_VISION, 0, rows, 0};
     if (e.has_ctrl && (!kimi_comm_v5_bcast_ctrl(e.comm, &cmd, sizeof(cmd)) ||
         (rows && !kimi_comm_v5_bcast_ctrl(e.comm, v.positions, size_t(rows) * sizeof(uint32_t)))))
         return acquire_exception_status(h, KIMI_BATCH_ERR_RDMA);
-    return KIMI_BATCH_OK;
+    return kimi::vision::install_single(e, rows, images);
 }
 
 int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n, uint64_t seed,
@@ -8502,25 +8578,21 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* t
     auto& e = *h->eng;
     auto& v = e.vision;
     if (e.cfg.rank || !v.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
-    std::unique_lock<std::mutex> lock(v.workspace_mutex);
     if (v.lease.owner != UINT32_MAX) {
         *sid = v.lease.owner;
         return KIMI_BATCH_ERR_PREFIX_WAIT;  // front retries on this sequence's next progress or release
     }
     const auto rows = v.validate(images, count);
-    if (!v.bind(tokens, n, rows) || !v.bind_cache_images(images, count, hashes))
-        return KIMI_BATCH_ERR_INVALID_ARG;
-    if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
-    int32_t rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
-    if (rc != KIMI_BATCH_OK) return rc;
-    ++v.active_images;
-    if (v.lease.owner != *sid) return KIMI_BATCH_OK;
-    try {
-        if (v.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
-    } catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
-    lock.unlock();
-    rc = kimi_fast_seq_release(h, *sid);
-    return rc == KIMI_BATCH_OK ? KIMI_BATCH_ERR_CUDA : rc;
+    if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
+    int32_t rc = kimi::vision::send_plan(e, images, count, rows, hashes);
+    if (rc) return rc;
+    if (!v.bind_cache_images()) return KIMI_BATCH_ERR_INVALID_ARG;
+    rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
+    if (rc) return rc;
+    rc = kimi::vision::project_batch(e, *sid, *hit, images);
+    if (rc != KIMI_BATCH_ERR_VISION_WORKSPACE && rc != KIMI_BATCH_ERR_VISION_TRANSFER && rc != KIMI_BATCH_ERR_CUDA) return rc;
+    const int release = kimi_fast_seq_release(h, *sid);
+    return release ? release : rc;
 }
 #endif
 

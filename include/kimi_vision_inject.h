@@ -30,17 +30,18 @@ inline bool collect_positions(const uint32_t* tokens, uint32_t n, uint32_t* posi
 #endif
 
 // Passed into PrefillV7RunArgs (and set on KimiEngine before prefill) when KIMI_VISION=1.
-// `d_embeds_r0` lives on rank 0 ([num_embeds, 7168] BF16); it may be nullptr on ranks 1..5 in TP6 RDMA mode.
+// `d_embeds_r0` lives on the source rank ([num_embeds, 7168] BF16); it may be nullptr on the other ranks in TP6 RDMA mode.
 // `h_positions` (length `num_embeds`, strictly ascending absolute prompt token positions) is identical on all ranks.
 // If `h_positions == nullptr` and `start_pos == 0`, positions are derived by scanning `h_tokens[j] == placeholder_id`.
 struct ChunkInjectPlan;
 struct InjectDesc {
-    const void*     d_embeds_r0    = nullptr;  // const __nv_bfloat16* on rank 0 ([num_embeds, 7168])
+    const void*     d_embeds_r0    = nullptr;  // const __nv_bfloat16* on the source ([num_embeds, 7168])
     const uint32_t* h_positions    = nullptr;  // [num_embeds] strictly ascending absolute prompt positions (nullable)
     uint32_t        num_embeds     = 0u;
     uint32_t        placeholder_id = kPlaceholderTokenId;
 #if KIMI_VISION
     ChunkInjectPlan* scratch = nullptr;  // reserved for this sequence on each rank
+    uint32_t source_rank = 0;
 #endif
 };
 
@@ -118,7 +119,7 @@ inline int32_t map_chunk_pos_to_bank_row(uint32_t local_pos, const ChunkInjectLa
 }
 
 // Deterministic rank-uniform planner for one prefill chunk [start_pos, start_pos + M).
-// Returns false on invalid/unsorted positions, mismatched placeholder tokens, or missing d_embeds_r0 on rank 0.
+// Returns false on invalid/unsorted positions, mismatched placeholder tokens, or missing embeddings on the source rank.
 inline bool plan_chunk_injection(
     const uint32_t* h_tokens,
     uint32_t M,

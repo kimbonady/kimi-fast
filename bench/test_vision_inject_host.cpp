@@ -1,6 +1,13 @@
 // bench/test_vision_inject_host.cpp — Host unit test for KIMI_VISION chunk injection planner.
 #include "../include/kimi_vision_inject.h"
 #include "../src/vision_memory.h"
+#if KIMI_VISION
+#include "../src/vision_patch_plan.h"
+#include "../comm_v5/vision_socket.h"
+#include <atomic>
+#include <thread>
+#include <cstring>
+#endif
 
 constexpr uint64_t mixed_free[] = {57, 65, 71, 68, 71, 60};
 constexpr uint64_t missing_free[] = {0, 0};
@@ -8,10 +15,9 @@ static_assert(kimi::vision::preferred_rank(mixed_free, 6) == 2);
 static_assert(kimi::vision::preferred_rank(mixed_free, 1) == 0);
 static_assert(kimi::vision::preferred_rank(missing_free, 2) == UINT32_MAX);
 
-static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, true) == 5);
-static_assert(kimi::vision::fit_reservation(6, 116, 121, 106, 5, true) == 0);
-static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, false) == 0);
-static_assert(kimi::vision::fit_reservation(5, 116, 111, 106, 5, false) == 5);
+static_assert(kimi::vision::reservation_room(116, 121, 106, 5, true) == 5);
+static_assert(kimi::vision::reservation_room(116, 121, 106, 5, false) == 0);
+static_assert(kimi::vision::reservation_room(116, 111, 106, 5, false) == 5);
 
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +44,186 @@ uint32_t owner_begin(uint32_t rank, uint32_t total, uint32_t ranks) {
     const uint32_t rem = total % ranks;
     return rank * q + (rank < rem ? rank : rem);
 }
+
+#if KIMI_VISION
+void test_tower_placement() {
+    using namespace kimi::vision;
+    PackOffer offers[6]{{50, 0, 0, 0}, {68, 0, 0, 0}, {71, 0, 0, 0}, {71, 0, 0, 0}, {66, 0, 0, 0}, {62, 0, 0, 0}};
+    CHECK(tower_rank(offers, 6) == UINT32_MAX, "absent packs");
+    offers[0] = {50, 20, 123, 1};
+    CHECK(tower_rank(offers, 6) == 0, "rank-zero-only pack");
+    offers[2] = {71, 20, 124, 1};
+    offers[4] = {66, 20, 123, 1};
+    CHECK(tower_rank(offers, 6) == 4, "skip higher-memory mismatching pack");
+    TowerBudget budgets[6]{};
+    for (auto& b : budgets) b.room = 20;
+    CHECK(tower_rank(offers, 6, budgets, 1) == 0, "fixed plan fits rank zero only");
+    budgets[0].room = 19;
+    CHECK(tower_rank(offers, 6, budgets, 1) == UINT32_MAX, "no feasible tower");
+    offers[2].checksum = 123;
+    offers[3] = offers[2];
+    CHECK(tower_rank(offers, 6) == 2, "lowest matching tied rank");
+    offers[0].reservation = 0;
+    offers[0].checksum = 777;
+    CHECK(tower_rank(offers, 6) == UINT32_MAX, "rank zero too small, conflicting remote weights");
+    offers[0].header_present = 0;
+    CHECK(tower_rank(offers, 6) == 2, "remote-only verified pack");
+    offers[2].available = 0;
+    CHECK(tower_rank(offers, 6) == 3, "missing memory sample");
+    offers[0] = {50, 20, 123, 1, 40};
+    offers[4] = {60, 20, 123, 1, 40};
+    for (auto& b : budgets) b = {0, 0, 96, 0};
+    budgets[4] = {21, 41, 96, 80};
+    CHECK(tower_rank(offers, 6, budgets, 1) == 4, "only rank four has plan room");
+    CHECK(shared_pages(budgets, 6, 4) == 80, "owner clips the shared pool");
+    budgets[1].text_pages = 64;
+    CHECK(shared_pages(budgets, 6, 4) == 64, "text-only rank clips the shared pool");
+    budgets[0] = {20, 40, 96, 96};
+    budgets[4].upload_room = 40;
+    CHECK(tower_rank(offers, 6, budgets, 1) == 0, "remote receive slab exceeds upload room");
+    CHECK(plan_pages(116, 117, 80, 2, 6, 120, true) == 108, "automatic clipped pages");
+    CHECK(plan_pages(116, 117, 80, 2, 6, 120, false) == 0, "fixed pages must fit");
+}
+
+void test_vote_deadline() {
+    using namespace kimi::vision;
+    for (uint32_t rank : {0u, 1u}) {
+        int fds[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds), "silent control peer");
+        ImageVote votes[2]{};
+        const auto start = SocketClock::now();
+        CHECK(request_vote(rank, 2, fds, votes, start + std::chrono::milliseconds(30), {}, {}) ==
+              KIMI_BATCH_ERR_RDMA, "silent peer must expire for rank %u", rank);
+        CHECK(SocketClock::now() - start < std::chrono::seconds(2), "bounded first-byte wait");
+        ::close(fds[0]);
+        ::close(fds[1]);
+    }
+}
+
+void test_socket_recovery() {
+    using namespace kimi::vision;
+    constexpr uint32_t world = 6, tower = 4;
+    int controls[world - 1][2], root[world - 1];
+    for (unsigned r = 1; r < world; ++r) {
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, controls[r - 1]), "control socketpair");
+        root[r - 1] = controls[r - 1][0];
+    }
+    const size_t sizes[] = {8192, 2u << 20};
+    std::vector<uint8_t> pixels(sizes[0] + sizes[1], 0x5a), received(pixels.size());
+    const void* src[] = {pixels.data(), pixels.data() + sizes[0]};
+    void* dst[] = {received.data(), received.data() + sizes[0]};
+    for (bool interrupt : {true, false}) {
+        int upload[2], receiver[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, upload), "payload socketpair");
+        const int small = 8192;
+        CHECK(!setsockopt(upload[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), "limit sender");
+        std::atomic<bool> cancelled{false};
+        const auto deadline = SocketClock::now() + std::chrono::seconds(5);
+        std::thread relay;
+        if (interrupt) {
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, receiver), "interrupted receiver");
+            relay = std::thread([&] {
+                std::vector<uint8_t> prefix(sizes[0] + 4096);
+                CHECK(socket_frame(upload[1], prefix.data(), prefix.size(), deadline), "read into second tensor");
+                CHECK(socket_frame(receiver[0], static_cast<const uint8_t*>(prefix.data()), prefix.size(), deadline),
+                      "deliver partial second tensor");
+                cancelled.store(true);
+                // Only the sender's cancellation can break the back-pressured send.
+                uint8_t discard[8192];
+                size_t bytes_sent = prefix.size();
+                ssize_t n;
+                while ((n = ::recv(upload[1], discard, sizeof(discard), 0)) > 0) bytes_sent += size_t(n);
+                CHECK(bytes_sent < pixels.size(), "sender closed before finishing the second tensor");
+                ::close(upload[1]);
+                ::close(receiver[0]);
+            });
+        }
+        std::thread peers[world];
+        for (unsigned r = 0; r < world; ++r) peers[r] = std::thread([&, r] {
+            auto* ctrl = r ? &controls[r - 1][1] : root;
+            auto vote = [&](int status, uint64_t digest) {
+                ImageVote votes[world]{};
+                votes[r] = {status, digest};
+                return request_vote(r, world, ctrl, votes, deadline, {}, {});
+            };
+            CHECK(!vote(0, 123), "request agreement");
+            bool ok = true;
+            if (!r) {
+                CancelCheck stop{[](const void* ctx) -> int {
+                    return static_cast<const std::atomic<bool>*>(ctx)->load();
+                }, &cancelled};
+                ok = transfer_tensors(upload[0], true, 2, src, nullptr, sizes, deadline, stop);
+            } else if (r == tower) {
+                ok = transfer_tensors(interrupt ? receiver[1] : upload[1], false, 2, nullptr, dst, sizes, deadline);
+            }
+            if (!r || r == tower) CHECK(ok != interrupt, "rank %u transfer result", r);
+            CHECK(vote(ok ? 0 : KIMI_BATCH_ERR_VISION_TRANSFER, 0) ==
+                  (interrupt ? KIMI_BATCH_ERR_VISION_TRANSFER : 0), "rank %u request status", r);
+        });
+        for (auto& peer : peers) peer.join();
+        if (relay.joinable()) relay.join();
+        if (interrupt) {
+            CHECK(received[0] && received[sizes[0]] && !received.back(), "truncated second frame");
+        } else CHECK(received == pixels, "next request completed on all ranks");
+    }
+    for (auto& pair : controls) { ::close(pair[0]); ::close(pair[1]); }
+}
+
+void test_patch_transfer() {
+    using namespace kimi::vision;
+    PatchPlan p{4, 4096, 2, 0, {{128, 126, {}}, {2, 128, {}}}};
+    CHECK(p.valid(4, 4096), "full patch budget with two frames");
+    CHECK(!p.valid(0, 4096) && !p.valid(4, 4095), "source and aggregate row checks");
+    auto bad = p;
+    bad.images[0].gh = UINT32_MAX;
+    CHECK(!bad.valid(4, 4096), "unbounded grid");
+    bad = p;
+    bad.count = UINT32_MAX;
+    CHECK(!bad.valid(4, 4096), "unbounded frame count");
+    std::vector<float> input(size_t(p.rows) * 4 * 588), got(input.size());
+    for (size_t j = 0; j < input.size(); ++j) input[j] = float(int(j % 199) - 99);
+    size_t off = 0;
+    for (auto i = 0u; i < p.count; ++i) {
+        auto& im = p.images[i];
+        const size_t bytes = im.floats() * sizeof(float);
+        kimi_vision::image_content_hash(input.data() + off, im.floats(), im.gh, im.gw, im.hash);
+        const auto* source = reinterpret_cast<const uint8_t*>(input.data() + off);
+        auto* dest = reinterpret_cast<uint8_t*>(got.data() + off);
+        auto receive = [&](size_t available) {
+            size_t cursor = 0;
+            return transfer_frame(dest, bytes, [&](uint8_t* out, size_t want) {
+                const size_t n = std::min({want, available - cursor, size_t(65521)});
+                std::memcpy(out, source + cursor, n);
+                cursor += n;
+                return n;
+            });
+        };
+        CHECK(!receive(bytes / 2), "cancel mid-transfer");
+        CHECK(receive(bytes), "reassemble on next stream");
+        CHECK(im.matches(got.data() + off), "received frame digest");
+        dest[bytes - 1] ^= 1;
+        CHECK(!im.matches(got.data() + off), "rejected corrupt payload");
+        dest[bytes - 1] ^= 1;
+        off += im.floats();
+    }
+    CHECK(input == got, "ordered reassembly");
+    bad = p;
+    ++bad.images[1].hash[1];
+    CHECK(p.digest() != bad.digest(), "plan covers every frame hash");
+    bad = p;
+    std::swap(bad.images[0].gh, bad.images[0].gw);
+    CHECK(p.digest() != bad.digest(), "plan covers grid geometry");
+    const uint32_t positions[] = {7, 8, 21, 22};
+    PatchPlan pair{4, 4, 2, 0, {{2, 4, {}}, {2, 4, {}}}};
+    CHECK(pair.valid(4, 4) && pair.first_uncached(positions, 8) == 0, "partial first image needs both tensors");
+    CHECK(pair.first_uncached(positions, 9) == 1 && pair.first_uncached(positions, 22) == 1,
+          "only second tensor remains");
+    CHECK(pair.first_uncached(positions, 23) == pair.count, "warm hit needs no payload");
+    PatchPlan maximum{4, 4096, 1, 0, {{128, 128, {}}}};
+    CHECK(maximum.valid(4, 4096) && maximum.images[0].floats() * sizeof(float) == 38535168,
+          "maximum image extent");
+}
+#endif
 
 void test_text_only_noop() {
     std::vector<uint32_t> toks(128u, 42u);
@@ -206,6 +392,12 @@ void test_multichunk_and_validation() {
 }  // namespace
 
 int main() {
+#if KIMI_VISION
+    test_tower_placement();
+    test_patch_transfer();
+    test_socket_recovery();
+    test_vote_deadline();
+#endif
     test_text_only_noop();
     test_captured_prefill_tail();
     test_three_layouts_exact_partition();

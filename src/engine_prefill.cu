@@ -1752,14 +1752,14 @@ struct ShardedPrefillStep {
                     }
                 }
 #if KIMI_VISION
-                // Validate vision injection descriptor (including rank-0 d_embeds_r0 != nullptr) BEFORE
-                // sync_ctrl_status so a rank-0-only error fails unanimously without stranding peers.
+                // Validate vision injection descriptor (including the source embedding pointer) BEFORE
+                // sync_ctrl_status so a source error fails unanimously without stranding peers.
                 if (prep_rc == KIMI_BATCH_OK && engine.pending_vision_inject.num_embeds > 0u) {
                     kimi::vision::ChunkInjectLayout vchk_lay{};
                     kimi::vision::ChunkInjectPlan local_plan{};
                     auto* scratch = engine.pending_vision_inject.scratch;
                     auto& vchk_plan = scratch ? *scratch : local_plan;
-                    const bool is_src = !engine.rdma_enabled || (engine.cfg.rank == 0u);
+                    const bool is_src = !engine.rdma_enabled || engine.cfg.rank == engine.pending_vision_inject.source_rank;
                     if (!kimi::vision::plan_chunk_injection(tokens, M, start_pos,
                                                             engine.pending_vision_inject,
                                                             vchk_lay, is_src, vchk_plan)) {

@@ -470,7 +470,7 @@ image input also uses a new transport hello, so it fails even earlier against an
 1. Stop all 6 ranks.
 2. Install `libpng-dev` on the build node and make sure libpng is present on every node (section 1).
 3. Put the same `v1.6.0` `libkimi_fast.so` and `kimi-serve` on every node.
-4. Optional: build `vision.kimi` and put it next to rank 0's pack for image input ([section 8](#image-input)).
+4. Optional: build `vision.kimi` and copy it beside each eligible rank’s pack for image input ([section 8](#image-input)).
    Existing `pack_v6` files keep working without repacking.
 5. Start them together.
 
@@ -480,7 +480,7 @@ These changes can affect an existing setup:
   policy and the special-token guard in `--turbo`). After the upgrade the disk cache starts cold; `v1.5.2` entries
   are not read ([section 7](#7-optional-nvme-prompt-cache)).
 - **Memory:** the local MLA mirror reserves `270 MiB` per rank at boot instead of `432 MiB`, and allocates up to
-  `864 MiB` more on demand above `16,384` tokens. With `vision.kimi`, rank 0 holds `853 MiB` of image-tower weights
+  `864 MiB` more on demand above `16,384` tokens. In the measured rank-0-only deployment, rank 0 held `853 MiB` of image-tower weights
   plus up to about `450 MiB` of working buffers while images are served; we measured `5,030 MiB` free on rank 0
   after boot ([section 8](#8-memory-rules-on-gb10)).
 - **Serving:** the partial-tip cache, replicated head-page reclaim and cold-prefix coalescing are on
@@ -743,18 +743,15 @@ when every rank has room.
 **Bigger KV pool.** A **`2.5M`** (`2,621,440`) token pool is available with `--kv-cache-tokens 2621440`. Larger
 settings are clamped by the engine's unified-RAM guard.
 
-**Image tower (rank 0).** With `vision.kimi` next to the rank-0 pack, rank 0 holds the image tower's weights
-(`853 MiB`). Its working buffers (about `450 MiB`) are allocated on the first image request and freed after `120 s`
-without one, and `kimi-serve` holds at most `512 MiB` of decoded images. We measured `5,030 MiB` free on rank 0
-after boot with the tower loaded (ranks 1–5: `6.7–7.1 GiB`); the free memory at boot varies by a few hundred MiB with
-the system state. If rank 0's
-memory plan cannot fit the tower and the KV floor, boot logs `[vision] refused` and the server stays text-only.
+**Image tower.** The elected rank loads about `853 MiB` of weights and allocates about `485 MiB` of workspace
+on the first uncached image. It frees that workspace after `120 s` idle. A remote tower also reserves `36.75 MiB`
+for receiving patches from rank 0. The HTTP front on rank 0 holds at most `512 MiB` of decoded images.
 
 ### Image input
 
-Since `v1.6.0` the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input by
-default. The engine serves images only when `vision.kimi` lies in the same directory as rank 0's `rank0.kimi` and
-rank 0's memory plan fits it.
+Since `v1.6.0` the engine and server build with `KIMI_VISION` by default. Among ranks with a verified pack,
+matching checksum and sufficient memory, the engine chooses the one with the most free memory at plan time.
+Ties go to the lowest rank. If no tower fits, the server starts in text-only mode.
 
 **Make `vision.kimi` once.** The script downloads only the two files of the upstream `moonshotai/Kimi-K3.1-Pro`
 checkpoint that hold the image tower (`853 MiB`, `168` BF16 tensors) at the pinned revision `80aff651`, checks their
@@ -767,9 +764,13 @@ python3 scripts/fetch_and_pack_vision.py --out <pack dir>/vision.kimi
 # --token <token>     a Hugging Face token (default: $HF_TOKEN)
 ```
 
-Only rank 0 needs the file. Restart the cluster. Rank 0's boot log and `/v1/models` then report `vision: true`;
-`vision_tower_rank` is the rank that loaded the tower (always `0` in this release) and `vision_preferred_rank` the
-rank with the most free memory at boot, for information.
+Copy the identical `vision.kimi` beside `rankN.kimi` on each node eligible to host the tower, then restart all
+ranks. To keep the tower on rank 0, install the file only beside `rank0.kimi`. Match `tower_rank=N` in the
+coordinator’s boot log with `[vision rN] loaded` on the owner and `vision_tower_rank` in `/v1/models`.
+`vision_preferred_rank` reports the rank with the most available memory at discovery.
+
+Compare `MemAvailable` in `/proc/meminfo` on every node at boot, after an uncached image, and after the
+idle workspace release. Use the same KV pool and prefill replica tier for the rank-0-only baseline.
 
 **Requests.** Put images in user messages as `image_url` parts with a base64 data URL:
 
