@@ -34,12 +34,16 @@
 //                                              default off): sched_v7_decision_policy_version(cap) adds it
 //   bit 30      KIMI_PREFILL_NEAR_TAIL_CKPT    the penultimate full page gets its own checkpoint from two full pages on
 //                                              (chunk boundaries and prefix hits; sched_v7/prefill_plan.h)
+//   bit 31      KIMI_POLICY_FILE               decision constants come from the run-time policy record
+//                                              (src/kimi_policy.h), exchanged right after the digest; the bit makes
+//                                              builds with and without the record fail at the digest instead
 // The acceptance-estimator switches KIMI_IRLS_SHORT_PRIOR / KIMI_IRLS_FIRST_REFIT are agreed through
 // StartupDigest.dspark_irls_variant (src/startup_digest.h), not here.
 #pragma once
 
 #include "cold_prefix.h"
 #include "../include/kimi_dspark_tip.h"
+#include "../include/kimi_policy_switch.h"
 
 #include <stdint.h>
 
@@ -127,6 +131,7 @@
 #define SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX (1u << 28)
 #define SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP     (1u << 29)
 #define SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT       (1u << 30)
+#define SCHED_V7_POLICY_BIT_POLICY_FILE          (1u << 31)
 
 // KIMI_WIDE_COPY_MIN_MATCH as bits 16..23 (0 for the default 16).
 #define SCHED_V7_POLICY_MIN_MATCH_BITS(min_match)                                                                    \
@@ -148,7 +153,8 @@
      ((KIMI_REPL_HEAD_DEMOTE) ? SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE : 0u) |                                          \
      ((KIMI_PARTIAL_TIP_CACHE) ? SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE : 0u) |                                        \
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
-     ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
+     ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u) |                                      \
+     ((KIMI_POLICY_FILE) ? SCHED_V7_POLICY_BIT_POLICY_FILE : 0u))
 
 // Cache placement, admission and overlap dispatch use base 118 / 119 when any serving switch is enabled.
 #define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
@@ -177,7 +183,7 @@ constexpr uint32_t kSchedV7PolicySwitchBitTable[] = {
     SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN,  SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
     SCHED_V7_POLICY_BIT_SUPERCHUNK,       SCHED_V7_POLICY_BIT_PACKED_PREFILL,       SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE,
     SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP,
-    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,
+    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,   SCHED_V7_POLICY_BIT_POLICY_FILE,
 };
 constexpr bool sched_v7_policy_bits_distinct() {
     uint32_t seen = SCHED_V7_POLICY_MIN_MATCH_MASK;

@@ -46,7 +46,9 @@ configuration, for A/B runs).
   with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
   `v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
 
-**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
+**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`) and, new in `v1.7.0` and
+still being measured, `KIMI_POLICY_FILE`, `KIMI_STEP_TRACE` and `KIMI_HORIZON_CTX_BANDS` (`work/o-policy`,
+[policy-and-trace.md](policy-and-trace.md)). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
 
 ## StartupDigest (`src/startup_digest.h`)
@@ -158,7 +160,10 @@ digest exchange. On these boots the final readiness vote includes a second byte 
 headroom. A shortfall on any rank clears both bytes.
 
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
-thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
+thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`), and the `KIMIPL01`
+run-time policy record (`KIMI_POLICY_FILE`, decision-policy bit 31; the mismatch report names the differing knobs).
+`KIMI_STEP_TRACE` claims no bit: rank 0 only writes the trace, and no decision reads it. `KIMI_HORIZON_CTX_BANDS`
+(needs `KIMI_POLICY_FILE`) claims none either: the record's `compiled` word and its band table carry it.
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
@@ -191,7 +196,13 @@ injection until its last image row is prefilled (a second one gets the prefix-wa
 `switch_flags` bit (the word is full) but adds its revision above and sets StartupDigest `sam_bypass` bits 1..2 (copy
 policy 1 adaptive, 2 / 3 fixed 32 / 64). Bit 3 identifies the stop-aware proposal format for all modes. Bits 4..31 carry
 a hash of the wide levels, context bands, timing and survival coefficients, and re-probe interval. The NVMe fingerprint retains only bit 0 of this word.
-No branch held back from `v1.6.0` claims a policy bit.
+`v1.7.0` keeps the `v1.6.0` revisions: none of its merges changes the default build's decisions, so the default
+build still has `0x1c0000de`. `KIMI_PREFILL_COMM_OPT` is prefill wire only and `KIMI_VISION`'s tower placement is not
+scheduling. `KIMI_POLICY_FILE` (`work/o-policy`, default off) takes the last free bit, 31 (default build with it
+`0x9c0000de`); its knobs travel in the `KIMIPL01` record, not in bits. `KIMI_HORIZON_CTX_BANDS` and
+`KIMI_STEP_TRACE` claim no bit (see the startup records above). The adaptive wide-copy bet keeps its own compiled
+horizon pricing (`spec_boost_v7/wide_copy_policy.hpp`) whatever the policy file says; the record's `wide.*` section
+stays reserved and zero. With bit 31 assigned, the next scheduling switch has to use a revision or a record.
 
 | Bit | Switch |
 |---|---|
@@ -211,7 +222,7 @@ No branch held back from `v1.6.0` claims a policy bit.
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
-| 31 | free |
+| 31 | `KIMI_POLICY_FILE` (`work/o-policy`): the decision constants come from the run-time policy record, which every rank exchanges after the digest ([policy-and-trace.md](policy-and-trace.md)); later run-time knobs go into that record, not into new bits |
 
 ## Other shared tables
 

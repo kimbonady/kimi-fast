@@ -992,6 +992,8 @@ The defaults below apply when the variable is unset. Set engine configuration co
 | `KIMI_FAST_BATCH_DIGEST_INTERVAL` | 64 steps | Sets the interval between cross-rank batch plan checks. Zero disables them. |
 | `KIMI_FAST_PROFILE` | Off | Set to `1` for one rank-zero GPU stage budget on the fourth static one-stream decode step. |
 | `KIMI_FAST_PROFILE_EVERY` | Unset | With `KIMI_FAST_PROFILE=1`, sample decode steps N, 2N, … across one-stream, batched and wide paths. N is a decimal integer from 1 through 4294967295. Set both variables on every rank for periodic profiling. |
+| `KIMI_FAST_POLICY` | Unset (compiled values) | Builds with `-DKIMI_POLICY_FILE=1` only: path of the run-time decision-policy file ([policy-and-trace.md](policy-and-trace.md)). Set it on every rank (each loads its own copy; differing values refuse to boot). `kimi-serve --policy-file` sets it. |
+| `KIMI_FAST_TRACE` | Unset (off) | Builds with `-DKIMI_STEP_TRACE=1` only: rank 0 writes the binary per-step trace to this path ([policy-and-trace.md](policy-and-trace.md)). `kimi-serve --step-trace` sets it. |
 | `KIMI_FAST_TIMING` | Off | Prints engine configuration and step timing information. |
 | `KIMI_FAST_V8_PROFILE` | Off | Enables profiling for the batched forward pass. |
 | `KIMI_FAST_PREFILL_PROFILE` | Off | Prints rank-zero v7 prefill stage timings. Use `1` for the first chunk or `2` or `all` for every chunk. |

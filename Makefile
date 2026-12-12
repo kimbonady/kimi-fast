@@ -510,7 +510,8 @@ src/engine_batch.o: src/batch_plan_digest.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/profile_schedule.h src/remote_kv_cache.h src/uu_bitmap.h include/kimi_prefill_dynk.h src/c1_residual_fusion.h \
-	src/longctx_ctrl.h src/mla_local_mirror.h src/short_suffix.h sched_v7/sched_policy_version.h
+	src/longctx_ctrl.h src/mla_local_mirror.h src/short_suffix.h sched_v7/sched_policy_version.h \
+	include/kimi_policy_switch.h include/kimi_decode_dynk.h src/kimi_policy.h src/kimi_trace.h
 src/kimi_prefill_v7_bridge.o src/kimi_prefill_v7_replica.o: include/kimi_prefill_dynk.h
 src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
@@ -1001,6 +1002,32 @@ test-host-horizon-variant: | build
 		echo "=== [HOST, $(HORIZON_VARIANT_FLAGS)] $$t ==="; ./$(HOST_VARIANT_DIR)/$$t; \
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
+
+# Run-time policy parameters (src/kimi_policy.h) and the rank-0 step trace (src/kimi_trace.h, scripts/step_trace_dump.py):
+# host tests built with their switch on in every configuration, the rest of EXTRA_CXXFLAGS as given.
+POLICY_HOST_FLAGS = $(filter-out -DKIMI_POLICY_FILE=% -DKIMI_STEP_TRACE=%,$(EXTRA_CXXFLAGS)) -DKIMI_POLICY_FILE=1
+build/host/test_policy: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) $< -o $@
+
+build/host/test_step_trace: bench/test_step_trace_host.cpp src/kimi_trace.h include/kimi_policy_switch.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_STEP_TRACE=1 $< -lpthread -o $@
+
+# The band-aware horizon (KIMI_HORIZON_CTX_BANDS) is tested in its own binary, whatever this build selects.
+build/host/test_policy_bands: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) -DKIMI_HORIZON_CTX_BANDS=1 $< -o $@
+
+.PHONY: test-host-policy
+test-host-policy: build/host/test_policy build/host/test_policy_bands build/host/test_step_trace
+	./build/host/test_policy
+	./build/host/test_policy_bands bench/data/horizon_recorded_trees.txt
+	./build/host/test_step_trace build/host/test_step_trace.ktrace 20000
+	python3 scripts/step_trace_dump.py --check build/host/test_step_trace.ktrace --expect-steps 20000
+	python3 scripts/step_trace_dump.py build/host/test_step_trace.ktrace --limit 8 > build/host/test_step_trace.txt
+	python3 scripts/step_trace_dump.py --self-test
+test-host: test-host-policy
 
 build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7/dsa_threshold.h
 	@mkdir -p $(@D)
