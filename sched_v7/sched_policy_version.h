@@ -34,9 +34,10 @@
 //                                              default off): sched_v7_decision_policy_version(cap) adds it
 //   bit 30      KIMI_PREFILL_NEAR_TAIL_CKPT    the penultimate full page gets its own checkpoint from two full pages on
 //                                              (chunk boundaries and prefix hits; sched_v7/prefill_plan.h)
-//   bit 31      KIMI_POLICY_FILE               decision constants come from the run-time policy record
-//                                              (src/kimi_policy.h), exchanged right after the digest; the bit makes
-//                                              builds with and without the record fail at the digest instead
+//   bit 31      effective turbo control policy (added by startup_apply_control_policy in the engine digest; v1.6.1)
+// Every bit is assigned. KIMI_POLICY_FILE (v1.7.0, default off: decision constants from the run-time policy record,
+// src/kimi_policy.h, exchanged after the digest) adds SCHED_V7_POLICY_FILE_REVISION (20) to the revision in the low
+// byte instead, so builds with and without the record fail at the digest rather than misparse the record stream.
 // The acceptance-estimator switches KIMI_IRLS_SHORT_PRIOR / KIMI_IRLS_FIRST_REFIT are agreed through
 // StartupDigest.dspark_irls_variant (src/startup_digest.h), not here.
 #pragma once
@@ -131,7 +132,8 @@
 #define SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX (1u << 28)
 #define SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP     (1u << 29)
 #define SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT       (1u << 30)
-#define SCHED_V7_POLICY_BIT_POLICY_FILE          (1u << 31)
+// Effective only in the startup digest when the turbo control policy record follows.
+#define SCHED_V7_POLICY_BIT_TURBO_CONTROL        (1u << 31)
 
 // KIMI_WIDE_COPY_MIN_MATCH as bits 16..23 (0 for the default 16).
 #define SCHED_V7_POLICY_MIN_MATCH_BITS(min_match)                                                                    \
@@ -153,8 +155,7 @@
      ((KIMI_REPL_HEAD_DEMOTE) ? SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE : 0u) |                                          \
      ((KIMI_PARTIAL_TIP_CACHE) ? SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE : 0u) |                                        \
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
-     ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u) |                                      \
-     ((KIMI_POLICY_FILE) ? SCHED_V7_POLICY_BIT_POLICY_FILE : 0u))
+     ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
 
 // Cache placement, admission and overlap dispatch use base 118 / 119 when any serving switch is enabled.
 #define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
@@ -166,12 +167,49 @@
 // 130/131 with the serving switches off, 222/223, 226/227, 230/231 with them (the v1.6.0 default is 222), two more
 // with --kv-admission-cap. The low byte stays below 256.
 #define SCHED_V7_COPY_REVISION (KIMI_WIDE_COPY_ADAPTIVE ? (104u + (KIMI_WIDE_COPY_FIXED_CAP / 8u)) : 0u)
-#define SCHED_V7_BUILD_POLICY_VERSION(gate, bits) (SCHED_V7_POLICY_VERSION(gate, bits) + SCHED_V7_COPY_REVISION)
+// KIMI_POLICY_FILE (v1.7.0, include/kimi_policy_switch.h) adds 20 to the revision: the KIMIPL01 policy record follows
+// the digest exactly when the agreed version carries it (sched_v7_policy_version_has_policy_file). Every revision
+// above moves to a value no setting without the record uses (38..41, 138..153, 242..253; static assertion below),
+// and the largest, 233 + 20 = 253, stays below 256. No switch bit is involved, so bit 31 keeps its v1.6.1 meaning.
+#define SCHED_V7_POLICY_FILE_REVISION_STEP 20u
+#define SCHED_V7_POLICY_FILE_REVISION ((KIMI_POLICY_FILE) ? SCHED_V7_POLICY_FILE_REVISION_STEP : 0u)
+#define SCHED_V7_BUILD_POLICY_VERSION(gate, bits) \
+    (SCHED_V7_POLICY_VERSION(gate, bits) + SCHED_V7_COPY_REVISION + SCHED_V7_POLICY_FILE_REVISION)
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 #ifdef __cplusplus
 static_assert(((SCHED_V7_BUILD_POLICY_VERSION(0, SCHED_V7_CACHE_POLICIES | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP)) & 0xFFu) ==
-                  (19u + 100u + 2u + SCHED_V7_COPY_REVISION),
+                  (19u + 100u + 2u + SCHED_V7_COPY_REVISION + SCHED_V7_POLICY_FILE_REVISION),
               "the decision-policy revision carries into a switch bit");
+
+// Whether `rev` is a revision of a build without the policy file: wide-copy gate (18 / 19), serving switches (+100),
+// run-time admission cap (+2) and copy policy (+0 / 104 / 108 / 112).
+constexpr bool sched_v7_base_revision(uint32_t rev) {
+    const uint32_t copy[] = {0u, 104u, 108u, 112u};
+    for (uint32_t gate = 18u; gate <= 19u; ++gate)
+        for (uint32_t serving = 0u; serving <= 100u; serving += 100u)
+            for (uint32_t cap = 0u; cap <= 2u; cap += 2u)
+                for (uint32_t c : copy)
+                    if (gate + serving + cap + c == rev) return true;
+    return false;
+}
+// Whether a decision-policy version (this build's or a peer's) comes from a KIMI_POLICY_FILE build.
+constexpr bool sched_v7_policy_version_has_policy_file(uint32_t version) {
+    const uint32_t rev = version & 0xFFu;
+    return rev >= SCHED_V7_POLICY_FILE_REVISION_STEP && sched_v7_base_revision(rev - SCHED_V7_POLICY_FILE_REVISION_STEP);
+}
+constexpr bool sched_v7_policy_file_revisions_distinct() {
+    for (uint32_t rev = 0u; rev < 256u; ++rev) {
+        if (!sched_v7_base_revision(rev)) continue;
+        const uint32_t with_file = rev + SCHED_V7_POLICY_FILE_REVISION_STEP;
+        if (with_file > 0xFFu || sched_v7_base_revision(with_file) || sched_v7_policy_version_has_policy_file(rev))
+            return false;
+    }
+    return true;
+}
+static_assert(sched_v7_policy_file_revisions_distinct(),
+              "a policy-file revision equals a revision without it, or carries into a switch bit");
+static_assert(sched_v7_policy_version_has_policy_file(SCHED_V7_DECISION_POLICY_VERSION) == (KIMI_POLICY_FILE != 0),
+              "this build's decision-policy version does not identify KIMI_POLICY_FILE");
 #endif
 
 #ifdef __cplusplus
@@ -183,7 +221,7 @@ constexpr uint32_t kSchedV7PolicySwitchBitTable[] = {
     SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN,  SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
     SCHED_V7_POLICY_BIT_SUPERCHUNK,       SCHED_V7_POLICY_BIT_PACKED_PREFILL,       SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE,
     SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP,
-    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,   SCHED_V7_POLICY_BIT_POLICY_FILE,
+    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,   SCHED_V7_POLICY_BIT_TURBO_CONTROL,
 };
 constexpr bool sched_v7_policy_bits_distinct() {
     uint32_t seen = SCHED_V7_POLICY_MIN_MATCH_MASK;

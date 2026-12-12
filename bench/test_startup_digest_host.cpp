@@ -32,6 +32,10 @@
 //      switch_flags; its NVMe fingerprint differs from the all-off (v1.5.0, and v1.5.1 default) one by exactly
 //      KIMI_WIDE_DECODE_FAST (use_prefill_v7 bit 4) and KIMI_PARTIAL_TIP_CACHE (switch_flags bit 12), so it keys NVMe
 //      entries of its own, in default mode and with --turbo, also against v1.5.2.
+//   8. KIMI_POLICY_FILE (v1.7.0): agreed through the policy-file revision (+20), never bit 31 (the v1.6.1 turbo control
+//      policy); the default build equals the v1.6.1 model except the wire-only KIMI_PREFILL_COMM_OPT bits (wire crc
+//      0x2b7bd2e6 without them, same NVMe key), --turbo keeps v1.6.1's 0x9c0000de and control fingerprint 0xba8fb174
+//      (wire crc 0xfa52bea4 without the comm bits), and a policy-file build fails at the digest against one without, with a report that names the switch.
 //
 // Most checks start from the all-off build (every switch of KIMI_DEFAULT_ON_SWITCHES at 0, the v1.5.0 configuration)
 // and toggle one setting; check 7 relates it to the default build.
@@ -817,7 +821,111 @@ void test_dsa_dispatch_record() {
 #endif
 }
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_control_policy() {
+    const auto normal = default_build_digest();
+    const auto old = turbo_build_digest(false);
+    std::set<uint32_t> keys{fingerprint_crc(old)};
+    for (bool guarded : {false, true}) for (bool veto : {false, true}) {
+        auto d = normal;
+        kimi::startup_apply_control_policy(d, kimi::startup_control_policy(false, guarded, veto));
+        CHECK(kimi::startup_records_match(normal, d) && same_fingerprint_input(normal, d),
+              "control policy changed default mode");
+        auto key = default_cache_key();
+        key.control_policy = kimi::startup_control_policy(true, guarded, veto);
+        d = old;
+        d.switch_flags &= ~kimi::kStartupSwitchEdvSpecial;
+        const auto off = d;
+        kimi::startup_apply_control_policy(d, key.control_policy);
+        if (!guarded && !veto) {
+            CHECK(kimi::startup_records_match(d, off), "disabled control switches changed the digest");
+            continue;
+        }
+        CHECK(d.sched_policy_version == (old.sched_policy_version | SCHED_V7_POLICY_BIT_TURBO_CONTROL) &&
+              d.switch_flags == old.switch_flags && !kimi::startup_records_match(d, old),
+              "new policy must reject legacy bitmap before exchange");
+        const uint32_t policy[] = {key.control_policy, 0x80u};
+        const uint32_t peer[] = {kimi::startup_control_policy(true, guarded, !veto), 0x80u};
+        CHECK(!kimi::startup_records_match(policy, peer), "mixed veto records agreed");
+        const auto fp = kimi::startup_digest_fingerprint_input(d, key);
+        const auto crc = nvme_cache_crc32c(&fp, kimi::startup_digest_fingerprint_bytes(d), 0x517CC1B7u);
+        CHECK(keys.insert(crc).second, "turbo control policies reused a fingerprint");
+        std::printf("  turbo control guard=%d veto=%d NVMe crc=0x%08x\n", guarded, veto, crc);
+    }
+}
+
+// KIMI_POLICY_FILE (v1.7.0) is agreed through the policy-file revision (+20 in the low byte of sched_policy_version),
+// not through bit 31, which keeps its v1.6.1 meaning (turbo control policy). Default mode without the policy file: the
+// v1.6.1 digest plus the wire-only KIMI_PREFILL_COMM_OPT bits, the same NVMe key. --turbo: bit 31 and the control
+// fingerprint as in v1.6.1. With the policy file either mode fails at the digest against a build without it, names the
+// switch, and keeps its NVMe key.
+void test_policy_file_agreement() {
+    std::printf("[TEST] KIMI_POLICY_FILE: policy-file revision, v1.6.1 bit 31 and digest bytes kept\n");
+    auto wire_crc = [](const StartupDigest& d) { return nvme_cache_crc32c(&d, sizeof(d), 0x517CC1B7u); };
+    const StartupDigest normal = default_build_digest();
+    StartupDigest v161 = normal;  // v1.6.1 default build: this model without KIMI_PREFILL_COMM_OPT
+    v161.switch_flags &= ~kimi::kStartupSwitchPrefillCommOpt;
+    v161.opt_flags &= ~kimi::kStartupOptPrefillSplitMoeRs;
+    CHECK(wire_crc(v161) == 0x2b7bd2e6u, "v1.6.1 default wire crc model 0x%08x", wire_crc(v161));
+    uint32_t n = 0u;
+    std::string out = capture_diff(normal, v161, n);
+    CHECK(n == 2u && out.find("[t]  switch_flags:") != std::string::npos &&
+              out.find("[t]  opt_flags:") != std::string::npos,
+          "default build vs v1.6.1: want switch_flags and opt_flags only:\n%s", out.c_str());
+    CHECK(fingerprint_crc(normal) == kDefaultFingerprintCrc && fingerprint_crc(v161) == kDefaultFingerprintCrc,
+          "default NVMe key moved from v1.6.1");
+    CHECK(normal.sched_policy_version == 0x1c0000deu && !kimi::startup_policy_record_follows(normal),
+          "default decision-policy version 0x%08x", normal.sched_policy_version);
+
+    StartupDigest pf = normal;
+    pf.sched_policy_version += SCHED_V7_POLICY_FILE_REVISION_STEP;
+    CHECK(pf.sched_policy_version == 0x1c0000f2u && kimi::startup_policy_record_follows(pf) &&
+              (pf.sched_policy_version & SCHED_V7_POLICY_BIT_TURBO_CONTROL) == 0u,
+          "policy-file default version 0x%08x", pf.sched_policy_version);
+    out = capture_diff(pf, normal, n);
+    CHECK(n == 1u && out.find("[t]  sched_policy_version:") != std::string::npos &&
+              out.find("KIMI_POLICY_FILE build (sched_policy_version revision +20): local=1 r0=0") != std::string::npos,
+          "policy-file mismatch report:\n%s", out.c_str());
+    CHECK(same_fingerprint_input(pf, normal), "the policy file changed the NVMe key");
+
+    // --turbo with the v1.6.1 control policy (guarded rows outside the EDV budget).
+    const StartupDigest v160_turbo = turbo_build_digest(false);
+    StartupDigest turbo = v160_turbo;
+    auto key = default_cache_key();
+    key.control_policy = kimi::startup_control_policy(true, true, false);
+    kimi::startup_apply_control_policy(turbo, key.control_policy);
+    CHECK(turbo.sched_policy_version == 0x9c0000deu && !kimi::startup_policy_record_follows(turbo),
+          "--turbo decision-policy version 0x%08x (v1.6.1: 0x9c0000de)", turbo.sched_policy_version);
+    CHECK(!kimi::startup_records_match(turbo, v160_turbo), "--turbo agrees with v1.6.0 --turbo");
+    out = capture_diff(turbo, v160_turbo, n);
+    CHECK(n == 1u && out.find("[t]  sched_policy_version:") != std::string::npos,
+          "--turbo vs v1.6.0 --turbo: want sched_policy_version only:\n%s", out.c_str());
+    const auto fp_crc = [&](const StartupDigest& d) {
+        const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, key);
+        return nvme_cache_crc32c(&fp, kimi::startup_digest_fingerprint_bytes(d), 0x517CC1B7u);
+    };
+    CHECK(fp_crc(turbo) == 0xba8fb174u, "--turbo control NVMe crc 0x%08x (v1.6.1: 0xba8fb174)", fp_crc(turbo));
+    StartupDigest t161 = turbo;  // v1.6.1 --turbo: the same without KIMI_PREFILL_COMM_OPT
+    t161.switch_flags &= ~kimi::kStartupSwitchPrefillCommOpt;
+    t161.opt_flags &= ~kimi::kStartupOptPrefillSplitMoeRs;
+    out = capture_diff(turbo, t161, n);
+    CHECK(n == 2u && fp_crc(t161) == fp_crc(turbo) && wire_crc(t161) == 0xfa52bea4u,
+          "--turbo vs v1.6.1 --turbo (wire crc 0x%08x, v1.6.1 0xfa52bea4):\n%s", wire_crc(t161), out.c_str());
+
+    StartupDigest tpf = turbo;
+    tpf.sched_policy_version += SCHED_V7_POLICY_FILE_REVISION_STEP;
+    CHECK(tpf.sched_policy_version == 0x9c0000f2u && kimi::startup_policy_record_follows(tpf) &&
+              (tpf.sched_policy_version & SCHED_V7_POLICY_BIT_TURBO_CONTROL) != 0u,
+          "policy-file --turbo version 0x%08x", tpf.sched_policy_version);
+    out = capture_diff(tpf, turbo, n);
+    CHECK(n == 1u && out.find("local=1 r0=0") != std::string::npos, "policy-file --turbo report:\n%s", out.c_str());
+    CHECK(fp_crc(tpf) == fp_crc(turbo), "the policy file changed the --turbo NVMe key");
+    std::printf("  default wire crc 0x%08x (v1.6.1 model 0x%08x), NVMe 0x%08x; --turbo wire 0x%08x (v1.6.1 model "
+                "0x%08x), NVMe 0x%08x; policy file: default wire 0x%08x, --turbo wire 0x%08x\n",
+                wire_crc(normal), wire_crc(v161), fingerprint_crc(normal), wire_crc(turbo), wire_crc(t161),
+                fp_crc(turbo), wire_crc(pf), wire_crc(tpf));
+}
+
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
 void test_edv_special() {
     const std::vector<uint32_t> ids{7, 42, 900};
     auto d = turbo_build_digest(false);
@@ -1530,8 +1638,9 @@ static void test_switch_bits() {
         ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16)) |
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
-        ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u) |
-        ((KIMI_POLICY_FILE) ? (1u << 31) : 0u);
+        ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
+    // Bit 31 is the v1.6.1 turbo control policy, set by startup_apply_control_policy, never by a build switch.
+    CHECK((v & SCHED_V7_POLICY_BIT_TURBO_CONTROL) == 0u, "a build switch sets decision-policy bit 31");
     for (uint32_t mask = 0; mask < 8; ++mask) {
         const uint32_t bits = mask << 26;
         const uint32_t cap = SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP;
@@ -1546,8 +1655,30 @@ static void test_switch_bits() {
     const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
     const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 18u : 19u) + revision + expect_bits +
         (KIMI_WIDE_COPY_ADAPTIVE ? (KIMI_WIDE_COPY_FIXED_CAP == 64 ? 112u :
-                                    KIMI_WIDE_COPY_FIXED_CAP == 32 ? 108u : 104u) : 0u);
+                                    KIMI_WIDE_COPY_FIXED_CAP == 32 ? 108u : 104u) : 0u) +
+        ((KIMI_POLICY_FILE) ? 20u : 0u);
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
+    CHECK(sched_v7_policy_version_has_policy_file(v) == (KIMI_POLICY_FILE != 0),
+          "this build's version 0x%x does not identify KIMI_POLICY_FILE=%d", v, int(KIMI_POLICY_FILE));
+    // The policy-file revision (+20): every revision of every setting, with the cap, the copy policies and the turbo
+    // control bit, keeps a value of its own and stays in the low byte.
+    std::set<uint32_t> revisions;
+    uint32_t revision_settings = 0u;
+    for (uint32_t gate = 0u; gate < 2u; gate++)
+        for (uint32_t serving : {0u, SCHED_V7_CACHE_POLICIES})
+            for (uint32_t cap : {0u, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP})
+                for (uint32_t copy : {0u, 104u, 108u, 112u})
+                    for (uint32_t file : {0u, 20u})
+                        for (uint32_t control : {0u, SCHED_V7_POLICY_BIT_TURBO_CONTROL}) {
+                            const uint32_t pv = (SCHED_V7_POLICY_VERSION(gate, serving | cap) + copy + file) | control;
+                            CHECK((pv & ~0xFFu) == (serving | cap | control) &&
+                                      sched_v7_policy_version_has_policy_file(pv) == (file != 0u),
+                                  "policy-file revision of 0x%x", pv);
+                            revisions.insert(pv);
+                            revision_settings++;
+                        }
+    CHECK(revisions.size() == revision_settings, "%zu versions for %u revision settings", revisions.size(),
+          revision_settings);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }
 
@@ -1608,7 +1739,9 @@ int main() {
     test_switch_flags_bits();
     test_prefill_workspace_agreement();
     test_dsa_dispatch_record();
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_control_policy();
+    test_policy_file_agreement();
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
     test_edv_special();
 #endif
     test_prefill_comm_digest();

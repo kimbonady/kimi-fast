@@ -13,7 +13,8 @@
 // compiled value, which is today's constant, so a build without a file (or with an empty one) decides exactly as the
 // build without KIMI_POLICY_FILE. Rank 0 echoes every value and the 64-bit FNV-1a hash of the record; the record
 // (fixed layout, little endian, no padding) is compared byte for byte after the startup digest, and a mismatch names
-// the differing knobs. Decision-policy bit 31 (sched_v7/sched_policy_version.h) makes mixed builds fail at the digest.
+// the differing knobs. The policy-file revision of the decision-policy version (+20 in its low byte,
+// sched_v7/sched_policy_version.h; bit 31 is the v1.6.1 turbo control policy) makes mixed builds fail at the digest.
 //
 // Lossless knobs only change verify shape (horizon) or, under --turbo, the already-lossy draft routing level (dynk),
 // so the record stays out of the NVMe prefix-cache fingerprint.

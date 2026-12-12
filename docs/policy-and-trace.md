@@ -6,7 +6,7 @@ the device code is unchanged too: `cuobjdump -sass` of `build/libkimi_fast.so` i
 
 | Switch | Run time | Agreement |
 |---|---|---|
-| `KIMI_POLICY_FILE` | `KIMI_FAST_POLICY=<path>` or `kimi-serve --policy-file <path>`, on every rank | decision-policy bit 31, then the `KIMIPL01` record after the digest |
+| `KIMI_POLICY_FILE` | `KIMI_FAST_POLICY=<path>` or `kimi-serve --policy-file <path>`, on every rank | the policy-file revision of the decision-policy version (+20; bit 31 is the `v1.6.1` turbo control policy), then the `KIMIPL01` record, last of the records after the digest |
 | `KIMI_STEP_TRACE` | `KIMI_FAST_TRACE=<path>` or `kimi-serve --step-trace <path>`, rank 0 only | none (no decision reads it) |
 | `KIMI_HORIZON_CTX_BANDS` (needs `KIMI_POLICY_FILE`) | the `horizon.band*`, `horizon.j_only`, `horizon.extend_margin` keys | the policy record (its `compiled` word and the band table) |
 

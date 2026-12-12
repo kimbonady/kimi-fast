@@ -7,6 +7,7 @@
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
+#include "../sched_v7/sched_policy_version.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_decode_dynk.h"
 #include "../spec_boost_v7/wide_copy_model.hpp"
@@ -296,8 +297,20 @@ constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctShift  = 19u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctMask   = 0x7Fu << kStartupSwitchTurboDecodeDynkPctShift;
-// Bit 26 is effective for either guarded EDV or guarded decode dynamic K.
+// Bit 26 marks tokenizer membership. Policy bit 31 gates the extended bitmap
+// record, so a rank using the original root-inclusive guard fails at the digest.
 constexpr uint32_t kStartupSwitchEdvSpecial = 1u << 26;
+constexpr uint32_t kControlFreePins = 1u, kControlVeto = 2u;
+constexpr uint32_t startup_control_policy(bool turbo, bool guarded, bool veto) {
+    return turbo ? (guarded ? kControlFreePins : 0u) | (veto ? kControlVeto : 0u) : 0u;
+}
+
+inline void startup_apply_control_policy(StartupDigest& d, uint32_t policy) {
+    if (!policy) return;
+    d.switch_flags |= kStartupSwitchEdvSpecial;
+    d.sched_policy_version |= SCHED_V7_POLICY_BIT_TURBO_CONTROL;
+}
+
 constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool turbo) {
     if (!compiled) return 0u;
     const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
@@ -471,6 +484,7 @@ struct StartupDigestCacheKey {
     uint32_t spec_depth_D;    // KIMI_FAST_SPEC_DEPTH value (default 5), not the live depth
     uint32_t max_decode_m;    // KIMI_MAX_DECODE_M
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
+    uint32_t control_policy = 0u;
     uint32_t edv_special_hash = 0u;  // tokenizer membership agreed separately on the control mesh
 };
 
@@ -524,6 +538,11 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
     // Replace the transport-only window with the historical arithmetic switch mask.
     fp.mla_mirror_window = d.switch_flags & kStartupSwitchFingerprintMask;
+    // Bits 27..28 of the canonical copy only. Their live switch_flags
+    // counterparts describe prefill protocols and are masked out above.
+    static_assert(!(kStartupSwitchFingerprintMask & ((kControlFreePins | kControlVeto) << 27)));
+    if (d.sched_policy_version & SCHED_V7_POLICY_BIT_TURBO_CONTROL)
+        fp.mla_mirror_window |= k.control_policy << 27;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);
@@ -632,9 +651,32 @@ inline uint32_t startup_record_print_diff(FILE* out, const char* prefix, const v
     return n_diff;
 }
 
+// Records exchanged after an agreed digest (engine_api.cu exchange_startup_digest), in this order. Each one follows
+// only when the digest every rank has just agreed on says so, so all ranks expect the same records in the same order:
+//   1. DSA dispatch thresholds   switch_flags bit 27 (KIMI_PREFILL_DSA_THRESH)
+//   2. dynamic K tuning          --turbo with switch_flags bit 16 (KIMI_TURBO_DECODE_DYNK)
+//   3. turbo control record      switch_flags bit 26 with decision-policy bit 31 (v1.6.1): the control policy word,
+//                                then the tokenizer control-token ID bitmap
+//   4. KIMISP01 short prior      dspark_irls_variant bit 16 (KIMI_IRLS_SHORT_PRIOR)
+//   5. depth-2 sibling policy    decision-policy bit 13 (KIMI_TREE_D2_SIBLING)
+//   6. deep chain limits         decision-policy bit 14 (KIMI_TREE_DEEP_CHAIN)
+//   7. KIMIPL01 policy record    the policy-file revision of sched_policy_version (KIMI_POLICY_FILE, v1.7.0)
+// With --turbo and KIMI_POLICY_FILE both, the turbo control record (3) comes before the policy record (7); each is
+// parsed whole by its own exchange, and neither's presence depends on the other's contents.
+inline bool startup_policy_record_follows(const StartupDigest& d) {
+    return sched_v7_policy_version_has_policy_file(d.sched_policy_version);
+}
+
 inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const StartupDigest& local,
                                           const StartupDigest& r0) {
-    return startup_record_print_diff(out, prefix, &local, &r0, kStartupDigestFields);
+    const uint32_t n = startup_record_print_diff(out, prefix, &local, &r0, kStartupDigestFields);
+    if (startup_policy_record_follows(local) != startup_policy_record_follows(r0)) {
+        std::fprintf(out, "%s  KIMI_POLICY_FILE build (sched_policy_version revision +%u): local=%d r0=%d; a build with "
+                     "the run-time policy record and one without it cannot start together\n",
+                     prefix, SCHED_V7_POLICY_FILE_REVISION_STEP, int(startup_policy_record_follows(local)),
+                     int(startup_policy_record_follows(r0)));
+    }
+    return n;
 }
 
 inline uint32_t startup_short_prior_print_diff(FILE* out, const char* prefix, const StartupDigestShortPrior& local,
