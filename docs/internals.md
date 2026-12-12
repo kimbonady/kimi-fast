@@ -566,9 +566,9 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 **In short:** the switches in the table below (except `KIMI_IRLS_FIRST_REFIT`, a value) are listed in
 `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) and default to `1` in their own headers, so a plain `make` builds the
-measured `v1.6.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
-`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last eight rows are new
-in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
+measured `v1.7.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
+`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last row is new in
+`v1.7.0`, the eight before it in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
 [v151-switches.md](v151-switches.md).
 
 | Switch | Default (`1`) | Same bytes as `0` | Agreed by |
@@ -607,6 +607,7 @@ in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every swit
 | `KIMI_MLA_MIRROR_COMPACT`, `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` | two-tier mirror: Tier 0 (to `16,384` tokens) shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; Tier 1 (to `32,768`) borrows prefill storage or is allocated on demand after a vote of all ranks (`864 MiB`), and decode falls back to the row cache if the vote fails | yes | `switch_flags` bit `29` |
 | `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the pack of a rank whose memory plan fits the tower (since `v1.7.0` the agreed rank with the most free memory; rank 0 when only it has the file), otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMV9` (`v1.6.0`: `KIMICMV7`), pack and budget gather, tower election and vote at startup |
 | `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost_v7/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
+| `KIMI_PREFILL_COMM_OPT` | prefill wire: replicated and current-chunk pages leave the prefix KV gather, 8-byte winning router records with the first half's send overlapped, slot-aligned ping-pong split, split-half MoE Down reduce-scatter with the second half's routed all-gather overlapped (`comm_v5/prefill_comm_opt.h`); the DSA dispatch above keeps its paths ([v151-switches.md](v151-switches.md)) | yes | `switch_flags` bit `31`, `opt_flags` bit `30` |
 
 With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens (`432 MiB` per rank);
 `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` then extends it to `32,768` tokens for another `432 MiB` per rank (at `32K`
