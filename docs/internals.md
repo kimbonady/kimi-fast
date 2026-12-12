@@ -389,6 +389,12 @@ tile.
 - The shared-expert column reduce stages all six owner slices, so one call takes 25 rows: `B=48` runs as `2 × 24`.
 - On the GPU-control path `c_ms` uses up to 16 CTAs and `c_attn` up to 12. Every output byte is independent of the
   piece split and the grid size.
+- One exception to row-for-row equality with narrow steps: a step runs DSA when committed + rows > 2048. A row whose
+  candidates all fit the 2048-key list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA step
+  and in position order in a step without DSA. Within about 64 tokens below 2048 such a row gets other bits in a
+  wide step than in narrow steps (and in narrow steps of 16 rows than of one row). `KIMI_WIDE_DECODE_ROWEXACT=1`
+  (default 0) puts those merged rows in position order in the sharded decode passes; `build/test_wide_rowexact`
+  compares the MLA layer ops of a wide step with 16-row and one-row steps, row by row.
 
 ### Who uses how many rows
 

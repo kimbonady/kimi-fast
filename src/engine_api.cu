@@ -2289,6 +2289,11 @@ struct EngineInit {
         // the NVMe fingerprint keeps the bit.
         local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
 #endif
+#if KIMI_WIDE_DECODE_ROWEXACT
+        // Position-ordered all-fit DSA rows in the sharded decode passes: other arithmetic just below 2048 tokens, so
+        // ranks must agree and the NVMe fingerprint keeps the bit.
+        local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeRowExact;
+#endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
         local_d.switch_flags |= kimi::kStartupSwitchShortUnfusedCheck;
 #endif

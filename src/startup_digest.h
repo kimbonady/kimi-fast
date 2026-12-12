@@ -211,6 +211,17 @@ static_assert((kStartupPrefillWideDecodeFast &
                (1u | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x3Fu << 16) | kStartupPrefillTurboFp8Mask |
                 (15u << 25) | (1u << 29) | (1u << 30) | (1u << 31) | (1u << 2) | (1u << 3) | (1u << 24))) == 0u,
               "the KIMI_WIDE_DECODE_FAST use_prefill_v7 bit aliases a live, masked or reserved bit");
+// use_prefill_v7 bit 29: KIMI_WIDE_DECODE_ROWEXACT compiled in (v1.7.0, work/o-wide-exact, default off): the sharded
+// decode passes read merged DSA rows whose candidates all fit 2048 keys in position order. Other arithmetic for rows
+// within about 64 tokens below 2048 in DSA steps, so ranks must agree and the NVMe fingerprint keeps the bit (it
+// stopped masking bit 29, which no live field has set since a run-time option was removed before v1.1, so every
+// other build keeps its fingerprint).
+constexpr uint32_t kStartupPrefillWideDecodeRowExact = 1u << 29;
+static_assert((kStartupPrefillWideDecodeRowExact &
+               (1u | (1u << 1) | (1u << 2) | (1u << 3) | kStartupPrefillWideDecodeFast | (7u << 5) | (0xFFu << 8) |
+                (0x3Fu << 16) | kStartupPrefillTurboFp8Mask | kStartupPrefillTurboKdaFp16 | (15u << 25) | (1u << 30) |
+                (1u << 31))) == 0u,
+              "the KIMI_WIDE_DECODE_ROWEXACT use_prefill_v7 bit aliases another use_prefill_v7 bit");
 // use_prefill_v7 bit 2, KIMI_PREFILL_ALPHA_ON_WEIGHTS active (--turbo, prefill v7, pre-WHT FC1): other FC1 arithmetic,
 // so it is compared at startup and stays inside the NVMe fingerprint.
 constexpr uint32_t kStartupPrefillAlphaOnWeights = 1u << 2;
@@ -476,7 +487,8 @@ struct StartupDigestCacheKey {
 // like the other horizon knobs (spec_dyn_m): it only changes how many rows are verified, and a request that commits
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's
 // output. The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
-// spec_beam_passes takes the one-pass value. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
+// spec_beam_passes takes the one-pass value. use_prefill_v7 bit 29 (KIMI_WIDE_DECODE_ROWEXACT) is kept: other decode
+// arithmetic in DSA steps just below 2048 tokens. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
 // the chunk plan's KV and KDA states; use_prefill_v7 bits 22..23 (--turbo lossy routed-MoE FC1 in prefill,
 // KIMI_TURBO_PREFILL_FP8) are kept: they change every prefilled KV block and KDA state, so such blocks never key the
 // entries of a build without them, or the reverse. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
@@ -487,7 +499,7 @@ struct StartupDigestCacheKey {
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
-    fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+    fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 30u) | (1u << 31u));
     // --turbo KIMI_TURBO_PREFILL_DYNK (config_flags bit 15, effective only): other prefilled blocks before the
     // protected tail, so the fingerprint copy carries it in use_prefill_v7 bit 3.
     if ((d.config_flags & kStartupConfigTurboPrefillDynK) != 0u) {

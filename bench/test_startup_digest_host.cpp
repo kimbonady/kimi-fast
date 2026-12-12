@@ -1164,6 +1164,18 @@ void test_switch_bit_table() {
     // dynamic-k fingerprint copy, 24: --turbo FP16 KDA) stay clear of it.
     CHECK((kimi::kStartupPrefillWideDecodeFast & ((1u << 2) | (1u << 3) | (1u << 24))) == 0u,
           "wide decode bit aliases a p151 package bit");
+    // KIMI_WIDE_DECODE_ROWEXACT (v1.7.0, default off): only use_prefill_v7 bit 29 moves, and it keys its own NVMe
+    // entries in the all-off and the default build alike.
+    for (const StartupDigest& b : {base, default_build_digest()}) {
+        StartupDigest x = b;
+        x.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeRowExact;
+        uint32_t n = 0u;
+        const std::string diff = capture_diff(x, b, n);
+        CHECK((b.use_prefill_v7 & kimi::kStartupPrefillWideDecodeRowExact) == 0u && n == 1u &&
+                  diff.find("  use_prefill_v7:") != std::string::npos,
+              "row-exact wide decode agreement: %s", diff.c_str());
+        CHECK(!same_fingerprint_input(x, b) && fingerprint_crc(x) != fingerprint_crc(b), "row-exact wide decode NVMe key");
+    }
 }
 
 // Package p151-turbo: every switch compiled in but no --turbo keeps the default NVMe fingerprint (the default path is

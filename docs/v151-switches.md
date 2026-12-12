@@ -48,7 +48,10 @@ configuration, for A/B runs).
 
 **Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`) and, new in `v1.7.0` and
 still being measured, `KIMI_POLICY_FILE`, `KIMI_STEP_TRACE` and `KIMI_HORIZON_CTX_BANDS` (`work/o-policy`,
-[policy-and-trace.md](policy-and-trace.md)). The run-time options
+[policy-and-trace.md](policy-and-trace.md)) and `KIMI_WIDE_DECODE_ROWEXACT` (`work/o-wide-exact`: all-fit DSA rows in
+position order in the sharded decode passes, so a row within about 64 tokens below 2,048 gets the same bits in wide
+and narrow steps; a GPU test showed rows depending on the step width there without it and identical with it, cost
+not measured; `use_prefill_v7` bit 29, in the NVMe key; `build/test_wide_rowexact`). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
 
 ## StartupDigest (`src/startup_digest.h`)
@@ -83,6 +86,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
 | | 24 | `KIMI_TURBO_KDA_FP16` | effective | yes |
+| | 29 | `KIMI_WIDE_DECODE_ROWEXACT` (v1.7.0, default off; masked from the fingerprint before, unused since v1.1) | compiled | yes |
 | sched_ready | 1 / 16 / 31 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_FC1_BTAB` | effective | yes |
 | dspark_irls_variant (228) | 0..15, 16 | `KIMI_IRLS_FIRST_REFIT`, `KIMI_IRLS_SHORT_PRIOR` (+ `KIMISP01` record) | compiled | no |
 | switch_flags (232) | 0 | `KIMI_C1_SHORT_UNFUSED_CHECK` | compiled | no |
