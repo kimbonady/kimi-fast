@@ -28,6 +28,20 @@ const KIMI_BATCH_ERR_VISION_WORKSPACE: i32 = -16;
 #[cfg(feature = "KIMI_VISION")]
 pub(crate) const VISION_WORKSPACE_REJECTED: &str =
     "engine could not allocate the vision workspace; retry later";
+#[cfg(feature = "KIMI_VISION")]
+pub(crate) const VISION_TRANSFER_REJECTED: &str =
+    "image patch transfer to the vision tower failed; retry later";
+
+#[cfg(feature = "KIMI_VISION")]
+fn vision_rejection(rc: i32) -> Option<&'static str> {
+    const KIMI_BATCH_ERR_VISION_TRANSFER: i32 = -17;
+    match rc {
+        KIMI_BATCH_ERR_VISION_WORKSPACE => Some(VISION_WORKSPACE_REJECTED),
+        KIMI_BATCH_ERR_VISION_TRANSFER => Some(VISION_TRANSFER_REJECTED),
+        _ => None,
+    }
+}
+
 pub const KV_CAP_REJECTED: &str = "insufficient KV capacity for this prompt and output budget";
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
@@ -382,6 +396,9 @@ struct VisionImage {
 }
 
 #[cfg(feature = "KIMI_VISION")]
+type FnImageCancel = unsafe extern "C" fn(*mut KimiFastHandle, Option<extern "C" fn(*const c_void) -> i32>, *const c_void);
+
+#[cfg(feature = "KIMI_VISION")]
 type FnSingleImages =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *const VisionImage, u32) -> i32;
 
@@ -491,6 +508,8 @@ impl Drop for DlHandle {
 }
 
 pub struct KimiFastLib {
+    #[cfg(feature = "KIMI_VISION")]
+    set_image_cancel: Option<FnImageCancel>,
     #[cfg(feature = "KIMI_VISION")]
     single_images: Option<FnSingleImages>,
     _dl: DlHandle,
@@ -688,6 +707,10 @@ impl KimiFastLib {
                     };
 
                     return Ok(Self {
+                        #[cfg(feature = "KIMI_VISION")]
+                        set_image_cancel: opt_sym("kimi_fast_set_image_cancel").map(|p| unsafe {
+                            std::mem::transmute::<*mut c_void, FnImageCancel>(p)
+                        }),
                         #[cfg(feature = "KIMI_VISION")]
                         single_images: opt_sym("kimi_fast_single_images").map(|p| unsafe {
                             std::mem::transmute::<*mut c_void, FnSingleImages>(p)
@@ -1479,6 +1502,35 @@ fn image_descriptors(images: &[crate::vision::Image]) -> Vec<VisionImage> {
 }
 
 #[cfg(feature = "KIMI_VISION")]
+struct ImageCancelGuard<'a, F> {
+    engine: &'a HandleGuard,
+    _probe: &'a F,
+}
+
+#[cfg(feature = "KIMI_VISION")]
+impl<'a, F: Fn() -> bool> ImageCancelGuard<'a, F> {
+    fn new(engine: &'a HandleGuard, probe: &'a F) -> Self {
+        extern "C" fn check<F: Fn() -> bool>(ptr: *const c_void) -> i32 {
+            // The synchronous call holds the guard and its borrowed closure.
+            unsafe { (&*ptr.cast::<F>())() as i32 }
+        }
+        if let Some(set) = engine.lib.set_image_cancel {
+            unsafe { set(engine.handle, Some(check::<F>), (probe as *const F).cast()) }
+        }
+        Self { engine, _probe: probe }
+    }
+}
+
+#[cfg(feature = "KIMI_VISION")]
+impl<F> Drop for ImageCancelGuard<'_, F> {
+    fn drop(&mut self) {
+        if let Some(set) = self.engine.lib.set_image_cancel {
+            unsafe { set(self.engine.handle, None, std::ptr::null()) }
+        }
+    }
+}
+
+#[cfg(feature = "KIMI_VISION")]
 struct SingleImageGuard<'a> {
     handle: *mut KimiFastHandle,
     set: FnSingleImages,
@@ -1521,8 +1573,8 @@ fn install_single_images<'a>(
         )
     };
     drop(images);
-    if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
-        return Err(VISION_WORKSPACE_REJECTED.into());
+    if let Some(message) = vision_rejection(rc) {
+        return Err(message.into());
     }
     if rc != 0 {
         if rc <= -2 {
@@ -1554,6 +1606,8 @@ fn acquire_request(
             let Some(acquire) = vt.acquire_images else {
                 return -1;
             };
+            let cancelled = || req.cancel.load(Ordering::Acquire) || req.tx.is_closed();
+            let _probe = ImageCancelGuard::new(guard, &cancelled);
             let images = image_descriptors(&req.images);
             if let Some(acquire_hashed) = vt.acquire_images_hashed {
                 let hashes: Vec<_> = req.images.iter().map(|im| im.hash).collect();
@@ -1641,8 +1695,8 @@ fn admit_pending(
         let rc = acquire_request(guard, vtable, &req, &mut seq_id, &mut prefix_hit);
 
         #[cfg(feature = "KIMI_VISION")]
-        if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
-            let _ = req.tx.try_send(BatchEvent::Error(VISION_WORKSPACE_REJECTED.into()));
+        if let Some(message) = vision_rejection(rc) {
+            let _ = req.tx.try_send(BatchEvent::Error(message.into()));
             continue;
         }
 
@@ -2650,6 +2704,7 @@ impl FastEngine {
 
         #[cfg(feature = "KIMI_VISION")]
         let _image_guard = {
+            let _probe = (!images.is_empty()).then(|| ImageCancelGuard::new(&eng, &is_cancelled));
             let guard = install_single_images(&eng, &self.healthy, prompt, images)?;
             on_image_setup();
             guard
@@ -3159,6 +3214,8 @@ mod tests {
 
         fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
             KimiFastLib {
+                #[cfg(feature = "KIMI_VISION")]
+                set_image_cancel: None,
                 #[cfg(feature = "KIMI_VISION")]
                 single_images: None,
                 _dl: DlHandle(std::ptr::null_mut()),

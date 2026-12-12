@@ -599,7 +599,7 @@ in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every swit
 | `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above `8,192` tokens and enables shard or slab pruning above `32,768` keys; exact selector `8,192` / `32,768` / `32,768` (`prefill_v7/dsa_dispatch.h`) | yes | `switch_flags` bits `27` / `28`, threshold record |
 | `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: draft rows on layers `9..84` keep the experts that hold a per-sequence adaptive `85..60 %` (start `75 %`) of their post-EDV gate mass (`include/kimi_decode_dynk.h`); rows at and after control tokens stay exact (`src/edv_special.h`) | default mode unchanged | `switch_flags` bit `16`, effective bits `17..26` (NVMe key with `--turbo`), control-token bitmap |
 | `KIMI_MLA_MIRROR_COMPACT`, `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` | two-tier mirror: Tier 0 (to `16,384` tokens) shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; Tier 1 (to `32,768`) borrows prefill storage or is allocated on demand after a vote of all ranks (`864 MiB`), and decode falls back to the row cache if the vote fails | yes | `switch_flags` bit `29` |
-| `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the rank-0 pack and rank 0's memory plan fits, otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMV7`, vision-bytes broadcast and tower vote at startup |
+| `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the pack of a rank whose memory plan fits the tower (since `v1.7.0` the agreed rank with the most free memory; rank 0 when only it has the file), otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMV9` (`v1.6.0`: `KIMICMV7`), pack and budget gather, tower election and vote at startup |
 | `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost_v7/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
 
 With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens (`432 MiB` per rank);
@@ -1049,9 +1049,10 @@ inside an image are not resumed.
 
 ### Agreement
 
-`KIMI_VISION` is `switch_flags` bit `30`. Builds with it send the transport hello `KIMICMV7` (`KIMICMV6` without), so
-a mixed mesh fails before the startup digest. At startup rank 0 broadcasts the size of its tower reservation, and the
-ranks vote on the tower before they serve ([v151-switches.md](v151-switches.md)).
+`KIMI_VISION` is `switch_flags` bit `30`. Builds with it send the transport hello `KIMICMV9` (`v1.6.0`: `KIMICMV7`;
+`KIMICMV6` without), so a mixed mesh fails before the startup digest. At startup every rank reports its verified
+pack and memory budget, all ranks elect the same tower rank (most free memory, ties to the lowest), and they vote on
+the loaded tower before they serve ([v151-switches.md](v151-switches.md)).
 
 ### Not yet
 

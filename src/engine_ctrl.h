@@ -18,6 +18,7 @@ enum CtrlOp : uint32_t {
     CTRL_SET_LOGPROBS       = 9u,
 #if KIMI_VISION
     CTRL_SINGLE_VISION      = 12u,
+    CTRL_VISION_PLAN        = 13u,
 #endif
     CTRL_BATCH_SET_LOGPROBS = 10u,
 #if KIMI_TURBO_PREFILL_DYNK

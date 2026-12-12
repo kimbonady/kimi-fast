@@ -762,7 +762,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
 #if KIMI_VISION
     out_caps->reserved[0] = 1;
     out_caps->reserved[1] = 4;
-    out_caps->reserved[2] = 1;
+    out_caps->reserved[2] = MOCK_SINGLE_IMAGE ? 1 : 4;
     if (MOCK_SINGLE_IMAGE) out_caps->supports_batching = 0;
 #endif
     out_caps->supports_logprobs     = 1u;
@@ -861,6 +861,7 @@ int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* ids, uin
 int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
                                             float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
                                             const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
+    if (count == 1) return KIMI_BATCH_ERR_VISION_TRANSFER;
     if (!hashes || count != 2 || !hashes[0][0] || hashes[0][0] == hashes[1][0]) return -1;
     return kimi_fast_seq_acquire_images(h, ids, n, seed, temp, top_p, max, sid, hit, images, count);
 }
@@ -868,6 +869,7 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* i
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n,
                                 const KimiVisionImage* images, uint32_t count) {
     BatchSlot* slot = &((MockBatchHandle*)h)->slots[0];
+    if (count == 1) return KIMI_BATCH_ERR_VISION_TRANSFER;
     if (count && (slot->active || valid_images(ids, n, images, count))) return -1;
     slot->active = count != 0;
     return 0;
@@ -2410,7 +2412,21 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             accepts_images.then_some(true)
         );
         assert_eq!(model["data"][0]["vision_preferred_rank"].as_u64(), accepts_images.then_some(3));
-        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(0));
+        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(if single { 0 } else { 3 }));
+        // A rejected upload is request-local, including before the first SSE event.
+        // The two-image requests below reuse the same engine after both refusals.
+        if accepts_images {
+            for stream in [false, true] {
+                let req = json!({
+                    "messages": [{"role":"user","content":[images[0].clone()]}],
+                    "stream": stream, "temperature": 0, "max_tokens": cap
+                });
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(body.contains("image patch transfer"), "{body}");
+            }
+        }
         for stream in [false, true] {
             let req = json!({
                 "messages": [{"role":"user","content":images}], "enable_thinking": false,

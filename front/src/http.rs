@@ -1,7 +1,10 @@
 use crate::chat::encoding::PromptError;
 use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
 #[cfg(feature = "KIMI_VISION")]
-use crate::{ffi::VISION_WORKSPACE_REJECTED, vision::PrepareError};
+use crate::{
+    ffi::{VISION_TRANSFER_REJECTED, VISION_WORKSPACE_REJECTED},
+    vision::PrepareError,
+};
 use crate::ffi::{
     BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, KV_CAP_REJECTED, SpecStats,
     TokenLogprob,
@@ -889,7 +892,7 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
 /// A request the engine rejected without harming its state is retryable (503); anything else is 500.
 fn engine_error_status(err: &str) -> StatusCode {
     #[cfg(feature = "KIMI_VISION")]
-    if err == VISION_WORKSPACE_REJECTED {
+    if matches!(err, VISION_WORKSPACE_REJECTED | VISION_TRANSFER_REJECTED) {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     if matches!(err, HOST_OOM_REJECTED | CAPACITY_REJECTED | KV_CAP_REJECTED) {
@@ -1736,7 +1739,7 @@ async fn handle_chat(
     if req.stream {
         let include_usage = req.stream_options.include_usage;
         let (tx, rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
-        // Delay image response headers until the engine can accept the workspace.
+        // Delay image response headers until the tower accepts the patches and workspace.
         #[cfg(feature = "KIMI_VISION")]
         let (image_setup, image_setup_wait) = if images.is_empty() {
             (None, None)
@@ -1813,9 +1816,9 @@ async fn handle_chat(
         }
         #[cfg(feature = "KIMI_VISION")]
         if let Some((wait, log)) = image_setup_wait
-            && wait.await.is_ok()
+            && let Ok(message) = wait.await
         {
-            return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, VISION_WORKSPACE_REJECTED));
+            return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, message));
         }
         return sse_response(rx);
     }
@@ -2362,7 +2365,7 @@ fn run_chat_stream(
     prompt_ids: Vec<u32>,
     #[cfg(feature = "KIMI_VISION")]
     images: Vec<crate::vision::Image>,
-    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<String>>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2438,10 +2441,11 @@ fn run_chat_stream(
     drop(permit);
 
     #[cfg(feature = "KIMI_VISION")]
-    if matches!(&result, Err(e) if e == VISION_WORKSPACE_REJECTED)
+    if let Err(e) = &result
+        && matches!(e.as_str(), VISION_WORKSPACE_REJECTED | VISION_TRANSFER_REJECTED)
         && let Some(setup) = image_setup.take()
     {
-        let _ = setup.send(());
+        let _ = setup.send(e.clone());
         return;
     }
 
@@ -2525,7 +2529,7 @@ async fn run_chat_stream_batched(
     prompt_ids: Vec<u32>,
     #[cfg(feature = "KIMI_VISION")]
     images: Vec<crate::vision::Image>,
-    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<String>>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2663,10 +2667,10 @@ async fn run_chat_stream_batched(
             }
             BatchEvent::Error(e) => {
                 #[cfg(feature = "KIMI_VISION")]
-                if e == VISION_WORKSPACE_REJECTED
+                if matches!(e.as_str(), VISION_WORKSPACE_REJECTED | VISION_TRANSFER_REJECTED)
                     && let Some(setup) = image_setup.take()
                 {
-                    let _ = setup.send(());
+                    let _ = setup.send(e);
                     return;
                 }
                 final_res = Err(e);

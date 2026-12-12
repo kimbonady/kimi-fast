@@ -180,10 +180,13 @@ int main(int argc, char** argv) {
               "verify_vision_pack_host(%s) failed: %s", argv[1], err.c_str());
         CHECK(sum.num_tensors == kimi_vision::VisionConfig::kExpectedTensors,
               "unexpected tensor count %u", sum.num_tensors);
-        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], UINT64_MAX, &err) >= sum.logical_bytes,
+        kimi_vision::VisionPackIdentity loaded{}, limited{};
+        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], UINT64_MAX, &err, loaded) >= sum.logical_bytes,
               "standalone pack must reserve its verified weights");
-        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], sum.logical_bytes - 1, &err) == 0,
+        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], sum.logical_bytes - 1, &err, limited) == 0,
               "oversized pack must reserve zero bytes");
+        CHECK(loaded.present && limited.present && loaded.checksum == limited.checksum,
+              "a memory-limited rank must announce the same pack identity");
         std::printf("PASS: verified SEC_VISION pack %s (%u tensors, %.2f MiB, xxh64=0x%016llx)\n",
                     argv[1], sum.num_tensors, double(sum.logical_bytes) / (1024.0 * 1024.0),
                     (unsigned long long)sum.section_xxh64);

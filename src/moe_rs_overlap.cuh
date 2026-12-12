@@ -1,22 +1,11 @@
 #pragma once
 
 #include "../comm_v5/comm_prefill_v5.cuh"
+#include "prefill_slots.h"
 #include "../prefill_v7/moe_prefill_v7.cuh"
 #include "../include/kimi_kernels.cuh"
 
 namespace kimi_prefill_v7 {
-
-inline uint32_t collect_prefill_slots(uint32_t pf_slot_cur, uint32_t forbid_mask, uint32_t want,
-                                      uint32_t* out_slots) {
-    uint32_t got = 0u;
-    for (uint32_t off = 0u; off < COMM_V5_PREFILL_SLOTS && got < want; off++) {
-        uint32_t cand = (pf_slot_cur + off) & (COMM_V5_PREFILL_SLOTS - 1u);
-        if ((forbid_mask & (1u << cand)) == 0u) {
-            out_slots[got++] = cand;
-        }
-    }
-    return got;
-}
 
 #if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
 static __global__ void store_down_failure(float* vote, bool failed) {

@@ -38,7 +38,9 @@ configuration, for A/B runs).
 - New in `v1.7.0`: `KIMI_PREFILL_COMM_OPT` (`neon/prefill-comm-2`: five bit-exact prefill communication changes,
   measured on the `v1.5.2`-era branch: cold prefill at 36K tokens 931.1 / 930.8 tok/s against 920.2 / 919.6 with it
   off, +1.2 %, quick outputs identical, agentic benchmark equal; see "Prefill communication" below for how it runs
-  next to `KIMI_PREFILL_DSA_THRESH`).
+  next to `KIMI_PREFILL_DSA_THRESH`). `KIMI_VISION` (still default on) places the image tower on the agreed rank
+  (see "Image pages" below): measured, rank 0 boots with 5.6–5.7 GiB available instead of about 5.0 GiB, image
+  probes correct, image prefix cache working in default mode, agentic benchmark 975.8 points.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
   `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
   with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
@@ -131,8 +133,13 @@ intersects an image's injected rows also hash the span, the image's 128-bit cont
 loaded `vision.kimi`; every other page keeps the text key (`nvme_cache_v8/test_nvme_cache` pins the text chain). The
 NVMe fingerprint has no vision field, so text entries stay shared between builds with and without vision, and a
 different vision pack misses only image pages. KDA checkpoints and partial tips that end inside an image span are not
-resumed. Vision builds also send the bootstrap hello magic `KIMICMV7` (`KIMICMV6` without), so a mixed mesh fails at
-the transport handshake before the digest.
+resumed. Vision builds also send the bootstrap hello magic `KIMICMV9` since `v1.7.0` (`KIMICMV7` in `v1.6.0`,
+`KIMICMV6` without vision), so a mixed mesh fails at the transport handshake before the digest. `v1.7.0`
+(`work/a151-n19-vision-tower-rank`) runs the tower on the agreed rank with the most free memory among those with a
+verified, identical `vision.kimi` (ties to the lowest rank), sends image patches there from rank 0 over a
+request-scoped control-channel transfer and charges the tower to that rank's memory plan; it claims no new digest
+bit or policy bit (the new hello and the changed tower vote are the protocol change). With `vision.kimi` beside rank
+0's pack only, the tower stays on rank 0 and no patches are sent.
 
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
 `KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,

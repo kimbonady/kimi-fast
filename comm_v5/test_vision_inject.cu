@@ -1,16 +1,19 @@
 // comm_v5/test_vision_inject.cu — 6-rank single-GPU SimMesh test for KIMI_VISION=1 embedding injection.
 // Verifies:
-//   1. Multi-wave BF16 broadcast from rank 0 + scattered overwrite across all 6 ranks in all 3 prefill_v7
+//   1. Multi-wave BF16 broadcast from ranks 0 and 4 + scattered overwrite across all 6 ranks in all 3 prefill_v7
 //      bank[0] layouts (!seq_sp replicated, seq_sp sharded, pingpong_active H0/H1) -> 0 differing bits on all ranks.
 //   2. Multi-chunk prompt with vision placeholder span crossing chunk boundary -> 0 differing bits.
 //   3. Text-only prompt (num_embeds == 0) & vision-free chunk -> 0 comm_v5 ring calls, 0 bytes, 0 diffs vs switch-off.
 #include "kimi_comm_v5.h"
-#include "../include/kimi_vision_inject.h"
+#include "../src/vision_broadcast.h"
+#include <pthread.h>
+#include <thread>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +59,8 @@ inline uint16_t synth_vis_word(uint32_t emb_idx, uint32_t col) {
     return uint16_t(0x3E00u | (x & 0x03FFu));
 }
 
+float* barrier_scratch[kRanks]{};
+
 uint64_t read_tail(const CommV5DevMem& m) {
     uint64_t t = 0ull;
     CHECK_CUDA(cudaMemcpy(&t, &m.gpu_ctl->work_tail, sizeof(t), cudaMemcpyDeviceToHost));
@@ -69,7 +74,7 @@ uint64_t run_sim_inject_chunk(
     const uint32_t* h_tokens,
     uint32_t M,
     uint32_t start_pos,
-    const kimi::vision::InjectDesc& desc_r0,
+    const kimi::vision::InjectDesc& desc,
     const kimi::vision::ChunkInjectLayout* lays,  // [kRanks]
     __nv_bfloat16* const* d_bank0,                // [kRanks]
     int32_t* const* d_dst_rows)                   // [kRanks]
@@ -79,15 +84,19 @@ uint64_t run_sim_inject_chunk(
 
     kimi::vision::ChunkInjectPlan plans[kRanks];
     for (uint32_t r = 0u; r < kRanks; r++) {
-        kimi::vision::InjectDesc d = desc_r0;
-        if (r > 0u) d.d_embeds_r0 = nullptr;  // followers never read d_embeds_r0!
-        CHECK_TRUE(kimi::vision::plan_chunk_injection(h_tokens, M, start_pos, d, lays[r], r == 0u, plans[r]),
+        kimi::vision::InjectDesc d = desc;
+        if (r != desc.source_rank) d.d_embeds_r0 = nullptr;
+        CHECK_TRUE(kimi::vision::plan_chunk_injection(h_tokens, M, start_pos, d, lays[r], r == desc.source_rank, plans[r]),
                    "plan_chunk_injection failed on rank %u", r);
         CHECK_TRUE(plans[r].chunk_count == plans[0].chunk_count &&
                    plans[r].first_embed_idx == plans[0].first_embed_idx,
                    "rank %u plan disagreed with rank 0", r);
     }
     const uint32_t count = plans[0].chunk_count;
+    if (M == 850 && !start_pos)
+        CHECK_TRUE(plans[0].first_embed_idx + count == 350 && desc.h_positions[349] == 849, "left split row");
+    if (start_pos == 850)
+        CHECK_TRUE(plans[0].first_embed_idx == 350 && desc.h_positions[350] == 850, "right split row");
     if (count == 0u) return read_tail(m0) - t0;
 
     for (uint32_t r = 0u; r < kRanks; r++) {
@@ -95,25 +104,26 @@ uint64_t run_sim_inject_chunk(
                               size_t(count) * sizeof(int32_t), cudaMemcpyHostToDevice));
     }
 
-    const uint32_t wave_cap = kPeerB / (kHidden * 2u);  // 292 rows/wave
-    const auto* base_src_r0 = static_cast<const __nv_bfloat16*>(desc_r0.d_embeds_r0) +
-                              uint64_t(plans[0].first_embed_idx) * kHidden;
-    uint32_t slot = 0u;
-    for (uint32_t off = 0u; off < count; off += wave_cap) {
-        const uint32_t n = std::min<uint32_t>(wave_cap, count - off);
-        for (uint32_t r = 0u; r < kRanks; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-            const __nv_bfloat16* s = (r == 0u) ? (base_src_r0 + uint64_t(off) * kHidden) : nullptr;
-            kimi_comm_v5_prefill_bcast_bf16_rows_send(&m, s, n, kHidden, 0u, slot, streams[r]);
-        }
-        CHECK_CUDA(cudaDeviceSynchronize());
-        for (uint32_t r = 0u; r < kRanks; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-            kimi_comm_v5_prefill_bcast_bf16_rows_wait(&m, d_bank0[r], d_dst_rows[r] + off, n, kHidden, 0u, slot, streams[r]);
-        }
-        CHECK_CUDA(cudaDeviceSynchronize());
-        slot = (slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
+    pthread_barrier_t sends;
+    CHECK_TRUE(!pthread_barrier_init(&sends, nullptr, kRanks), "send rendezvous");
+    std::thread workers[kRanks];
+    for (uint32_t r = 0; r < kRanks; ++r) {
+        workers[r] = std::thread([&, r] {
+            CHECK_CUDA(cudaSetDevice(0));
+            const auto mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+            auto local = desc;
+            if (r != desc.source_rank) local.d_embeds_r0 = nullptr;
+            uint32_t cursor = 0, scatter = 0, gather = 0;
+            kimi_prefill_v7::bcast_vision_inject_rows(&mem, local, plans[r], d_bank0[r], d_dst_rows[r],
+                kHidden, barrier_scratch[r], cursor, scatter, gather, streams[r], [&](cudaStream_t) {
+                    // Submit every simulated producer before a receiver can occupy its GPU connection.
+                    pthread_barrier_wait(&sends);
+                });
+            CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        });
     }
+    for (auto& worker : workers) worker.join();
+    pthread_barrier_destroy(&sends);
     for (uint32_t r = 0u; r < kRanks; r++) {
         CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "SimMesh error on rank %u", r);
     }
@@ -194,6 +204,46 @@ static void verify_bank0_exact(const std::vector<uint16_t>& expected_full,
     }
 }
 
+// Host wall time includes planning, copies, six simulated ranks and wave fences.
+static uint64_t compare_sources(CommV5SimMesh* mesh, cudaStream_t* streams,
+                                const std::vector<uint32_t>& tokens, uint32_t start,
+                                kimi::vision::InjectDesc desc, const kimi::vision::ChunkInjectLayout* layouts,
+                                __nv_bfloat16* const* banks, int32_t* const* destinations,
+                                const std::vector<uint16_t>& expected, const char* label) {
+    std::vector<uint16_t> reference[kRanks];
+    double medians[2]{};
+    uint64_t ops = 0, baseline_ops = 0;
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        desc.source_rank = variant ? 4 : 0;
+        double samples[15]{};
+        for (int run = -3; run < 15; ++run) {
+            init_bank0_text_only(tokens, layouts, banks);
+            const auto before = std::chrono::steady_clock::now();
+            ops = run_sim_inject_chunk(mesh, streams, tokens.data(), uint32_t(tokens.size()), start,
+                                       desc, layouts, banks, destinations);
+            const auto duration = std::chrono::steady_clock::now() - before;
+            if (run >= 0) samples[run] = std::chrono::duration<double, std::micro>(duration).count();
+        }
+        if (!variant) baseline_ops = ops;
+        else CHECK_TRUE(ops == baseline_ops, "%s: source changed ring operation count", label);
+        verify_bank0_exact(expected, layouts, banks, label);
+        for (uint32_t r = 0; r < kRanks; ++r) {
+            const auto& layout = layouts[r];
+            const size_t rows = layout.pingpong_active ? layout.my_h0 + layout.my_h1 :
+                                layout.seq_sp ? layout.my_rows : tokens.size();
+            std::vector<uint16_t> actual(rows * kHidden);
+            CHECK_CUDA(cudaMemcpy(actual.data(), banks[r], actual.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (!variant) reference[r].swap(actual);
+            else CHECK_TRUE(reference[r] == actual, "%s: source rank changed bytes on rank %u", label, r);
+        }
+        std::sort(samples, samples + 15);
+        medians[variant] = samples[7];
+    }
+    std::printf("shape=%s rows=%zu rank0_us=%.1f rank4_us=%.1f diff_bytes=0\n",
+                label, tokens.size(), medians[0], medians[1]);
+    return ops;
+}
+
 }  // namespace
 
 int main() {
@@ -202,9 +252,11 @@ int main() {
     cudaStream_t streams[kRanks]{};
     __nv_bfloat16* d_bank0[kRanks]{};
     int32_t* d_dst_rows[kRanks]{};
-    constexpr uint32_t kMaxM = 2048u;
+    constexpr uint32_t kMaxM = 4096u;
     for (uint32_t r = 0u; r < kRanks; r++) {
-        CHECK_CUDA(cudaStreamCreate(&streams[r]));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&streams[r], cudaStreamNonBlocking));
+        CHECK_CUDA(cudaMalloc(&barrier_scratch[r], sizeof(float)));
+        CHECK_CUDA(cudaMemset(barrier_scratch[r], 0, sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_bank0[r], size_t(kMaxM) * kHidden * 2u));
         CHECK_CUDA(cudaMalloc(&d_dst_rows[r], size_t(kMaxM) * sizeof(int32_t)));
     }
@@ -234,11 +286,9 @@ int main() {
     // [Test 1] Replicated layout (!seq_sp): all 6 ranks hold identical full [M, 7168]
     {
         kimi::vision::ChunkInjectLayout lays[kRanks]{};
-        init_bank0_text_only(toks, lays, d_bank0);
-        const uint64_t ops = run_sim_inject_chunk(mesh, streams, toks.data(), M, 0u, desc, lays, d_bank0, d_dst_rows);
-        verify_bank0_exact(expected, lays, d_bank0, "replicated");
+        const uint64_t ops = compare_sources(mesh, streams, toks, 0, desc, lays, d_bank0, d_dst_rows,
+                                             expected, "replicated");
         CHECK_TRUE(ops == 3ull, "expected 3 broadcast waves for 650 rows @ 4 MiB, got %llu", (unsigned long long)ops);
-        std::printf("[PASS 1] Replicated 6-rank vision inject (650 rows, 3 waves): 0 differing bits across 6 ranks\n");
     }
 
     // [Test 2] seq_sp (!pingpong) layout
@@ -249,11 +299,9 @@ int main() {
             lays[r].my_r0   = kimi_comm_v5_owner_row_begin(r, M, kRanks);
             lays[r].my_rows = kimi_comm_v5_owner_row_count(r, M, kRanks);
         }
-        init_bank0_text_only(toks, lays, d_bank0);
-        const uint64_t ops = run_sim_inject_chunk(mesh, streams, toks.data(), M, 0u, desc, lays, d_bank0, d_dst_rows);
-        verify_bank0_exact(expected, lays, d_bank0, "seq_sp");
+        const uint64_t ops = compare_sources(mesh, streams, toks, 0, desc, lays, d_bank0, d_dst_rows,
+                                             expected, "seq_sp");
         CHECK_TRUE(ops == 3ull, "expected 3 waves in seq_sp");
-        std::printf("[PASS 2] seq_sp 6-rank vision inject (650 rows, 3 waves): 0 differing bits across 6 ranks\n");
     }
 
     // [Test 3] pingpong_active (H0 + H1) layout with vision span crossing pp_M0
@@ -268,34 +316,29 @@ int main() {
             lays[r].h1_r0           = kimi_comm_v5_owner_row_begin(r, M - pp_M0, kRanks);
             lays[r].my_h1           = kimi_comm_v5_owner_row_count(r, M - pp_M0, kRanks);
         }
-        init_bank0_text_only(toks, lays, d_bank0);
-        const uint64_t ops = run_sim_inject_chunk(mesh, streams, toks.data(), M, 0u, desc, lays, d_bank0, d_dst_rows);
-        verify_bank0_exact(expected, lays, d_bank0, "pingpong");
+        const uint64_t ops = compare_sources(mesh, streams, toks, 0, desc, lays, d_bank0, d_dst_rows,
+                                             expected, "pingpong");
         CHECK_TRUE(ops == 3ull, "expected 3 waves in pingpong");
-        std::printf("[PASS 3] pingpong H0/H1 6-rank vision inject (crossing pp_M0): 0 differing bits across 6 ranks\n");
     }
 
-    // [Test 4] Multi-chunk prompt (chunk0=[0..1000), chunk1=[1000..1600)) with image crossing chunk boundary
+    // [Test 4] Multi-chunk prompt (chunk0=[0..850), chunk1=[850..1600)) with image crossing chunk boundary
     {
-        std::vector<uint32_t> c0(toks.begin(), toks.begin() + 1000u);
-        std::vector<uint32_t> c1(toks.begin() + 1000u, toks.end());
+        std::vector<uint32_t> c0(toks.begin(), toks.begin() + 850u);
+        std::vector<uint32_t> c1(toks.begin() + 850u, toks.end());
         kimi::vision::ChunkInjectLayout lays0[kRanks]{}, lays1[kRanks]{};
         for (uint32_t r = 0u; r < kRanks; r++) {
             lays0[r].seq_sp  = true;
-            lays0[r].my_r0   = kimi_comm_v5_owner_row_begin(r, 1000u, kRanks);
-            lays0[r].my_rows = kimi_comm_v5_owner_row_count(r, 1000u, kRanks);
+            lays0[r].my_r0   = kimi_comm_v5_owner_row_begin(r, 850u, kRanks);
+            lays0[r].my_rows = kimi_comm_v5_owner_row_count(r, 850u, kRanks);
             lays1[r].seq_sp  = true;
-            lays1[r].my_r0   = kimi_comm_v5_owner_row_begin(r, 600u, kRanks);
-            lays1[r].my_rows = kimi_comm_v5_owner_row_count(r, 600u, kRanks);
+            lays1[r].my_r0   = kimi_comm_v5_owner_row_begin(r, M - 850u, kRanks);
+            lays1[r].my_rows = kimi_comm_v5_owner_row_count(r, M - 850u, kRanks);
         }
-        init_bank0_text_only(c0, lays0, d_bank0);
-        (void)run_sim_inject_chunk(mesh, streams, c0.data(), 1000u, 0u, desc, lays0, d_bank0, d_dst_rows);
-        verify_bank0_exact(build_expected_full(c0, 0u, vis_pos, h_vis), lays0, d_bank0, "multichunk_0");
+        compare_sources(mesh, streams, c0, 0, desc, lays0, d_bank0, d_dst_rows,
+                        build_expected_full(c0, 0, vis_pos, h_vis), "multichunk_0");
 
-        init_bank0_text_only(c1, lays1, d_bank0);
-        (void)run_sim_inject_chunk(mesh, streams, c1.data(), 600u, 1000u, desc, lays1, d_bank0, d_dst_rows);
-        verify_bank0_exact(build_expected_full(c1, 1000u, vis_pos, h_vis), lays1, d_bank0, "multichunk_1");
-        std::printf("[PASS 4] Multi-chunk 6-rank vision inject: 0 differing bits across both chunks\n");
+        compare_sources(mesh, streams, c1, 850, desc, lays1, d_bank0, d_dst_rows,
+                        build_expected_full(c1, 850, vis_pos, h_vis), "multichunk_1");
     }
 
     // [Test 5] Text-only prompt (num_embeds == 0) -> 0 ring ops & bit-identical to switch-off build
@@ -304,15 +347,41 @@ int main() {
         for (uint32_t i = 0u; i < 512u; i++) text_toks[i] = 200u + i;
         kimi::vision::ChunkInjectLayout lays[kRanks]{};
         kimi::vision::InjectDesc empty_desc{};
-        init_bank0_text_only(text_toks, lays, d_bank0);
-        const uint64_t ops = run_sim_inject_chunk(mesh, streams, text_toks.data(), 512u, 0u, empty_desc, lays, d_bank0, d_dst_rows);
+        const uint64_t ops = compare_sources(mesh, streams, text_toks, 0, empty_desc, lays, d_bank0, d_dst_rows,
+                                             build_expected_full(text_toks, 0, {}, {}), "text_only");
         CHECK_TRUE(ops == 0ull, "text-only prompt emitted %llu collective ops!", (unsigned long long)ops);
-        verify_bank0_exact(build_expected_full(text_toks, 0u, {}, {}), lays, d_bank0, "text_only");
-        std::printf("[PASS 5] Text-only prompt (num_embeds=0): 0 ring ops, 0 diffs vs KIMI_VISION=0\n");
+    }
+
+    // Exercise both ends of the serving range, including fourteen full waves
+    // and a short final wave for the maximum image.
+    for (uint32_t count : {1u, kMaxM}) {
+        std::vector<uint32_t> prompt(count, kPh), positions(count);
+        std::vector<uint16_t> rows(size_t(count) * kHidden);
+        for (uint32_t r = 0; r < count; ++r) {
+            positions[r] = r;
+            for (uint32_t c = 0; c < kHidden; ++c) rows[size_t(r) * kHidden + c] = synth_vis_word(r, c);
+        }
+        __nv_bfloat16* device = nullptr;
+        CHECK_CUDA(cudaMalloc(&device, rows.size() * sizeof(uint16_t)));
+        CHECK_CUDA(cudaMemcpy(device, rows.data(), rows.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        kimi::vision::ChunkInjectLayout layouts[kRanks]{};
+        if (count == kMaxM) {
+            for (uint32_t r = 0; r < kRanks; ++r) {
+                layouts[r].seq_sp = true;
+                layouts[r].my_r0 = kimi_comm_v5_owner_row_begin(r, count, kRanks);
+                layouts[r].my_rows = kimi_comm_v5_owner_row_count(r, count, kRanks);
+            }
+        }
+        kimi::vision::InjectDesc image{device, positions.data(), count, kPh};
+        const auto ops = compare_sources(mesh, streams, prompt, 0, image, layouts, d_bank0, d_dst_rows, rows,
+                        count == 1 ? "minimum_image" : "maximum_image");
+        if (count == kMaxM) CHECK_TRUE(ops == 16, "15 broadcast waves and one slot retirement");
+        CHECK_CUDA(cudaFree(device));
     }
 
     cudaFree(d_vis_r0);
     for (uint32_t r = 0u; r < kRanks; r++) {
+        cudaFree(barrier_scratch[r]);
         cudaFree(d_bank0[r]);
         cudaFree(d_dst_rows[r]);
         cudaStreamDestroy(streams[r]);

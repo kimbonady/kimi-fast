@@ -40,7 +40,7 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
-build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h ../include/kimi_vision_switch.h $(FLAGS_STAMP) | build
+build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h vision_frame.h vision_socket.h ../include/kimi_fast_batch.h prefill_reservation.h ../include/kimi_vision_switch.h $(FLAGS_STAMP) | build
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
 
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
@@ -55,7 +55,7 @@ $(TARGET_LIB): $(LIB_OBJS) | build
 $(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
-$(TARGET_VIS_TST): test_vision_inject.cu $(TARGET_LIB) kimi_comm_v5.h ../include/kimi_vision_inject.h $(FLAGS_STAMP) | build
+$(TARGET_VIS_TST): test_vision_inject.cu $(TARGET_LIB) kimi_comm_v5.h ../include/kimi_vision_inject.h ../src/vision_broadcast.h ../src/prefill_slots.h $(FLAGS_STAMP) | build
 	$(NVCC) $(filter-out -DKIMI_VISION=%,$(NVCCFLAGS)) -DKIMI_VISION=1 test_vision_inject.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
 $(TARGET_PF_OPT_TST): test_prefill_comm_opt.cu $(TARGET_LIB) kimi_comm_v5.h comm_prefill_v5.cuh prefill_comm_opt.h router_rows.h ../sched_v7/sched_page.h ../prefill_v7/dsa_threshold.h $(FLAGS_STAMP) | build

@@ -4,6 +4,9 @@
 #include "prefill_moe_dispatch.cuh"
 #include "../prefill_v7/down_owner_rows.cuh"
 #include "moe_rs_overlap.cuh"
+#if KIMI_VISION
+#include "vision_broadcast.h"
+#endif
 #include "../prefill_v7/dsa_pack_shard.cuh"
 #if KIMI_DSA_PERSIST_BOUNDS
 #include "../sched_v7/prefill_plan.h"
@@ -1832,45 +1835,12 @@ struct PrefillCollectives {
     // Full 6-rank scatter barrier using a guaranteed-clean phase-0 slot (popcount(sc_live_mask) <= PF_W_MAX).
     // Once all 6 peers complete owner_reduce_only(sb), all prior phase-0 and phase-1 reads are retired.
     void fire_pf_barrier(cudaStream_t cst) {
-        uint32_t sb = 0u;
-        (void)collect_clean_slots(sc_live_mask, 1u, &sb);
-        kimi_comm_v5_prefill_scatter_send_f32(args.comm_mem, ws.d_fb_amax_val, 1u, 1u, sb, cst);
-        sends_ready(cst, "slot retirement");
-        KIMI_PREFILL_SIM_SENDS_READY(cst);
-        kimi_comm_v5_prefill_owner_reduce_only_f32(
-            args.comm_mem, (args.comm_mem->rank == 0u) ? ws.d_fb_amax_val : nullptr, 1u, 1u, sb, cst);
-        sc_live_mask = (1u << sb);
-        ga_live_mask = 0u;
-        pf_slot_cur  = (sb + 1u) & PF_SLOT_MASK;
+        retire_prefill_slots(args.comm_mem, ws.d_fb_amax_val, pf_slot_cur, sc_live_mask, ga_live_mask, cst,
+            [&](cudaStream_t stream) {
+                sends_ready(stream, "slot retirement");
+                KIMI_PREFILL_SIM_SENDS_READY(stream);
+            });
     }
-
-#if KIMI_VISION
-    // Broadcast [count, KIMI_HIDDEN] BF16 vision embeddings from rank 0 and overwrite owned rows in `bank0`
-    // according to `d_dst_bank_rows[0..count-1]` (skipping entries < 0). Runs in peer-slot-sized waves.
-    bool bcast_vision_inject_rows(const __nv_bfloat16* src_embeds_r0, __nv_bfloat16* bank0,
-                                  const int32_t* d_dst_bank_rows, uint32_t count, cudaStream_t cst) {
-        if (count == 0u) return true;
-        const uint32_t wave_cap = max_full_chunk_rows(KIMI_HIDDEN * 2u, count);
-        for (uint32_t off = 0u; off < count; off += wave_cap) {
-            const uint32_t n = std::min<uint32_t>(wave_cap, count - off);
-            uint32_t sl = 0u;
-            if (collect_clean_slots(ga_live_mask, 1u, &sl) < 1u) {
-                fire_pf_barrier(cst);
-                (void)collect_clean_slots(ga_live_mask, 1u, &sl);
-            }
-            const __nv_bfloat16* wave_src = (args.comm_mem->rank == 0u && src_embeds_r0 != nullptr)
-                ? (src_embeds_r0 + uint64_t(off) * KIMI_HIDDEN)
-                : nullptr;
-            kimi_comm_v5_prefill_bcast_bf16_rows_send(args.comm_mem, wave_src, n, KIMI_HIDDEN, 0u, sl, cst);
-            KIMI_PREFILL_SIM_SENDS_READY(cst);
-            kimi_comm_v5_prefill_bcast_bf16_rows_wait(args.comm_mem, bank0, d_dst_bank_rows + off,
-                                                      n, KIMI_HIDDEN, 0u, sl, cst);
-            ga_live_mask |= (1u << sl);
-            pf_slot_cur   = (sl + 1u) & PF_SLOT_MASK;
-        }
-        return true;
-    }
-#endif
 
     // Sliding-window pipelined prefill AllReduce (BF16), W_win <= PF_W_MAX guarantees >= 1 clean slot always
     void comm_pf_ar_bf16(const __nv_bfloat16* in_p, __nv_bfloat16* out_p,
@@ -3706,7 +3676,7 @@ struct PrefillChunk {
             vlay.my_h1           = my_h1;
             vlay.my_r0           = my_r0;
             vlay.my_rows         = my_rows;
-            const bool is_src_rank = !rdma || (args.comm_mem && args.comm_mem->rank == 0u);
+            const bool is_src_rank = !rdma || (args.comm_mem && args.comm_mem->rank == args.vision_inject.source_rank);
             kimi::vision::ChunkInjectPlan local_plan{};
             auto& vplan = args.vision_inject.scratch ? *args.vision_inject.scratch : local_plan;
             if (!kimi::vision::plan_chunk_injection(h_tokens, M, start_pos, args.vision_inject,
@@ -3730,17 +3700,18 @@ struct PrefillChunk {
                     drain_all();
                     return KIMI_FAST_ERR_CUDA;
                 }
-                const __nv_bfloat16* chunk_src_r0 = is_src_rank
+                const __nv_bfloat16* chunk_src = is_src_rank
                     ? (static_cast<const __nv_bfloat16*>(args.vision_inject.d_embeds_r0) +
                        uint64_t(vplan.first_embed_idx) * KIMI_HIDDEN)
                     : nullptr;
                 tmr->record(prof ? prof->ms_embed : dummy_ms, [&]() {
                     if (rdma) {
-                        (void)collectives.bcast_vision_inject_rows(
-                            chunk_src_r0, ws.bank[0], ws.d_vision_dst_rows, vplan.chunk_count, st);
+                        bcast_vision_inject_rows(args.comm_mem, args.vision_inject, vplan, ws.bank[0], ws.d_vision_dst_rows,
+                            KIMI_HIDDEN, ws.d_fb_amax_val, collectives.pf_slot_cur, collectives.sc_live_mask,
+                            collectives.ga_live_mask, st, [](cudaStream_t stream) { KIMI_PREFILL_SIM_SENDS_READY(stream); });
                     } else {
                         vision_overwrite_rows_bf16_kernel<<<vplan.chunk_count, 256u, 0, st>>>(
-                            chunk_src_r0, ws.bank[0], ws.d_vision_dst_rows, vplan.chunk_count, KIMI_HIDDEN);
+                            chunk_src, ws.bank[0], ws.d_vision_dst_rows, vplan.chunk_count, KIMI_HIDDEN);
                     }
                 });
                 if (cudaGetLastError() != cudaSuccess) return fail_cuda("vision_inject", 0u);

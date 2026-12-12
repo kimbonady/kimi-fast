@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vision_memory.h"
+#include "vision_patch_plan.h"
 #include "../include/kimi_prefix_images.h"
 #include "../vision_v1/kimi_vision.h"
 #include "../include/kimi_fast_batch.h"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
@@ -19,7 +21,7 @@
 
 namespace kimi::vision {
 
-// Rank zero projects one image batch into the shared embedding slab.
+// The selected rank projects one image batch into the shared embedding slab.
 struct ServingTower {
     static constexpr uint32_t max_images = prefix::Images::capacity;
     static constexpr uint32_t max_rows = 4096;
@@ -34,6 +36,13 @@ struct ServingTower {
     uint32_t positions[max_rows]{};
     ChunkInjectPlan plan;
     uint32_t preferred_rank = UINT32_MAX;
+    uint32_t rank = UINT32_MAX;
+    uint64_t pack_checksum{};
+    std::unique_ptr<float[]> received;
+    PatchPlan patch_plan{};
+    int (*cancel)(const void*){};
+    const void* cancel_context{};
+    KimiVisionImage staged[max_images]{};
     bool enabled = false;
     bool single_active = false;
     ProjectionLease lease;
@@ -63,10 +72,11 @@ struct ServingTower {
         }
         release_workspace();
         encoder.release();
+        received.reset();
     }
     ~ServingTower() { release(); }
 
-    // Caller holds workspace_mutex. Allocate before issuing any mesh command.
+    // Caller holds workspace_mutex. Reserve the full projection workspace before admission.
     bool ensure_workspace(cudaStream_t stream) {
         if (!embeddings) {
             try {
@@ -90,6 +100,12 @@ struct ServingTower {
         }
         touch_workspace();
         return true;
+    }
+
+    void begin_batch_image(uint32_t sid, uint32_t rows, uint32_t hit) {
+        std::lock_guard<std::mutex> lock(workspace_mutex);
+        ++active_images;
+        lease.acquire(sid, descriptor(rows), hit);
     }
 
     void finish_batch_image(uint32_t sid) {
@@ -156,23 +172,21 @@ public:
         return input_bytes + output_bytes + kimi_vision::VisionEncoder::workspace_bytes(largest);
     }
 
-    static uint64_t reservation(const std::string& path, uint64_t available) {
+    static void probe(const std::string& path, PackOffer& offer) {
         struct stat st{};
-        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
         std::string err;
-        // Upload needs both the host copy and the weight slab. Apply that bound
-        // before the verifier allocates from any untrusted file geometry.
-        if (uint64_t(st.st_size) > available / 2) {
-            std::fprintf(stderr, "[vision] refused on rank 0: pack upload needs %llu bytes, %llu available\n",
-                         2ull * uint64_t(st.st_size), static_cast<unsigned long long>(available));
-            return 0;
+        kimi_vision::VisionPackIdentity id{};
+        // Upload holds the file and a device slab. Bound verification before
+        // allocating anything from the file's manifest or section geometry.
+        const auto bytes = kimi_vision::verified_vision_pack_bytes(path.c_str(), offer.available / 2, &err, id);
+        offer.header_present = id.present;
+        offer.checksum = id.checksum;
+        if (bytes) {
+            offer.reservation = bytes + workspace_bytes();
+            offer.upload_bytes = bytes + std::max(bytes, workspace_bytes());
         }
-        const auto bytes = kimi_vision::verified_vision_pack_bytes(path.c_str(), available / 2, &err);
-        if (!bytes) {
-            std::fprintf(stderr, "[vision] pack validation failed: %s\n", err.c_str());
-            return 0;
-        }
-        return bytes + workspace_bytes();
+        else std::fprintf(stderr, "[vision] pack validation failed: %s\n", err.c_str());
     }
 
     bool load(const std::string& path, uint64_t plan_room, uint64_t available, cudaStream_t stream) {
@@ -183,7 +197,7 @@ public:
         const uint64_t work = workspace_bytes();
         if (file > plan_room || work > plan_room - file || file > available ||
             std::max(work, file) > available - file) {
-            std::fprintf(stderr, "[vision] refused on rank 0: pack %.1f MiB, workspace %.1f MiB, remaining plan %.1f MiB, "
+            std::fprintf(stderr, "[vision] refused: pack %.1f MiB, workspace %.1f MiB, remaining plan %.1f MiB, "
                          "available %.1f MiB\n", double(file) / (1u << 20), double(work) / (1u << 20),
                          double(plan_room) / (1u << 20), double(available) / (1u << 20));
             return false;
@@ -214,23 +228,23 @@ public:
     }
 
     InjectDesc descriptor(uint32_t rows) {
-        return {embeddings, positions, rows, kPlaceholderTokenId, &plan};
+        return {embeddings, positions, rows, kPlaceholderTokenId, &plan, rank};
     }
 
-    bool bind_cache_images(const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
+    bool bind_cache_images() {
+        const auto count = patch_plan.count;
         cache_images = {};
         cache_images.count = count;
-        cache_images.pack_checksum = encoder.weights().pack_checksum;
+        cache_images.pack_checksum = pack_checksum;
         uint32_t row = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            const auto& im = images[i];
-            const uint32_t rows = kimi_vision::VisionGrid{1, im.gh, im.gw}.num_tokens();
+            const auto& im = patch_plan.images[i];
+            const uint32_t rows = im.grid().num_tokens();
             auto& span = cache_images.spans[i];
             span.begin = positions[row];
             span.end = span.begin + rows;
             if (positions[row + rows - 1] != span.end - 1) return false;
-            if (hashes) std::copy_n(hashes[i], 2, span.hash);
-            else kimi_vision::image_content_hash(im.patches, im.num_floats, im.gh, im.gw, span.hash);
+            std::copy_n(im.hash, 2, span.hash);
             row += rows;
         }
         return true;
