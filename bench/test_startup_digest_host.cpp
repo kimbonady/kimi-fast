@@ -161,6 +161,9 @@ StartupDigest default_build_digest() {
     d.switch_flags |= kimi::kStartupPrefillGeometry;               // prefill v7 workspace geometry vote (wire only)
     d.switch_flags |= kimi::kStartupSwitchDsaDispatch;             // KIMI_PREFILL_DSA_THRESH record (wire only)
     d.switch_flags |= kimi::kStartupSwitchTurboDecodeDynk;         // KIMI_TURBO_DECODE_DYNK compiled (wire only)
+    // KIMI_PREFILL_COMM_OPT (v1.7.0): switch_flags bit 31 and the split MoE Down reduce-scatter in opt_flags bit 30
+    // (wire only).
+    kimi::startup_digest_prefill_comm(d, true, false);
     // KIMI_WIDE_COPY_ADAPTIVE (v1.6.0): copy policy 1 in sam_bypass bits 1..2 (outside the NVMe key) and +104 in the
     // decision-policy revision.
     d.sam_bypass |= kimi::startup_copy_policy_bits(0u);
@@ -215,12 +218,13 @@ constexpr uint32_t kAllOffFingerprintWords[34] = {
     0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
 };
 constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
-// v1.6.0 default build (default_build_digest): crc32c of all 240 wire bytes, its NVMe fingerprint input (136 B) and
+// v1.7.0 default build (default_build_digest): crc32c of all 240 wire bytes, its NVMe fingerprint input (136 B) and
 // the crc32c of that input, and the crc32c of its 40-byte short-prompt prior record. The fingerprint words equal the
 // all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST).
-// v1.5.2's default build had wire crc 0x5f09149c and fingerprint crc 0x44986f72 (word 19 only); v1.5.1's had wire crc
+// v1.6.0's default build had wire crc 0x2b7bd2e6 and the same fingerprint (v1.7.0 adds wire-only bits); v1.5.2's
+// default build had wire crc 0x5f09149c and fingerprint crc 0x44986f72 (word 19 only); v1.5.1's had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x2b7bd2e6u;
+constexpr uint32_t kDefaultWireCrc = 0x778238cau;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -914,6 +918,26 @@ void test_default_vs_variant_builds() {
     expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
+void test_prefill_comm_digest() {
+    std::printf("[TEST] Prefill communication and effective split MoE reduce-scatter agreement\n");
+    const StartupDigest off = all_off_build_digest();
+    StartupDigest off_checked = off, flat = off, split = off;
+    kimi::startup_digest_prefill_comm(off_checked, false, true);
+    kimi::startup_digest_prefill_comm(flat, true, true);
+    kimi::startup_digest_prefill_comm(split, true, false);
+
+    const char* switch_fields[] = {"switch_flags"};
+    expect_startup_only_diff("prefill communication with flat MoE RS", flat, switch_fields, 1u);
+    CHECK((flat.switch_flags ^ off.switch_flags) == (1u << 31), "prefill comm must use the v1.6.0 reservation");
+    uint32_t n = 0u;
+    const std::string diff = capture_diff(split, flat, n);
+    CHECK(n == 1u && diff.find("  opt_flags:") != std::string::npos &&
+              (split.opt_flags ^ flat.opt_flags) == (1u << 30), "split MoE RS agreement: %s", diff.c_str());
+    CHECK(std::memcmp(&off, &off_checked, sizeof(off)) == 0, "diagnostic changes disabled prefill comm");
+    CHECK(std::memcmp(&split, &flat, sizeof(split)) != 0 && same_fingerprint_input(split, flat),
+          "split and flat MoE RS must disagree at boot and share the NVMe fingerprint");
+}
+
 // Lossy --turbo routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8): a build with it refuses to start next to a build
 // without it (config_flags bits 8..10), but without --turbo both key the same NVMe entries. With --turbo the effective
 // bits (use_prefill_v7 bits 22..23) separate its NVMe entries from those of --turbo without it and from default-mode
@@ -1298,7 +1322,7 @@ void test_cache_pool_tokens_transport_only() {
 }
 
 void test_v160_default_build() {
-    std::printf("[TEST] v1.6.0 default build: pinned bytes, fields against the all-off build, its own NVMe key\n");
+    std::printf("[TEST] v1.7.0 default build: pinned bytes, fields against the all-off build, its own NVMe key\n");
     const StartupDigest def = default_build_digest();
     const StartupDigest off = all_off_build_digest();
     const uint32_t wire = nvme_cache_crc32c(&def, sizeof(def), 0x517CC1B7u);
@@ -1317,13 +1341,13 @@ void test_v160_default_build() {
     CHECK(sp_crc == kDefaultShortPriorCrc, "default short-prior record crc 0x%08x, pinned 0x%08x", sp_crc,
           kDefaultShortPriorCrc);
 
-    // Against the all-off build: exactly seven fields differ (sam_bypass since KIMI_WIDE_COPY_ADAPTIVE), so the two
-    // refuse to start together.
+    // Against the all-off build: exactly eight fields differ (sam_bypass since KIMI_WIDE_COPY_ADAPTIVE, opt_flags since
+    // KIMI_PREFILL_COMM_OPT), so the two refuse to start together.
     uint32_t n = 0u;
     const std::string out = capture_diff(def, off, n);
-    CHECK(n == 7u, "default vs all-off: %u differing fields, want 7:\n%s", n, out.c_str());
+    CHECK(n == 8u, "default vs all-off: %u differing fields, want 8:\n%s", n, out.c_str());
     for (const char* f : {"mla_mirror_window", "sam_bypass", "use_prefill_v7", "sched_policy_version", "config_flags",
-                          "dspark_irls_variant", "switch_flags"}) {
+                          "dspark_irls_variant", "switch_flags", "opt_flags"}) {
         CHECK(out.find(std::string("[t]  ") + f + ":") != std::string::npos, "default vs all-off: %s not named:\n%s",
               f, out.c_str());
     }
@@ -1574,6 +1598,7 @@ int main() {
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
     test_edv_special();
 #endif
+    test_prefill_comm_digest();
     test_router_row_modes();
     test_irls_variants();
     test_mismatch_report();

@@ -4,6 +4,7 @@
 #include "../prefill_v7/dsa_dispatch.h"
 #include "../sched_v7/sched_page.h"
 #include "kimi_comm_v5.h"
+#include "prefill_comm_opt.h"
 #include "router_rows.h"
 #include "comm_prefill_v5.cuh"
 #include "comm_ptx_v5.cuh"
@@ -4511,6 +4512,125 @@ void compact_router_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& de
     compact_router_wait_kernel<<<prefill_grid(&mem, rows), 256, 0, stream>>>(mem, desc, down, gates, ids, rows, slot, layout);
     prefill_check_cuda_err(&mem, pre);
 }
+
+// Winning-only router wire: packs {float gate, uint32_t id} (8 B/cand) on the row owner in exact
+// 0..15 FP32 sum order and copies directly on receive with zero block_bitonic_merge_topk.
+static constexpr uint32_t PF_TAG_COMPACT_ROUTER_WIN = 0x64u;
+
+__global__ __launch_bounds__(256, 2)
+void compact_router_win_send_kernel(CommV5DevMem mem, CommV5DownRouterDesc desc,
+                                    const __nv_bfloat16* down, const CommV5RouterCand* cands,
+                                    uint32_t rows, uint32_t slot, RouterRowLayout layout) {
+    constexpr uint32_t k = COMM_V5_ROUTER_TOP_K;
+    const uint32_t cols = desc.down_cols[mem.rank];
+    const uint32_t stride = compact_down_stride(cols);
+    const auto& ranges = layout.region[mem.rank];
+    const uint32_t owned = ranges[0].count + ranges[1].count;
+    const uint64_t bytes = uint64_t(rows) * stride + uint64_t(owned) * k * sizeof(CompactRouterWin);
+    if (bytes > mem.prefill_peer_bytes) {
+        if (!blockIdx.x && !threadIdx.x) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    uint64_t gen = 0;
+    if (!prefill_claim_and_gate_send(mem, slot, gen)) return;
+    auto* buf = mem.prefill_send + (uint64_t(slot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+    auto* packed = reinterpret_cast<CompactRouterWin*>(buf + uint64_t(rows) * stride);
+    const uint32_t tid = threadIdx.x;
+    const float scale = (desc.route_scale != 0.0f) ? desc.route_scale : 1.0f;
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        if (cols) copy_bytes_cta(buf + uint64_t(row) * stride,
+                                 reinterpret_cast<const uint8_t*>(down + uint64_t(row) * cols), cols * 2u, tid);
+        const int p = router_packed_row(ranges, row);
+        if (p >= 0 && tid < 32u) {
+            CommV5RouterCand rc{-INFINITY, 0.0f, 0xFFFFFFFFu};
+            bool v = false;
+            float my_sig = 0.0f;
+            if (tid < k) {
+                rc = cands[uint64_t(row) * k + tid];
+                v = sc_cand_valid(rc);
+                my_sig = v ? rc.sig : 0.0f;
+            }
+            float sig_sum = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < k; j++) sig_sum += __shfl_sync(0xFFFFFFFFu, my_sig, int(j));
+            if (tid < k) {
+                CompactRouterWin w{};
+                w.gate = (v && sig_sum > 0.0f) ? ((rc.sig / sig_sum) * scale) : 0.0f;
+                w.id   = v ? rc.id : 0xFFFFFFFFu;
+                packed[uint64_t(p) * k + tid] = w;
+            }
+        }
+    }
+    __syncthreads();
+    const uint32_t gslot = COMM_V5_DECODE_GSLOTS + slot * 2u + 1u;
+    const uint64_t tag = layout.tag ^ make_prefill_layout_tag(PF_TAG_COMPACT_ROUTER_WIN, rows, desc.total_down_cols, k);
+    prefill_publish_work_last_cta(mem, slot, gslot, gslot, COMM_V5_OP_ALLGATHER_BULK,
+                                  rows, desc.total_down_cols, k, uint32_t(bytes), desc.total_down_cols, k, tag,
+                                  PF_PHASE_GATHER_SENT, gen, false, 0u, 0ull);
+}
+
+__global__ __launch_bounds__(256, 2)
+void compact_router_win_wait_kernel(CommV5DevMem mem, CommV5DownRouterDesc desc, __nv_bfloat16* down,
+                                    float* gates, uint32_t* ids, uint32_t rows, uint32_t slot, RouterRowLayout layout) {
+    constexpr uint32_t k = COMM_V5_ROUTER_TOP_K;
+    if (!claim_prefill_phase(mem, slot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, rows, desc.total_down_cols, k)) return;
+    const uint32_t gslot = COMM_V5_DECODE_GSLOTS + slot * 2u + 1u;
+    const uint64_t tag = layout.tag ^ make_prefill_layout_tag(PF_TAG_COMPACT_ROUTER_WIN, rows, desc.total_down_cols, k);
+    if (!multi_cta_wait_peers(mem, gslot, mem.ctl->prefill_pending_seq[slot], tag, mem.active_rails, nullptr, 0u)) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r = tid / 32u, lane = tid % 32u;
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        if (r < mem.ranks) {
+            const uint8_t* buf = r == mem.rank
+                ? mem.prefill_send + (uint64_t(slot) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes
+                : mem.prefill_recv + (uint64_t(slot * 2u + 1u) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes;
+            const uint32_t cols = desc.down_cols[r];
+            const uint32_t stride = compact_down_stride(cols);
+            auto* dst = down + uint64_t(row) * desc.total_down_cols + desc.down_offs[r];
+            const auto* src = reinterpret_cast<const __nv_bfloat16*>(buf + uint64_t(row) * stride);
+            if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u &&
+                (cols % 8u) == 0u) {
+                for (uint32_t i = lane; i < cols / 8u; i += 32u)
+                    reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+            } else {
+                for (uint32_t i = lane; i < cols; i += 32u) dst[i] = src[i];
+            }
+            const int p = router_packed_row(layout.region[r], row);
+            if (p >= 0 && lane < k) {
+                const auto* packed = reinterpret_cast<const CompactRouterWin*>(buf + uint64_t(rows) * stride);
+                const CompactRouterWin w = packed[uint64_t(p) * k + lane];
+                gates[uint64_t(row) * k + lane] = w.gate;
+                ids[uint64_t(row) * k + lane]   = w.id;
+            }
+        }
+    }
+    prefill_finish_phase_idle(mem, slot, gslot, tid);
+}
+
+void compact_router_win_send(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                             const __nv_bfloat16* down, const CommV5RouterCand* cands,
+                             uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream) {
+    if (!compact_router_width_supported(desc)) {
+        host_record_err(&mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    cudaError_t pre = cudaPeekAtLastError();
+    compact_router_win_send_kernel<<<prefill_grid(&mem, rows), 256, 0, stream>>>(mem, desc, down, cands, rows, slot, layout);
+    prefill_check_cuda_err(&mem, pre);
+}
+
+void compact_router_win_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                             __nv_bfloat16* down, float* gates, uint32_t* ids,
+                             uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream) {
+    if (!compact_router_width_supported(desc)) {
+        host_record_err(&mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    cudaError_t pre = cudaPeekAtLastError();
+    compact_router_win_wait_kernel<<<prefill_grid(&mem, rows), 256, 0, stream>>>(mem, desc, down, gates, ids, rows, slot, layout);
+    prefill_check_cuda_err(&mem, pre);
+}
 }  // namespace kimi_comm_v5
 #endif
 
@@ -4658,3 +4778,354 @@ extern "C" void kimi_comm_v5_prefill_bcast_bf16_rows_wait(
         *mem, reinterpret_cast<__nv_bfloat16*>(out_bf16), dst_row_indices_opt, rows, cols, src_rank, prefill_slot);
     prefill_check_cuda_err(mem, pre);
 }
+
+namespace kimi_comm_v5 {
+
+// ============================================================================
+// Split-half [H0_own | H1_own] MoE Down FP32 Scatter & Owner Reduce (op_tag = 0x65u)
+// Uses COMM_V5_OP_PREFILL_COL_SCAT per-peer byte table so each owner receives its
+// exact (owner_rows(r, split) + owner_rows(r, total - split)) * slice_cols * 4 bytes.
+// ============================================================================
+static constexpr uint32_t PF_TAG_ROW_COL_SCAT_F32_SPLIT = 0x65u;
+
+__device__ __forceinline__ void publish_split_col_scat_last_cta(
+    const CommV5DevMem& mem, uint32_t pslot, uint32_t total_rows, uint32_t split_rows,
+    uint32_t total_cols, uint32_t col_off, uint32_t slice_cols, uint64_t target_gen)
+{
+    if (threadIdx.x != 0u) return;
+    const uint32_t gslot_sc = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    const uint32_t arrived = (gridDim.x == 1u)
+        ? 0u : atomic_add_gpu_u32(ptr_cta_done_cnt(mem, gslot_sc), 1u);
+    if (arrived + 1u != gridDim.x) return;
+    if (gridDim.x > 1u) *ptr_cta_done_cnt(mem, gslot_sc) = 0u;
+
+    const uint32_t row_bytes = slice_cols * 4u;
+    for (uint32_t p = 0u; p < mem.ranks; p++) {
+        mem.ctl->pf_peer_bytes[pslot][p] = split_owner_rows(p, total_rows, split_rows, mem.ranks) * row_bytes;
+    }
+    const uint32_t col_key = (col_off << 16u) | (slice_cols & 0xFFFFu);
+    const uint32_t pending_ebytes = (col_off << 16u) | 4u;
+    const uint64_t tag = make_prefill_layout_tag(PF_TAG_ROW_COL_SCAT_F32_SPLIT, total_rows, col_key, split_rows);
+    const uint64_t seq = mem.ctl->prefill_slot_seq[pslot] + 1ull;
+    mem.ctl->prefill_slot_seq[pslot] = seq;
+    const uint64_t ridx = reserve_ring_idx(mem);
+    if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
+    CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
+    wi->epoch      = mem.epoch;
+    wi->seq        = seq;
+    wi->layout_tag = tag;
+    wi->op         = COMM_V5_OP_PREFILL_COL_SCAT;
+    wi->slot       = pslot;
+    wi->bytes      = mem.ctl->pf_peer_bytes[pslot][mem.rank];
+    wi->flags      = 1u | (total_rows << 16u);
+    wi->aux0       = col_key;
+    wi->aux1       = total_cols;
+    mem.ctl->slot_last_seq[gslot_sc]       = seq;
+    mem.ctl->slot_has_sent[gslot_sc]       = 1u;
+    mem.ctl->prefill_pending_seq[pslot]    = seq;
+    mem.ctl->prefill_pending_rows[pslot]   = total_rows;
+    mem.ctl->prefill_pending_cols[pslot]   = slice_cols;
+    mem.ctl->prefill_pending_ebytes[pslot] = pending_ebytes;
+    mem.ctl->prefill_scatter_gen[pslot]    = target_gen;
+    fence_sys();
+    st_rel_gpu_u32(&mem.ctl->prefill_phase[pslot], PF_PHASE_SCATTER_SENT);
+    st_rel_sys_u64(&wi->tag, ridx);
+}
+
+__global__ __launch_bounds__(256, 2)
+void prefill_row_col_scatter_send_f32_split_kernel(
+    CommV5DevMem mem, const float* __restrict__ local_in,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || !local_in ||
+        total_rows == 0u || total_rows > 0xFFFFu || split_rows == 0u || split_rows >= total_rows ||
+        total_cols == 0u || slice_cols == 0u || col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) || pslot >= COMM_V5_PREFILL_SLOTS) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(slice_cols) * 4ull;
+    const uint32_t max_o_rows  = max_split_owner_rows(total_rows, split_rows, mem.ranks);
+    if (row_bytes64 > uint64_t(mem.prefill_peer_bytes) ||
+        uint64_t(max_o_rows) * row_bytes64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    uint64_t target_gen = 0ull;
+    if (!prefill_claim_and_gate_send(mem, pslot, target_gen)) return;
+
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes64);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t h1_rows = total_rows - split_rows;
+    for (uint32_t owner = 0u; owner < mem.ranks; owner++) {
+        const uint32_t r0_a = dev_owner_begin(owner, split_rows, mem.ranks);
+        const uint32_t rc_a = dev_owner_rows(owner, split_rows, mem.ranks);
+        const uint32_t r0_b = split_rows + dev_owner_begin(owner, h1_rows, mem.ranks);
+        const uint32_t rc_b = dev_owner_rows(owner, h1_rows, mem.ranks);
+        const uint32_t rc   = rc_a + rc_b;
+        if (rc == 0u) continue;
+        uint8_t* dst_slice = mem.prefill_send + (uint64_t(pslot) * COMM_V5_MAX_RANKS + owner) * mem.prefill_peer_bytes;
+        for (uint32_t lr = blockIdx.x; lr < rc; lr += gridDim.x) {
+            const uint32_t gr = (lr < rc_a) ? (r0_a + lr) : (r0_b + (lr - rc_a));
+            const uint8_t* src_row = reinterpret_cast<const uint8_t*>(local_in + uint64_t(gr) * total_cols + col_off);
+            copy_bytes_cta(dst_slice + uint64_t(lr) * row_bytes, src_row, row_bytes, tid);
+        }
+    }
+    __syncthreads();
+    publish_split_col_scat_last_cta(mem, pslot, total_rows, split_rows, total_cols, col_off, slice_cols, target_gen);
+}
+
+__global__ __launch_bounds__(256, 2)
+void prefill_postwht_scatter_send_split_kernel(
+    CommV5DevMem mem, const int32_t* __restrict__ accum_q14,
+    const uint32_t* __restrict__ sign_ok, const uint32_t* __restrict__ sign_mask,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum, uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || !accum_q14 || !sign_ok || !sign_mask ||
+        total_rows == 0u || total_rows > 0xFFFFu || split_rows == 0u || split_rows >= total_rows ||
+        total_cols == 0u || slice_cols == 0u || ((total_cols | col_off | slice_cols) & 127u) != 0u ||
+        col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) || pslot >= COMM_V5_PREFILL_SLOTS) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(slice_cols) * 4ull;
+    const uint32_t max_o_rows  = max_split_owner_rows(total_rows, split_rows, mem.ranks);
+    if (uint64_t(max_o_rows) * row_bytes64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    uint64_t target_gen = 0ull;
+    if (!prefill_claim_and_gate_send(mem, pslot, target_gen)) return;
+
+    kimi::PostWhtPackArgs a{};
+    a.accum       = accum_q14;
+    a.dst         = mem.prefill_send + uint64_t(pslot) * COMM_V5_MAX_RANKS * mem.prefill_peer_bytes;
+    a.peer_stride = mem.prefill_peer_bytes;
+    a.sign_mask   = (*sign_ok != 0u) ? sign_mask : nullptr;
+    a.rows        = total_rows;
+    a.total_cols  = total_cols;
+    a.col_off     = col_off;
+    a.slice_cols  = slice_cols;
+    a.ranks       = mem.ranks;
+    a.discard     = discard_accum;
+    a.split_rows  = split_rows;
+    kimi::postwht_pack_rows<4u>(a, blockIdx.x * 8u + (threadIdx.x >> 5u), gridDim.x * 8u);
+    __syncthreads();
+    publish_split_col_scat_last_cta(mem, pslot, total_rows, split_rows, total_cols, col_off, slice_cols, target_gen);
+}
+
+__global__ __launch_bounds__(256, 2)
+void prefill_row_col_owner_reduce_f32_split_kernel(
+    CommV5DevMem mem, float* __restrict__ owner_out_f32,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t pslot, uint32_t skip_wait = 0u)
+{
+    if (mem.loopback_mode != 0u ||
+        total_rows == 0u || total_rows > 0xFFFFu || split_rows == 0u || split_rows >= total_rows ||
+        total_cols == 0u || slice_cols == 0u || col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) || pslot >= COMM_V5_PREFILL_SLOTS) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(slice_cols) * 4ull;
+    const uint32_t max_o_rows  = max_split_owner_rows(total_rows, split_rows, mem.ranks);
+    if (row_bytes64 > uint64_t(mem.prefill_peer_bytes) ||
+        uint64_t(max_o_rows) * row_bytes64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint32_t my_rows = split_owner_rows(mem.rank, total_rows, split_rows, mem.ranks);
+    if (my_rows > 0u && owner_out_f32 == nullptr) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t gslot_sc       = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    const uint32_t col_key        = (col_off << 16u) | (slice_cols & 0xFFFFu);
+    const uint32_t pending_ebytes = (col_off << 16u) | 4u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_sc, PF_PHASE_RD_CLAIM,
+                                            total_rows, slice_cols, pending_ebytes)) return;
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM,
+                                 total_rows, slice_cols, pending_ebytes)) return;
+        const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t sc_tag = make_prefill_layout_tag(PF_TAG_ROW_COL_SCAT_F32_SPLIT, total_rows, col_key, split_rows);
+        if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) return;
+    }
+    if (my_rows > 0u) {
+        const uint32_t gid    = blockIdx.x * 256u + threadIdx.x;
+        const uint32_t stride = gridDim.x * 256u;
+        const uint8_t* my_buf = mem.prefill_send +
+            (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+        const bool can_vec4 = (((reinterpret_cast<uintptr_t>(owner_out_f32) & 15u) == 0u) &&
+                               ((total_cols & 3u) == 0u) && ((col_off & 3u) == 0u) && ((slice_cols & 3u) == 0u));
+        if (can_vec4) {
+            const uint32_t slice_v4 = slice_cols >> 2u;
+            const uint32_t total_v4 = total_cols >> 2u;
+            const uint32_t off_v4   = col_off >> 2u;
+            const uint32_t n_v4     = my_rows * slice_v4;
+            float4* out_f4 = reinterpret_cast<float4*>(owner_out_f32);
+            if (mem.ranks == 6u) {
+                auto rx_p = [&](uint32_t r) -> const float4* {
+                    return reinterpret_cast<const float4*>((r == mem.rank)
+                        ? my_buf
+                        : (mem.prefill_recv + (uint64_t(pslot * 2u) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes));
+                };
+                const float4* p0 = rx_p(0u); const float4* p1 = rx_p(1u); const float4* p2 = rx_p(2u);
+                const float4* p3 = rx_p(3u); const float4* p4 = rx_p(4u); const float4* p5 = rx_p(5u);
+                for (uint32_t i = gid; i < n_v4; i += stride) {
+                    const uint32_t lr = i / slice_v4;
+                    const uint32_t c4 = i - lr * slice_v4;
+                    float4 v0 = p0[i], v1 = p1[i], v2 = p2[i], v3 = p3[i], v4 = p4[i], v5 = p5[i];
+                    float4 acc;
+                    acc.x = (((((0.f + v0.x) + v1.x) + v2.x) + v3.x) + v4.x) + v5.x;
+                    acc.y = (((((0.f + v0.y) + v1.y) + v2.y) + v3.y) + v4.y) + v5.y;
+                    acc.z = (((((0.f + v0.z) + v1.z) + v2.z) + v3.z) + v4.z) + v5.z;
+                    acc.w = (((((0.f + v0.w) + v1.w) + v2.w) + v3.w) + v4.w) + v5.w;
+                    out_f4[uint64_t(lr) * total_v4 + off_v4 + c4] = acc;
+                }
+            } else {
+                for (uint32_t i = gid; i < n_v4; i += stride) {
+                    const uint32_t lr = i / slice_v4;
+                    const uint32_t c4 = i - lr * slice_v4;
+                    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+                    for (uint32_t r = 0u; r < mem.ranks; r++) {
+                        const uint8_t* rp = (r == mem.rank)
+                            ? my_buf
+                            : (mem.prefill_recv + (uint64_t(pslot * 2u) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes);
+                        float4 v = reinterpret_cast<const float4*>(rp)[i];
+                        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                    }
+                    out_f4[uint64_t(lr) * total_v4 + off_v4 + c4] = acc;
+                }
+            }
+        } else {
+            const uint32_t elems = my_rows * slice_cols;
+            for (uint32_t i = gid; i < elems; i += stride) {
+                const uint32_t lr = i / slice_cols;
+                const uint32_t c  = i - lr * slice_cols;
+                float acc = 0.0f;
+                for (uint32_t r = 0u; r < mem.ranks; r++) {
+                    const uint8_t* rp = (r == mem.rank)
+                        ? my_buf
+                        : (mem.prefill_recv + (uint64_t(pslot * 2u) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes);
+                    acc += reinterpret_cast<const float*>(rp)[i];
+                }
+                owner_out_f32[uint64_t(lr) * total_cols + col_off + c] = acc;
+            }
+        }
+    }
+    prefill_finish_phase_idle(mem, pslot, gslot_sc, threadIdx.x);
+}
+}  // namespace kimi_comm_v5
+
+extern "C" {
+
+void kimi_comm_v5_prefill_row_col_scatter_send_f32_split(
+    const CommV5DevMem* mem, const float* local_in,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t prefill_slot, cudaStream_t stream)
+{
+    if (split_rows == 0u || split_rows >= total_rows) {
+        kimi_comm_v5_prefill_row_col_scatter_send_f32(mem, local_in, total_rows, total_cols,
+                                                      col_off, slice_cols, prefill_slot, stream);
+        return;
+    }
+    if (!mem || !mem->ctl) return;
+    if (!local_in || total_rows == 0u || total_rows > 0xFFFFu || total_cols == 0u || slice_cols == 0u ||
+        col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) ||
+        prefill_slot >= COMM_V5_PREFILL_SLOTS || mem->loopback_mode) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t max_o = kimi_comm_v5::max_split_owner_rows(total_rows, split_rows, mem->ranks);
+    if (uint64_t(max_o) * uint64_t(slice_cols) * 4ull > uint64_t(mem->prefill_peer_bytes)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint64_t tiles = (uint64_t(max_o) * uint64_t(slice_cols) + 1023ull) / 1024ull;
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::prefill_row_col_scatter_send_f32_split_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
+        *mem, local_in, total_rows, split_rows, total_cols, col_off, slice_cols, prefill_slot);
+    prefill_check_cuda_err(mem, pre);
+}
+
+void kimi_comm_v5_prefill_postwht_scatter_send_split(
+    const CommV5DevMem* mem, const float* accum_q14,
+    const uint32_t* sign_ok, const uint32_t* sign_mask,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum,
+    uint32_t prefill_slot, cudaStream_t stream)
+{
+    if (split_rows == 0u || split_rows >= total_rows) {
+        kimi_comm_v5_prefill_postwht_scatter_send(mem, accum_q14, sign_ok, sign_mask, total_rows, total_cols,
+                                                  col_off, slice_cols, discard_accum, prefill_slot, stream);
+        return;
+    }
+    if (!mem || !mem->ctl) return;
+    if (!accum_q14 || !sign_ok || !sign_mask || (reinterpret_cast<uintptr_t>(accum_q14) & 127u) != 0u ||
+        total_rows == 0u || total_rows > 0xFFFFu || total_cols == 0u || slice_cols == 0u ||
+        ((total_cols | col_off | slice_cols) & 127u) != 0u ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) ||
+        prefill_slot >= COMM_V5_PREFILL_SLOTS || mem->loopback_mode) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t max_o = kimi_comm_v5::max_split_owner_rows(total_rows, split_rows, mem->ranks);
+    if (uint64_t(max_o) * uint64_t(slice_cols) * 4ull > uint64_t(mem->prefill_peer_bytes)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint64_t tiles = (uint64_t(max_o) * uint64_t(slice_cols) + 1023ull) / 1024ull;
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::prefill_postwht_scatter_send_split_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
+        *mem, reinterpret_cast<const int32_t*>(accum_q14), sign_ok, sign_mask,
+        total_rows, split_rows, total_cols, col_off, slice_cols, discard_accum ? 1u : 0u, prefill_slot);
+    prefill_check_cuda_err(mem, pre);
+}
+
+void kimi_comm_v5_prefill_row_col_owner_reduce_f32_split(
+    const CommV5DevMem* mem, float* owner_out_f32,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t prefill_slot, cudaStream_t stream)
+{
+    if (split_rows == 0u || split_rows >= total_rows) {
+        kimi_comm_v5_prefill_row_col_owner_reduce_f32(mem, owner_out_f32, total_rows, total_cols,
+                                                      col_off, slice_cols, prefill_slot, stream);
+        return;
+    }
+    if (!mem || !mem->ctl) return;
+    const uint32_t my_rows = kimi_comm_v5::split_owner_rows(mem->rank, total_rows, split_rows, mem->ranks);
+    if (total_rows == 0u || total_rows > 0xFFFFu || total_cols == 0u || slice_cols == 0u ||
+        col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) ||
+        prefill_slot >= COMM_V5_PREFILL_SLOTS || mem->loopback_mode || (my_rows > 0u && !owner_out_f32)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t max_o = kimi_comm_v5::max_split_owner_rows(total_rows, split_rows, mem->ranks);
+    if (uint64_t(max_o) * uint64_t(slice_cols) * 4ull > uint64_t(mem->prefill_peer_bytes)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint64_t tiles = (uint64_t(my_rows) * uint64_t(slice_cols) + 1023ull) / 1024ull;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
+    const uint32_t col_key = (col_off << 16u) | (slice_cols & 0xFFFFu);
+    const uint32_t pending_ebytes = (col_off << 16u) | 4u;
+    cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint64_t sc_tag = kimi_comm_v5::make_prefill_layout_tag(
+            kimi_comm_v5::PF_TAG_ROW_COL_SCAT_F32_SPLIT, total_rows, col_key, split_rows);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 0u, total_rows, slice_cols, pending_ebytes, sc_tag);
+    }
+    kimi_comm_v5::prefill_row_col_owner_reduce_f32_split_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
+        *mem, owner_out_f32, total_rows, split_rows, total_cols, col_off, slice_cols, prefill_slot, skip_wait);
+    prefill_check_cuda_err(mem, pre);
+}
+
+}  // extern "C"

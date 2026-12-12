@@ -312,9 +312,12 @@ constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 29;
 // KIMI_VISION image control protocol, compiled. Text-only NVMe fingerprints exclude it; image pages carry the
 // vision pack checksum and image hashes in their own block keys (include/kimi_prefix_images.h).
 constexpr uint32_t kStartupSwitchVision              = 1u << 30;
-// Bit 31 is reserved for a branch not merged yet (docs/v151-switches.md): KIMI_PREFILL_COMM_OPT
-// (neon/prefill-comm-2, 16). No assigned switch or field may use it.
-constexpr uint32_t kStartupSwitchReservedBits        = 1u << 31;
+// neon/prefill-comm-2 (bit 16 on the branch; bit 31 was reserved for it in v1.6.0): KIMI_PREFILL_COMM_OPT, lossless
+// prefill wire cuts and overlaps, compiled. Wire only: the NVMe fingerprint excludes it.
+constexpr uint32_t kStartupSwitchPrefillCommOpt      = 1u << 31;
+// opt_flags bit 30 (free in v1.6.0): the split-half MoE Down reduce-scatter wire is in use (KIMI_PREFILL_COMM_OPT
+// with KIMI_PREFILL_SUPERCHUNK_CHECK off). Effective, wire only.
+constexpr uint32_t kStartupOptPrefillSplitMoeRs      = 1u << 30;
 struct StartupPrefillGeometry {
     kimi_v7::PrefillWorkspaceGeometry primary, packed;
 };
@@ -354,6 +357,12 @@ constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPart
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
 }
+inline void startup_digest_prefill_comm(StartupDigest& d, bool comm_opt, bool superchunk_check) {
+    if (comm_opt) d.switch_flags |= kStartupSwitchPrefillCommOpt;
+    if (kimi_v7::prefill_split_moe_rs_enabled(comm_opt, superchunk_check)) {
+        d.opt_flags |= kStartupOptPrefillSplitMoeRs;
+    }
+}
 constexpr uint32_t startup_down_switch_flags(kimi_v7::DownBuild mode) {
     return (mode != kimi_v7::DownBuild::Single ? kStartupSwitchDownTwoPass : 0u) |
            (mode == kimi_v7::DownBuild::Checked ? kStartupSwitchDownCheck : 0u);
@@ -366,7 +375,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
     kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk, kStartupSwitchEdvSpecial,
     kStartupSwitchDsaDispatch, kStartupPrefillGeometry, kStartupSwitchMlaMirrorCompact,
-    kStartupSwitchVision};
+    kStartupSwitchVision, kStartupSwitchPrefillCommOpt};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 // Multi-bit switch_flags fields (each a value, not a set of switches).
@@ -382,10 +391,11 @@ static_assert(startup_bits_disjoint(kStartupSwitchFields, sizeof(kStartupSwitchF
                   (kStartupSwitchFieldBits &
                    startup_or_bits(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0]))) == 0u,
               "a switch_flags field overlaps another field or a switch bit");
-static_assert(((kStartupSwitchFieldBits |
-                startup_or_bits(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0]))) &
-               kStartupSwitchReservedBits) == 0u,
-              "a switch_flags switch or field uses a bit reserved for an unmerged branch");
+// switch_flags is full since v1.7.0: a new switch needs a new word (a new layout magic).
+static_assert((kStartupSwitchFieldBits |
+               startup_or_bits(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0]))) ==
+                  0xFFFFFFFFu,
+              "every switch_flags bit is assigned");
 
 // dspark_irls_variant bits.
 constexpr uint32_t kStartupIrlsFirstRefitMask = 0xFFFFu;   // KIMI_IRLS_FIRST_REFIT (steps; 0 = none)
@@ -494,7 +504,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
 #if KIMI_WIDE_COPY_ADAPTIVE
     fp.sam_bypass &= 1u;  // copy proposals do not change the stored target format or arithmetic
 #endif
-    fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
+    fp.opt_flags      &= ~((1u << 10u) | kStartupOptPrefillSplitMoeRs);  // SAM drafting and prefill wire only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | kStartupSchedTurboMlaTc | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) |
                           (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u) |

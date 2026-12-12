@@ -21,6 +21,7 @@
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
+#include "../comm_v5/prefill_comm_opt.h"
 #include "../comm_v5/router_rows.h"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../prefill_v7/dense_mxfp8_v7.cuh"
@@ -354,6 +355,11 @@ struct PrefillV7Workspace {
     __nv_bfloat16* sh_tmp_dsa           = nullptr;  // [sh_tmp_dsa_cap, 128] BF16 (20 MiB @ 80K; 24 MiB @ 96K)
     uint32_t*      d_sh_bulk_rank_lps   = nullptr;  // [COMM_V5_MAX_RANKS * 4096] owned logical pages per rank
     uint32_t*      d_sh_bulk_rank_cnts  = nullptr;  // [COMM_V5_MAX_RANKS] owned logical page count per rank
+#if KIMI_PREFILL_COMM_OPT
+    uint32_t*      d_sh_pf_sharded_lps  = nullptr;  // [COMM_V5_MAX_RANKS * 4096] non-replicated prefix pages
+    uint32_t*      d_sh_pf_sharded_cnts = nullptr;  // [COMM_V5_MAX_RANKS]
+    uint32_t*      d_sh_pf_repl_lps     = nullptr;  // [4096] replicated prefix pages (copied locally, 0 RDMA)
+#endif
     uint32_t       sh_tmp_cap           = 0u;       // MLA KV temp buffer capacity (tokens)
     uint32_t       sh_tmp_dsa_cap       = 0u;       // DSA K temp buffer capacity (tokens, decoupled from MLA)
 
@@ -417,6 +423,14 @@ struct ShardedBulkKvArgs {
     uint32_t               max_local_pages   = 0u;
 #if KIMI_DSA_GLOBAL_THRESHOLD
     uint32_t               min_own_pages     = 0u;
+#endif
+#if KIMI_PREFILL_COMM_OPT
+    const uint32_t*        pf_sharded_lps_dev   = nullptr;  // Non-replicated prefix pages (< prefix_lp)
+    const uint32_t*        pf_sharded_cnts_dev  = nullptr;
+    uint32_t               pf_sharded_stride    = 0u;
+    uint32_t               pf_sharded_max_pages = 0u;
+    const uint32_t*        pf_repl_lps_dev      = nullptr;  // Replicated prefix pages (SCHED_PAGE_REPL_BIT)
+    uint32_t               pf_repl_count        = 0u;
 #endif
 };
 

@@ -1381,6 +1381,9 @@ struct ShardedPrefillStep {
     bool use_bulk_kv = false;
     kimi_prefill_v7::ShardedBulkKvArgs bulk_kv{};
     uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
+#if KIMI_PREFILL_COMM_OPT
+    uint32_t h_pf_sh_cnts[COMM_V5_MAX_RANKS] = {};
+#endif
 #if KIMI_PREFILL_SUPERCHUNK
     std::vector<uint32_t>& h_rank_lps_vec = engine.pf_super_lps;
     std::vector<uint32_t>& v_sr = engine.pf_super_sr;
@@ -1403,6 +1406,65 @@ struct ShardedPrefillStep {
     static constexpr uint32_t stage_limit() { return SHARDED_PF_2STAGE_MIN_KV; }
 #endif
 
+#if KIMI_PREFILL_COMM_OPT
+    void upload_prefix_split_pages(const uint32_t* pages, int32_t& prep_rc) {
+        if (start_pos == 0u || prep_rc != KIMI_BATCH_OK ||
+            !engine.pf_v7_ws.d_sh_pf_sharded_lps || !engine.pf_v7_ws.d_sh_pf_sharded_cnts ||
+            !engine.pf_v7_ws.d_sh_pf_repl_lps) {
+            return;
+        }
+        const uint32_t prefix_lp = (start_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+        if (prefix_lp > kimi_comm_v5::kPrefillBulkPageStrideCap) {
+            prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+            return;
+        }
+        auto& sharded = engine.pf_prefix_maps.sharded;
+        auto& replicated = engine.pf_prefix_maps.replicated;
+        std::memset(h_pf_sh_cnts, 0, sizeof(h_pf_sh_cnts));
+        replicated.clear();
+        for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
+            const uint32_t gp = pages[lp];
+            if (gp == SCHED_INVALID_SLOT) continue;
+            if ((gp & SCHED_PAGE_REPL_BIT) != 0u) replicated.push_back(lp);
+            else h_pf_sh_cnts[sched_page_owner(gp, lp, kv_world)]++;
+        }
+        uint32_t max_sh = 0u;
+        for (uint32_t r = 0u; r < kv_world; r++) {
+            if (h_pf_sh_cnts[r] > max_sh) max_sh = h_pf_sh_cnts[r];
+        }
+        const uint32_t stride = std::max<uint32_t>(max_sh, 1u);
+        sharded.clear();
+        sharded.resize(size_t(kv_world) * stride);
+        uint32_t cur[COMM_V5_MAX_RANKS] = {};
+        for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
+            const uint32_t gp = pages[lp];
+            if (gp == SCHED_INVALID_SLOT || (gp & SCHED_PAGE_REPL_BIT) != 0u) continue;
+            const uint32_t r = sched_page_owner(gp, lp, kv_world);
+            sharded[size_t(r) * stride + cur[r]++] = lp;
+        }
+        if (cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_sharded_lps, sharded.data(),
+                            uint64_t(kv_world) * stride * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_sharded_cnts, h_pf_sh_cnts,
+                            uint64_t(kv_world) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            (!replicated.empty() &&
+             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_repl_lps, replicated.data(),
+                             uint64_t(replicated.size()) * sizeof(uint32_t),
+                             cudaMemcpyHostToDevice, st) != cudaSuccess) ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            (void)cudaStreamSynchronize(st);
+            prep_rc = KIMI_BATCH_ERR_CUDA;
+            return;
+        }
+        bulk_kv.pf_sharded_lps_dev   = engine.pf_v7_ws.d_sh_pf_sharded_lps;
+        bulk_kv.pf_sharded_cnts_dev  = engine.pf_v7_ws.d_sh_pf_sharded_cnts;
+        bulk_kv.pf_sharded_stride    = stride;
+        bulk_kv.pf_sharded_max_pages = max_sh;
+        bulk_kv.pf_repl_lps_dev      = replicated.empty() ? nullptr : engine.pf_v7_ws.d_sh_pf_repl_lps;
+        bulk_kv.pf_repl_count        = static_cast<uint32_t>(replicated.size());
+    }
+#endif
     void prepare_bulk(const uint32_t* pages, int32_t& prep_rc) {
         v_sr.resize(M);
         v_pg.resize(M);
@@ -1431,6 +1493,10 @@ struct ShardedPrefillStep {
         bulk_kv.commit_fn = sharded_bulk_commit_cb;
         bulk_kv.seq_gpages_dev = ba.d_gpages;
         bulk_kv.max_local_pages = max_local_kv_pages;
+#if KIMI_PREFILL_COMM_OPT
+        upload_prefix_split_pages(pages, prep_rc);
+        if (prep_rc != KIMI_BATCH_OK) return;
+#endif
 #if KIMI_DSA_PERSIST_BOUNDS
         if (engine.pf_bounds && end_pos > std::min({stage_limit(), engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap})) {
             auto& pool = *engine.pf_bounds;
@@ -1526,7 +1592,10 @@ struct ShardedPrefillStep {
                     bulk_kv.max_own_stride    = lp_stride;
                     bulk_kv.max_own_pages     = max_own_pages;
                     bulk_kv.max_local_pages   = max_local_kv_pages;
-                    use_bulk_kv               = true;
+#if KIMI_PREFILL_COMM_OPT
+                    upload_prefix_split_pages(pages, prep_rc);
+#endif
+                    use_bulk_kv               = (prep_rc == KIMI_BATCH_OK);
                 }
             } else if (want_bulk_kv_2stage) {
                 // 2-Stage Tiled Sharded Bulk Path (>eff_2stage_min_kv..1M): partition ALL pages [0..n_lp-1] (prefix + chunk)
@@ -1575,6 +1644,10 @@ struct ShardedPrefillStep {
                         bulk_kv.max_own_stride    = lp_stride;
                         bulk_kv.max_own_pages     = max_own_pages;
                         bulk_kv.max_local_pages   = max_local_kv_pages;
+#if KIMI_PREFILL_COMM_OPT
+                        upload_prefix_split_pages(pages, prep_rc);
+                        if (prep_rc != KIMI_BATCH_OK) return;
+#endif
 #if KIMI_DSA_PERSIST_BOUNDS
                         if (engine.pf_bounds) {
                             auto& pool = *engine.pf_bounds;
