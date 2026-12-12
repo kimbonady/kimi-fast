@@ -1271,7 +1271,13 @@ struct EngineInit {
 #else
                 constexpr uint64_t est_down_check = 0ull;
 #endif
-                uint64_t est_pf_v7_extra = est_down_check;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+                const uint64_t est_pf_prefix_maps = eng->use_prefill_v7 && sh_bulk_tmp
+                    ? kimi_comm_v5::PrefillPrefixPageMaps::bytes : 0ull;
+#else
+                constexpr uint64_t est_pf_prefix_maps = 0ull;
+#endif
+                uint64_t est_pf_v7_extra = est_down_check + est_pf_prefix_maps;
 #ifdef KIMI_HAS_PREFILL_V7
                 if (sh_bulk_tmp) {
                     const uint32_t eff_mla_cap = std::min<uint32_t>(
@@ -1380,7 +1386,7 @@ struct EngineInit {
 #else
                 constexpr uint64_t est_pipe = 0ull;
 #endif
-                const uint64_t transport_bytes = est_rkv + est_pipe + resident_check;
+                const uint64_t transport_bytes = est_rkv + est_pipe + resident_check + est_pf_prefix_maps;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -1604,11 +1610,12 @@ struct EngineInit {
                 sched_v7_get_mem_usage(eng->sched, &su);
                 kda_slots_cfg = su.kda_slots_total;
             }
-            // Preserve all baked option bits, including the reserved zero at 30. Bit 10: per-sequence SAM copy
+            // Preserve all baked option bits. Bit 10: per-sequence SAM copy
             // drafting (kBatchSamDraft): other draft trees and verify rows, so ranks must agree; draft-only, so the
             // NVMe fingerprint masks it.
             constexpr uint32_t fixed_opt_flags = 0x3FFu | (0x3FFu << 11) |
                                                  (0xFu << 22) | (7u << 27) | (1u << 31);
+            static_assert((fixed_opt_flags & kimi::kStartupOptPrefillSplitMoeRs) == 0u);
             local_d.opt_flags = fixed_opt_flags | (eng->opt_batch_spec ? (1u << 21) : 0u) |
                                 (nvme_dir_set ? (1u << 26) : 0u) | (kimi::kBatchSamDraft ? (1u << 10) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
@@ -1692,8 +1699,8 @@ struct EngineInit {
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
         if (eng->l2_counts) local_d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck;
 #endif
-#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
-        local_d.switch_flags |= kimi::kStartupSwitchPrefillCommOpt;
+#ifdef KIMI_HAS_PREFILL_V7
+        kimi::startup_digest_prefill_comm(local_d, KIMI_PREFILL_COMM_OPT, KIMI_PREFILL_SUPERCHUNK_CHECK);
 #endif
 #if KIMI_MOE_DOWN_PIPELINED
         local_d.switch_flags |= kimi::kStartupSwitchDecodePipeline;
@@ -2225,7 +2232,7 @@ struct EngineInit {
         eng->pf_super_sr.reserve(kimi_v7::MOE_V7_SUPER_M);
         eng->pf_super_pg.reserve(kimi_v7::MOE_V7_SUPER_M);
         eng->pf_super_off.reserve(kimi_v7::MOE_V7_SUPER_M);
-        eng->pf_super_lps.reserve(COMM_V5_MAX_RANKS * 4096u);
+        eng->pf_super_lps.reserve(kimi_comm_v5::PrefillPrefixPageMaps::sharded_capacity);
         eng->batch_arena.tmp_pages_buf.reserve(size_t(eng->max_seq_pages) + 2u);
         return sched_v7_reserve_prefill_prefix(eng->sched) == SCHED_OK &&
                eng->ensure_pf_v7_ws() && eng->pf_v7_ws.cfg.superchunk;
@@ -2341,6 +2348,9 @@ struct EngineInit {
                 session_cap = std::max<size_t>(session_cap, size_t(eng->seq_token_bound(0u)) + KIMI_MAX_DECODE_M);
             }
             if (host_ok) eng->session.reserve(session_cap);
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+            if (host_ok && reserve_arena && eng->use_prefill_v7 && eng->sharded_kv) eng->pf_prefix_maps.reserve();
+#endif
 #if KIMI_MLA_LOCAL_MIRROR
             if (eng->mirror_reservation_bytes() && !reserve_arena) host_ok = false;
             if (host_ok && reserve_arena && eng->sharded_kv) eng->reserve_mirror_host_state();

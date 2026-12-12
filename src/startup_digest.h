@@ -266,14 +266,22 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// KIMI_PREFILL_COMM_OPT: lossless prefill wire cuts & overlaps (bit-exact, wire only).
-constexpr uint32_t kStartupSwitchPrefillCommOpt      = 1u << 16;
+// KIMI_PREFILL_COMM_OPT: lossless prefill wire cuts & overlaps (bit 31 reserved for this branch in v1.6.0).
+constexpr uint32_t kStartupSwitchPrefillCommOpt      = 1u << 31;
+// opt_flags bit 30: availability of the split-half MoE Down reduce-scatter wire.
+constexpr uint32_t kStartupOptPrefillSplitMoeRs      = 1u << 30;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
+}
+inline void startup_digest_prefill_comm(StartupDigest& d, bool comm_opt, bool superchunk_check) {
+    if (comm_opt) d.switch_flags |= kStartupSwitchPrefillCommOpt;
+    if (kimi_v7::prefill_split_moe_rs_enabled(comm_opt, superchunk_check)) {
+        d.opt_flags |= kStartupOptPrefillSplitMoeRs;
+    }
 }
 constexpr uint32_t startup_down_switch_flags(kimi_v7::DownBuild mode) {
     return (mode != kimi_v7::DownBuild::Single ? kStartupSwitchDownTwoPass : 0u) |
@@ -392,7 +400,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_dyn_m8_bits = 0x3f800000u;
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
-    fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
+    fp.opt_flags      &= ~((1u << 10u) | kStartupOptPrefillSplitMoeRs);  // SAM drafting and prefill wire only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | kStartupSchedTurboMlaTc | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) |
                           (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u) |

@@ -90,7 +90,7 @@ void copy_shared_to_ms_f32_kernel(
 // 2-Stage Sharded Bulk Prefill (>64K..1M) Helpers & Pipelined ALLGATHER_BULK Kernels
 // Strictly uses comm_v5's CPU-proxy ring/slot protocol (ZERO GPU NIC MMIO/doorbells!)
 // ============================================================================
-static constexpr uint32_t SH_BULK_LP_STRIDE_CAP = 4096u;  // covers up to 1M tokens (4096 pages)
+static constexpr uint32_t SH_BULK_LP_STRIDE_CAP = kimi_comm_v5::kPrefillBulkPageStrideCap;  // up to 1M tokens
 static constexpr uint32_t PF2_PHASE_IDLE        = 0u;
 static constexpr uint32_t PF2_PHASE_SC_CLAIM    = 1u;
 static constexpr uint32_t PF2_PHASE_GATHER_SENT = 4u;
@@ -6354,12 +6354,11 @@ struct PrefillChunk {
 #if KIMI_PREFILL_COMM_OPT
         // Compile-time disable under KIMI_PREFILL_SUPERCHUNK_CHECK so split selection stays 100% rank-uniform
         // even if a check harness attaches ws.observe_routed on a subset of ranks.
-        const bool use_split_moe_rs = use_moe_rs_overlap && moe_rs_split_ok && tp6_sharded && rdma &&
-                                      layer.has_next_layer && ws.w_stage_attn != nullptr &&
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-                                      false &&
-#endif
-                                      !(layer.want_tap_here && layer.next_writes && layer.next_bank_cnt == bank_cnt);
+        const bool use_split_moe_rs =
+            kimi_v7::prefill_split_moe_rs_enabled(KIMI_PREFILL_COMM_OPT, KIMI_PREFILL_SUPERCHUNK_CHECK) &&
+            use_moe_rs_overlap && moe_rs_split_ok && tp6_sharded && rdma &&
+            layer.has_next_layer && ws.w_stage_attn != nullptr &&
+            !(layer.want_tap_here && layer.next_writes && layer.next_bank_cnt == bank_cnt);
 #endif
         MoeRsOverlapState ov_state{};
         kimi_v7::MoeDownPassCallbacks ov_cb{};

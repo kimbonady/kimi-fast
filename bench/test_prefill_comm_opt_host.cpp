@@ -29,6 +29,16 @@ uint32_t lcg(uint32_t& s) {
 }
 #endif
 
+void test_prefix_page_map_reservation() {
+    kimi_comm_v5::PrefillPrefixPageMaps maps;
+    maps.reserve();
+    constexpr size_t page_limit = 4096u;
+    const size_t reserved = (maps.sharded.capacity() + maps.replicated.capacity()) * sizeof(uint32_t);
+    // Cover a maximally skewed six-rank table and an all-replicated prefix on separate chunks.
+    CHECK(maps.sharded.capacity() == 6u * page_limit && maps.replicated.capacity() == page_limit &&
+              reserved == maps.bytes && reserved == 112u * 1024u, "prefix page maps reserve %zu bytes", reserved);
+}
+
 void test_slot_aligned_pp_m0() {
     constexpr uint32_t peer_4m = 4u << 20u;
     // M = 3820 and M = 4096 at 4 MiB / 6 ranks: rs_cap = 292 -> pp_M0 = 1728 (288 <= 292 -> 1 wave!)
@@ -150,6 +160,7 @@ void test_chunk_comm_accounting() {
 }  // namespace
 
 int main() {
+    test_prefix_page_map_reservation();
     test_slot_aligned_pp_m0();
     test_split_owner_rows();
 #if KIMI_DSA_GLOBAL_THRESHOLD

@@ -1368,8 +1368,6 @@ struct ShardedPrefillStep {
     uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
 #if KIMI_PREFILL_COMM_OPT
     uint32_t h_pf_sh_cnts[COMM_V5_MAX_RANKS] = {};
-    std::vector<uint32_t> h_pf_sh_lps_vec;
-    std::vector<uint32_t> h_pf_repl_lps_vec;
 #endif
 #if KIMI_PREFILL_SUPERCHUNK
     std::vector<uint32_t>& h_rank_lps_vec = engine.pf_super_lps;
@@ -1392,41 +1390,43 @@ struct ShardedPrefillStep {
             return;
         }
         const uint32_t prefix_lp = (start_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+        if (prefix_lp > kimi_comm_v5::kPrefillBulkPageStrideCap) {
+            prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+            return;
+        }
+        auto& sharded = engine.pf_prefix_maps.sharded;
+        auto& replicated = engine.pf_prefix_maps.replicated;
         std::memset(h_pf_sh_cnts, 0, sizeof(h_pf_sh_cnts));
-        h_pf_repl_lps_vec.clear();
-        h_pf_repl_lps_vec.reserve(std::min<uint32_t>(prefix_lp, 64u));
+        replicated.clear();
         for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
             const uint32_t gp = pages[lp];
             if (gp == SCHED_INVALID_SLOT) continue;
-            if ((gp & SCHED_PAGE_REPL_BIT) != 0u) h_pf_repl_lps_vec.push_back(lp);
+            if ((gp & SCHED_PAGE_REPL_BIT) != 0u) replicated.push_back(lp);
             else h_pf_sh_cnts[sched_page_owner(gp, lp, kv_world)]++;
         }
         uint32_t max_sh = 0u;
         for (uint32_t r = 0u; r < kv_world; r++) {
             if (h_pf_sh_cnts[r] > max_sh) max_sh = h_pf_sh_cnts[r];
         }
-        if (max_sh > 4096u || h_pf_repl_lps_vec.size() > 4096u) {
-            prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
-            return;
-        }
         const uint32_t stride = std::max<uint32_t>(max_sh, 1u);
-        h_pf_sh_lps_vec.assign(size_t(kv_world) * stride, 0u);
+        sharded.clear();
+        sharded.resize(size_t(kv_world) * stride);
         uint32_t cur[COMM_V5_MAX_RANKS] = {};
         for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
             const uint32_t gp = pages[lp];
             if (gp == SCHED_INVALID_SLOT || (gp & SCHED_PAGE_REPL_BIT) != 0u) continue;
             const uint32_t r = sched_page_owner(gp, lp, kv_world);
-            h_pf_sh_lps_vec[size_t(r) * stride + cur[r]++] = lp;
+            sharded[size_t(r) * stride + cur[r]++] = lp;
         }
-        if (cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_sharded_lps, h_pf_sh_lps_vec.data(),
+        if (cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_sharded_lps, sharded.data(),
                             uint64_t(kv_world) * stride * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, st) != cudaSuccess ||
             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_sharded_cnts, h_pf_sh_cnts,
                             uint64_t(kv_world) * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            (!h_pf_repl_lps_vec.empty() &&
-             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_repl_lps, h_pf_repl_lps_vec.data(),
-                             uint64_t(h_pf_repl_lps_vec.size()) * sizeof(uint32_t),
+            (!replicated.empty() &&
+             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_repl_lps, replicated.data(),
+                             uint64_t(replicated.size()) * sizeof(uint32_t),
                              cudaMemcpyHostToDevice, st) != cudaSuccess) ||
             cudaStreamSynchronize(st) != cudaSuccess) {
             (void)cudaStreamSynchronize(st);
@@ -1437,8 +1437,8 @@ struct ShardedPrefillStep {
         bulk_kv.pf_sharded_cnts_dev  = engine.pf_v7_ws.d_sh_pf_sharded_cnts;
         bulk_kv.pf_sharded_stride    = stride;
         bulk_kv.pf_sharded_max_pages = max_sh;
-        bulk_kv.pf_repl_lps_dev      = h_pf_repl_lps_vec.empty() ? nullptr : engine.pf_v7_ws.d_sh_pf_repl_lps;
-        bulk_kv.pf_repl_count        = static_cast<uint32_t>(h_pf_repl_lps_vec.size());
+        bulk_kv.pf_repl_lps_dev      = replicated.empty() ? nullptr : engine.pf_v7_ws.d_sh_pf_repl_lps;
+        bulk_kv.pf_repl_count        = static_cast<uint32_t>(replicated.size());
     }
 #endif
     void prepare_bulk(const uint32_t* pages, int32_t& prep_rc) {

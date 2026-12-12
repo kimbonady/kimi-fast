@@ -453,7 +453,7 @@ src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: sp
 src/kimi_prefill_v7_bridge.o src/kimi_prefill_v7_replica.o: include/kimi_prefill_dynk.h
 src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
-$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h
+$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h comm_v5/prefill_comm_opt.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
@@ -917,7 +917,7 @@ build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7
 test-host-dsa-threshold: build/host/test_dsa_threshold
 	./build/host/test_dsa_threshold
 
-test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_short_routed build/host/test_router_rows build/host/test_prefill_comm_opt build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_short_routed build/host/test_router_rows build/host/test_prefill_comm_opt build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/test_startup_digest_host
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree $(SUB_EXTRA) test_host HOST_STUBS=1
@@ -929,6 +929,7 @@ test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_s
 	./build/host/test_wide_copy
 	./build/host/test_router_rows
 	./build/host/test_prefill_comm_opt
+	./build/test_startup_digest_host
 	./build/host/test_remote_kv_cache
 	$(MAKE) test-host-horizon-variant
 	python3 scripts/check_invariants.py --self-test

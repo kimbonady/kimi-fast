@@ -54,7 +54,8 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 16..31 | free | | |
+| | 31 | `KIMI_PREFILL_COMM_OPT` (branch reservation in v1.6.0) | compiled | no |
+| opt_flags | 30 | Prefill split-half MoE Down reduce-scatter (`KIMI_PREFILL_COMM_OPT` with `KIMI_PREFILL_SUPERCHUNK_CHECK` off) | effective | no |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.

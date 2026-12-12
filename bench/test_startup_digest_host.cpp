@@ -720,6 +720,26 @@ void test_default_vs_variant_builds() {
     expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
+void test_prefill_comm_digest() {
+    std::printf("[TEST] Prefill communication and effective split MoE reduce-scatter agreement\n");
+    const StartupDigest off = all_off_build_digest();
+    StartupDigest off_checked = off, flat = off, split = off;
+    kimi::startup_digest_prefill_comm(off_checked, false, true);
+    kimi::startup_digest_prefill_comm(flat, true, true);
+    kimi::startup_digest_prefill_comm(split, true, false);
+
+    const char* switch_fields[] = {"switch_flags"};
+    expect_startup_only_diff("prefill communication with flat MoE RS", flat, switch_fields, 1u);
+    CHECK((flat.switch_flags ^ off.switch_flags) == (1u << 31), "prefill comm must use the v1.6.0 reservation");
+    uint32_t n = 0u;
+    const std::string diff = capture_diff(split, flat, n);
+    CHECK(n == 1u && diff.find("  opt_flags:") != std::string::npos &&
+              (split.opt_flags ^ flat.opt_flags) == (1u << 30), "split MoE RS agreement: %s", diff.c_str());
+    CHECK(std::memcmp(&off, &off_checked, sizeof(off)) == 0, "diagnostic changes disabled prefill comm");
+    CHECK(std::memcmp(&split, &flat, sizeof(split)) != 0 && same_fingerprint_input(split, flat),
+          "split and flat MoE RS must disagree at boot and share the NVMe fingerprint");
+}
+
 // Lossy --turbo routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8): a build with it refuses to start next to a build
 // without it (config_flags bits 8..10), but without --turbo both key the same NVMe entries. With --turbo the effective
 // bits (use_prefill_v7 bits 22..23) separate its NVMe entries from those of --turbo without it and from default-mode
@@ -1316,6 +1336,7 @@ int main() {
     test_switch_bit_table();
     test_p151_turbo_switch_sets();
     test_switch_flags_bits();
+    test_prefill_comm_digest();
     test_router_row_modes();
     test_irls_variants();
     test_mismatch_report();

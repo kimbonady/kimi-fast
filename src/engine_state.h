@@ -926,6 +926,9 @@ struct KimiEngine {
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+    kimi_comm_v5::PrefillPrefixPageMaps pf_prefix_maps;
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
     bool pf_super_enabled = false;
     bool pf_segmented_flags = false;

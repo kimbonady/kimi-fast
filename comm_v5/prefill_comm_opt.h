@@ -11,7 +11,9 @@
 #pragma once
 
 #include "kimi_comm_v5.h"
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #ifndef KIMI_PREFILL_COMM_OPT
 #define KIMI_PREFILL_COMM_OPT 0
@@ -21,6 +23,21 @@ static_assert(KIMI_PREFILL_COMM_OPT == 0 || KIMI_PREFILL_COMM_OPT == 1,
 
 #ifdef __cplusplus
 namespace kimi_comm_v5 {
+
+inline constexpr uint32_t kPrefillBulkPageStrideCap = 4096u;
+
+struct PrefillPrefixPageMaps {
+    static constexpr size_t sharded_capacity = size_t(COMM_V5_MAX_RANKS) * kPrefillBulkPageStrideCap;
+    static constexpr size_t replicated_capacity = kPrefillBulkPageStrideCap;
+    static constexpr size_t bytes = (sharded_capacity + replicated_capacity) * sizeof(uint32_t);
+
+    std::vector<uint32_t> sharded, replicated;
+
+    void reserve() {
+        sharded.reserve(sharded_capacity);
+        replicated.reserve(replicated_capacity);
+    }
+};
 
 // Winning-only router record packed on the row owner (8 B vs 12 B CommV5RouterCand; eliminates receive sort).
 struct CompactRouterWin {
