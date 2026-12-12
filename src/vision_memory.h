@@ -44,6 +44,20 @@ constexpr uint32_t tower_rank(const PackOffer* offers, uint32_t world,
     return best;
 }
 
+// Keep the discovered offers intact: the first verified pack may define the
+// canonical checksum even after its rank failed to load.
+inline uint32_t retry_tower(const PackOffer* offers, uint32_t world, TowerBudget* budgets,
+                            uint64_t staging, uint32_t failed) {
+    budgets[failed].room = 0;
+    return tower_rank(offers, world, budgets, staging);
+}
+
+constexpr uint64_t final_tower_room(uint64_t ceiling, uint64_t total, uint64_t provisional,
+                                    uint32_t owner_pages, uint32_t planned_pages) {
+    const auto text = total - provisional;
+    return owner_pages >= planned_pages && text < ceiling ? ceiling - text : 0;
+}
+
 constexpr uint32_t shared_pages(const TowerBudget* budgets, uint32_t world, uint32_t owner) {
     uint32_t pages = UINT32_MAX;
     for (uint32_t r = 0; r < world; ++r) {

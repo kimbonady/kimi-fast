@@ -124,6 +124,7 @@ public:
     bool init_with_weights(const VisionWeights& w, std::string* err_out = nullptr);
     void release();
     void release_workspace();
+    cudaError_t trim_workspace(cudaStream_t stream);
     static size_t workspace_bytes(VisionGrid grid);
     bool reserve(VisionGrid grid, cudaStream_t stream, std::string* err_out);
 

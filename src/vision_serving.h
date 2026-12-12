@@ -1,6 +1,9 @@
 #pragma once
 
 #include "vision_memory.h"
+#include "../comm_v5/vision_upload.h"
+#include "../comm_v5/kimi_comm_v5.h"
+#include <atomic>
 #include "vision_patch_plan.h"
 #include "../include/kimi_prefix_images.h"
 #include "../vision_v1/kimi_vision.h"
@@ -12,6 +15,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <thread>
 
@@ -39,6 +43,10 @@ struct ServingTower {
     uint32_t rank = UINT32_MAX;
     uint64_t pack_checksum{};
     std::unique_ptr<float[]> received;
+    UploadSlot upload_slot;
+    uint64_t upload_cookie{}, upload_ticket{};
+    std::thread receiver;
+    std::atomic<bool> stop_receiver{false};
     PatchPlan patch_plan{};
     int (*cancel)(const void*){};
     const void* cancel_context{};
@@ -54,14 +62,30 @@ struct ServingTower {
     std::mutex workspace_mutex;
     uint32_t active_images = 0;
 
-    // Workspace teardown can synchronize the device. Exclude it from serving
-    // forwards that may capture a CUDA graph.
-    std::unique_lock<std::mutex> lock_for_forward() {
-        return idle_worker.joinable() ? std::unique_lock<std::mutex>(workspace_mutex)
-                                      : std::unique_lock<std::mutex>();
+    bool start_receiver(CommV5Handle* comm) {
+        if (::getentropy(&upload_cookie, sizeof(upload_cookie))) return false;
+        stop_receiver.store(false);
+        receiver = std::thread([this, comm, owner = rank, cookie = upload_cookie] {
+            CancelCheck stop{[](const void* ctx) -> int {
+                return static_cast<const std::atomic<bool>*>(ctx)->load();
+            }, &stop_receiver};
+            uint64_t ticket = 0;
+            while (!stop()) {
+                const int fd = kimi_comm_v5_open_upload(comm, owner, stop.check, stop.context);
+                if (fd < 0) {
+                    if (!stop()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                upload_slot.receive(fd, {cookie, ++ticket}, received.get(), input_bytes, stop);
+                ::close(fd);
+            }
+        });
+        return true;
     }
 
     void release() {
+        stop_receiver.store(true);
+        if (receiver.joinable()) receiver.join();
         if (idle_worker.joinable()) {
             {
                 std::lock_guard<std::mutex> lock(workspace_mutex);
@@ -70,6 +94,12 @@ struct ServingTower {
             workspace_changed.notify_one();
             idle_worker.join();
         }
+        if (eviction_stream) {
+            (void)cudaStreamSynchronize(eviction_stream);
+            cudaStreamDestroy(eviction_stream);
+            eviction_stream = nullptr;
+        }
+        if (last_use) { cudaEventDestroy(last_use); last_use = nullptr; }
         release_workspace();
         encoder.release();
         received.reset();
@@ -77,29 +107,35 @@ struct ServingTower {
     ~ServingTower() { release(); }
 
     // Caller holds workspace_mutex. Reserve the full projection workspace before admission.
-    bool ensure_workspace(cudaStream_t stream) {
+    int ensure_workspace(cudaStream_t stream) {
+        if (eviction_error != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+        image_stream = stream;
         if (!embeddings) {
+            cudaError_t status = cudaSuccess;
             try {
                 std::string err;
-                cudaError_t status = cudaSuccess;
                 if (encoder.reserve(largest, stream, &err) &&
                     (status = cudaMalloc(&patches, input_bytes)) == cudaSuccess &&
                     (status = cudaMalloc(&embeddings, output_bytes)) == cudaSuccess &&
                     (status = start_idle_worker()) == cudaSuccess) {
                     touch_workspace();
-                    return true;
+                    return eviction_error == cudaSuccess ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
                 }
                 std::fprintf(stderr, "[vision] could not allocate workspace: %s\n",
                              status == cudaSuccess ? err.c_str() : cudaGetErrorString(status));
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[vision] could not allocate workspace: %s\n", e.what());
             }
+            const auto launch = cudaGetLastError();
+            const auto drained = cudaStreamSynchronize(stream);
             release_workspace();
-            (void)cudaGetLastError();
-            return false;
+            if ((status != cudaSuccess && status != cudaErrorMemoryAllocation) ||
+                (launch != cudaSuccess && launch != cudaErrorMemoryAllocation) || drained != cudaSuccess)
+                return KIMI_BATCH_ERR_CUDA;
+            return KIMI_BATCH_ERR_VISION_WORKSPACE;
         }
         touch_workspace();
-        return true;
+        return eviction_error == cudaSuccess ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
     }
 
     void begin_batch_image(uint32_t sid, uint32_t rows, uint32_t hit) {
@@ -128,6 +164,9 @@ private:
     std::thread idle_worker;
     Clock::time_point idle_deadline{};
     bool stopping = false;
+    cudaStream_t eviction_stream{}, image_stream{};
+    cudaEvent_t last_use{};
+    cudaError_t eviction_error = cudaSuccess;
 
     void release_workspace() {
         encoder.release_workspace();
@@ -138,6 +177,8 @@ private:
     }
 
     void touch_workspace() {
+        if (last_use && eviction_error == cudaSuccess)
+            eviction_error = cudaEventRecord(last_use, image_stream);
         idle_deadline = Clock::now() + idle_timeout;
         workspace_changed.notify_one();
     }
@@ -145,18 +186,33 @@ private:
     cudaError_t start_idle_worker() {
         if (idle_worker.joinable()) return cudaSuccess;
         int device = 0;
-        const auto status = cudaGetDevice(&device);
+        auto status = cudaGetDevice(&device);
+        if (status == cudaSuccess && !eviction_stream)
+            status = cudaStreamCreateWithFlags(&eviction_stream, cudaStreamNonBlocking);
+        if (status == cudaSuccess && !last_use)
+            status = cudaEventCreateWithFlags(&last_use, cudaEventDisableTiming);
         if (status != cudaSuccess) return status;
         stopping = false;
         idle_worker = std::thread([this, device] {
             std::unique_lock<std::mutex> lock(workspace_mutex);
             while (!stopping) {
-                if (!embeddings || active_images || single_active) {
+                if (!embeddings || active_images || single_active || eviction_error != cudaSuccess) {
                     workspace_changed.wait(lock);
                 } else if (Clock::now() < idle_deadline) {
                     workspace_changed.wait_until(lock, idle_deadline);
                 } else if (cudaSetDevice(device) == cudaSuccess) {
-                    release_workspace();
+                    // Order frees after the last image operation, independently of text graph capture.
+                    eviction_error = cudaStreamWaitEvent(eviction_stream, last_use, 0);
+                    if (eviction_error == cudaSuccess) eviction_error = encoder.trim_workspace(eviction_stream);
+                    if (eviction_error == cudaSuccess) eviction_error = cudaFreeAsync(patches, eviction_stream);
+                    if (eviction_error == cudaSuccess) {
+                        patches = nullptr;
+                        eviction_error = cudaFreeAsync(embeddings, eviction_stream);
+                    }
+                    if (eviction_error == cudaSuccess) {
+                        embeddings = nullptr;
+                        eviction_error = cudaStreamSynchronize(eviction_stream);
+                    }
                 } else {
                     std::fprintf(stderr, "[vision] could not select CUDA device for workspace eviction\n");
                     idle_deadline = Clock::now() + idle_timeout;
@@ -250,7 +306,13 @@ public:
         return true;
     }
 
-    bool project(const KimiVisionImage* images, uint32_t count, cudaStream_t stream, uint32_t hit = 0) {
+    static int projection_failure(cudaStream_t stream) {
+        const auto launch = cudaGetLastError();
+        const auto drained = cudaStreamSynchronize(stream);
+        return launch == cudaSuccess && drained == cudaSuccess ? KIMI_BATCH_ERR_VISION_PROJECTION : KIMI_BATCH_ERR_CUDA;
+    }
+
+    int project(const KimiVisionImage* images, uint32_t count, cudaStream_t stream, uint32_t hit = 0) {
         uint32_t row = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& image = images[i];
@@ -260,13 +322,15 @@ public:
             if (positions[row - 1] < hit) continue;
             ++projected_images;
             if (cudaMemcpyAsync(patches, image.patches, image.num_floats * sizeof(float),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                !encoder.forward_clip(patches, g, embeddings + size_t(base) * 7168, stream)) {
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
                 (void)cudaStreamSynchronize(stream);
-                return false;
+                return KIMI_BATCH_ERR_CUDA;
+            }
+            if (!encoder.forward_clip(patches, g, embeddings + size_t(base) * 7168, stream)) {
+                return projection_failure(stream);
             }
         }
-        return cudaStreamSynchronize(stream) == cudaSuccess;
+        return cudaStreamSynchronize(stream) == cudaSuccess ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
     }
 };
 }  // namespace kimi::vision

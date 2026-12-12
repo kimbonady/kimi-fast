@@ -43,19 +43,6 @@ bool socket_frame(int fd, Byte* data, size_t size, SocketClock::time_point deadl
     });
 }
 
-// One connection carries exactly one request. Closing on a short frame wakes its peer.
-inline bool transfer_tensors(int fd, bool sending, uint32_t count, const void* const* src,
-                             void* const* dst, const size_t* sizes, SocketClock::time_point deadline,
-                             CancelCheck cancel = {}) {
-    bool ok = fd >= 0;
-    for (uint32_t i = 0; ok && i < count; ++i) {
-        ok = sending ? socket_frame(fd, static_cast<const uint8_t*>(src[i]), sizes[i], deadline, cancel)
-                     : socket_frame(fd, static_cast<uint8_t*>(dst[i]), sizes[i], deadline);
-    }
-    if (fd >= 0) ::close(fd);
-    return ok && !cancel();
-}
-
 template<class Receive, class Send, class Finalize>
 bool gather_records(uint32_t rank, uint32_t world, const int* ctrl, uint8_t* records, size_t bytes,
                     Receive receive, Send send, Finalize finalize) {
@@ -81,7 +68,10 @@ struct ImageVote { int64_t status; uint64_t digest; };
 inline int request_vote(uint32_t rank, uint32_t world, const int* ctrl, ImageVote* votes,
                         SocketClock::time_point deadline, CancelCheck fault, CancelCheck cancel) {
     // Sample client liveness after every receiver has finished hashing its payload.
-    auto finalize = [&] { if (cancel()) votes[0].status = KIMI_BATCH_ERR_VISION_TRANSFER; };
+    auto finalize = [&] {
+        if (cancel() && std::all_of(votes, votes + world, [](ImageVote v) { return !v.status; }))
+            votes[0].status = KIMI_BATCH_ERR_VISION_TRANSFER;
+    };
     if (!request_gather(rank, world, ctrl, votes, sizeof(ImageVote), deadline, fault, finalize))
         return KIMI_BATCH_ERR_RDMA;
     for (uint32_t r = 0; r < world; ++r) {

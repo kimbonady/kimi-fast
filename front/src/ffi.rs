@@ -29,14 +29,18 @@ const KIMI_BATCH_ERR_VISION_WORKSPACE: i32 = -16;
 pub(crate) const VISION_WORKSPACE_REJECTED: &str =
     "engine could not allocate the vision workspace; retry later";
 #[cfg(feature = "KIMI_VISION")]
+pub(crate) const VISION_PROJECTION_REJECTED: &str = "image projection failed; retry later";
+#[cfg(feature = "KIMI_VISION")]
 pub(crate) const VISION_TRANSFER_REJECTED: &str =
     "image patch transfer to the vision tower failed; retry later";
 
 #[cfg(feature = "KIMI_VISION")]
 fn vision_rejection(rc: i32) -> Option<&'static str> {
     const KIMI_BATCH_ERR_VISION_TRANSFER: i32 = -17;
+    const KIMI_BATCH_ERR_VISION_PROJECTION: i32 = -18;
     match rc {
         KIMI_BATCH_ERR_VISION_WORKSPACE => Some(VISION_WORKSPACE_REJECTED),
+        KIMI_BATCH_ERR_VISION_PROJECTION => Some(VISION_PROJECTION_REJECTED),
         KIMI_BATCH_ERR_VISION_TRANSFER => Some(VISION_TRANSFER_REJECTED),
         _ => None,
     }
@@ -399,6 +403,11 @@ struct VisionImage {
 type FnImageCancel = unsafe extern "C" fn(*mut KimiFastHandle, Option<extern "C" fn(*const c_void) -> i32>, *const c_void);
 
 #[cfg(feature = "KIMI_VISION")]
+type FnUploadImages = unsafe extern "C" fn(*mut KimiFastHandle, *const VisionImage, u32, *mut u64,
+    extern "C" fn(*const c_void) -> i32, *const c_void) -> i32;
+#[cfg(feature = "KIMI_VISION")]
+type FnSetUpload = unsafe extern "C" fn(*mut KimiFastHandle, u64);
+#[cfg(feature = "KIMI_VISION")]
 type FnSingleImages =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *const VisionImage, u32) -> i32;
 
@@ -508,6 +517,10 @@ impl Drop for DlHandle {
 }
 
 pub struct KimiFastLib {
+    #[cfg(feature = "KIMI_VISION")]
+    upload_images: Option<FnUploadImages>,
+    #[cfg(feature = "KIMI_VISION")]
+    set_image_upload: Option<FnSetUpload>,
     #[cfg(feature = "KIMI_VISION")]
     set_image_cancel: Option<FnImageCancel>,
     #[cfg(feature = "KIMI_VISION")]
@@ -708,6 +721,14 @@ impl KimiFastLib {
 
                     return Ok(Self {
                         #[cfg(feature = "KIMI_VISION")]
+                        upload_images: opt_sym("kimi_fast_upload_images").map(|p| unsafe {
+                            std::mem::transmute::<*mut c_void, FnUploadImages>(p)
+                        }),
+                        #[cfg(feature = "KIMI_VISION")]
+                        set_image_upload: opt_sym("kimi_fast_set_image_upload").map(|p| unsafe {
+                            std::mem::transmute::<*mut c_void, FnSetUpload>(p)
+                        }),
+                        #[cfg(feature = "KIMI_VISION")]
                         set_image_cancel: opt_sym("kimi_fast_set_image_cancel").map(|p| unsafe {
                             std::mem::transmute::<*mut c_void, FnImageCancel>(p)
                         }),
@@ -895,13 +916,27 @@ pub enum BatchEvent {
     Error(String),
 }
 
-struct HandleGuard {
+struct NativeHandle {
     lib: KimiFastLib,
     handle: *mut KimiFastHandle,
+}
+
+// Serving calls retain their exclusive scheduler/generation owner. Only the
+// independent payload socket API can run concurrently on a shared handle.
+unsafe impl Send for NativeHandle {}
+unsafe impl Sync for NativeHandle {}
+
+struct HandleGuard {
+    native: Arc<NativeHandle>,
     step_seq: u32,
     last_single_top_logprobs: u32,
     /// The single-stream sampling mode was set to greedy (temperature 0).
     greedy_sampling_set: bool,
+}
+
+impl std::ops::Deref for HandleGuard {
+    type Target = NativeHandle;
+    fn deref(&self) -> &NativeHandle { &self.native }
 }
 
 impl HandleGuard {
@@ -970,10 +1005,7 @@ impl HandleGuard {
     }
 }
 
-// Safety: exclusively owned by either `Mutex<HandleGuard>` or the single `BatchWorker` thread.
-unsafe impl Send for HandleGuard {}
-
-impl Drop for HandleGuard {
+impl Drop for NativeHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             // Safety: handle returned by `kimi_fast_init`.
@@ -1509,10 +1541,13 @@ struct ImageCancelGuard<'a, F> {
 
 #[cfg(feature = "KIMI_VISION")]
 impl<'a, F: Fn() -> bool> ImageCancelGuard<'a, F> {
-    fn new(engine: &'a HandleGuard, probe: &'a F) -> Self {
+    fn new(engine: &'a HandleGuard, probe: &'a F, image: &crate::vision::Image) -> Self {
         extern "C" fn check<F: Fn() -> bool>(ptr: *const c_void) -> i32 {
             // The synchronous call holds the guard and its borrowed closure.
             unsafe { (&*ptr.cast::<F>())() as i32 }
+        }
+        if let Some(set) = engine.lib.set_image_upload {
+            unsafe { set(engine.handle, image.upload.as_ref().map_or(0, |u| u.ticket)) }
         }
         if let Some(set) = engine.lib.set_image_cancel {
             unsafe { set(engine.handle, Some(check::<F>), (probe as *const F).cast()) }
@@ -1524,6 +1559,9 @@ impl<'a, F: Fn() -> bool> ImageCancelGuard<'a, F> {
 #[cfg(feature = "KIMI_VISION")]
 impl<F> Drop for ImageCancelGuard<'_, F> {
     fn drop(&mut self) {
+        if let Some(set) = self.engine.lib.set_image_upload {
+            unsafe { set(self.engine.handle, 0) }
+        }
         if let Some(set) = self.engine.lib.set_image_cancel {
             unsafe { set(self.engine.handle, None, std::ptr::null()) }
         }
@@ -1607,7 +1645,7 @@ fn acquire_request(
                 return -1;
             };
             let cancelled = || req.cancel.load(Ordering::Acquire) || req.tx.is_closed();
-            let _probe = ImageCancelGuard::new(guard, &cancelled);
+            let _probe = ImageCancelGuard::new(guard, &cancelled, &req.images[0]);
             let images = image_descriptors(&req.images);
             if let Some(acquire_hashed) = vt.acquire_images_hashed {
                 let hashes: Vec<_> = req.images.iter().map(|im| im.hash).collect();
@@ -2236,6 +2274,8 @@ enum EngineMode {
 
 pub struct FastEngine {
     #[cfg(feature = "KIMI_VISION")]
+    uploader: Option<(Arc<NativeHandle>, Arc<tokio::sync::Semaphore>)>,
+    #[cfg(feature = "KIMI_VISION")]
     pub vision: Option<bool>,
     #[cfg(feature = "KIMI_VISION")]
     pub vision_preferred_rank: Option<u64>,
@@ -2398,16 +2438,20 @@ impl FastEngine {
             lib.single_images.is_some()
         };
         #[cfg(feature = "KIMI_VISION")]
-        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0);
+        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0 &&
+            (raw_caps.reserved[2] <= 1 || (lib.upload_images.is_some() && lib.set_image_upload.is_some())));
         let aligned_chunk = {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
         };
         let single_logprobs = lib.single_logprobs.is_some();
 
+        let native = Arc::new(NativeHandle { lib, handle });
+        #[cfg(feature = "KIMI_VISION")]
+        let uploader = (vision == Some(true) && raw_caps.reserved[2] > 1)
+            .then(|| (native.clone(), Arc::new(tokio::sync::Semaphore::new(1))));
         let guard = HandleGuard {
-            lib,
-            handle,
+            native,
             step_seq: 0,
             last_single_top_logprobs: 0,
             greedy_sampling_set: false,
@@ -2440,6 +2484,8 @@ impl FastEngine {
         };
 
         Ok(Self {
+            #[cfg(feature = "KIMI_VISION")]
+            uploader,
             #[cfg(feature = "KIMI_VISION")]
             vision,
             #[cfg(feature = "KIMI_VISION")]
@@ -2495,6 +2541,41 @@ impl FastEngine {
         hold: SubmitHold,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         self.submit_batch_inner(params, cancel, true, Some(hold), #[cfg(feature = "KIMI_VISION")] Vec::new())
+    }
+
+    #[cfg(all(feature = "KIMI_VISION", not(unix)))]
+    pub(crate) async fn upload_images(&self, images: Vec<crate::vision::Image>)
+        -> Result<Vec<crate::vision::Image>, &'static str>
+    {
+        if self.uploader.is_some() { Err(VISION_TRANSFER_REJECTED) } else { Ok(images) }
+    }
+
+    #[cfg(all(feature = "KIMI_VISION", unix))]
+    pub(crate) async fn upload_images(&self, mut images: Vec<crate::vision::Image>)
+        -> Result<Vec<crate::vision::Image>, &'static str>
+    {
+        let Some((native, slots)) = &self.uploader else { return Ok(images) };
+        let permit = tokio::time::timeout(Duration::from_secs(30), slots.clone().acquire_owned())
+            .await.map_err(|_| VISION_TRANSFER_REJECTED)?.map_err(|_| VISION_TRANSFER_REJECTED)?;
+        let native = native.clone();
+        let (probe, _request) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            extern "C" fn cancelled(ctx: *const c_void) -> i32 {
+                unsafe { &*ctx.cast::<tokio::sync::oneshot::Sender<()>>() }.is_closed() as i32
+            }
+            use std::os::fd::FromRawFd;
+            let descriptors = image_descriptors(&images);
+            let upload = native.lib.upload_images.ok_or(VISION_TRANSFER_REJECTED)?;
+            let mut ticket = 0;
+            let fd = unsafe { upload(native.handle, descriptors.as_ptr(), descriptors.len() as u32,
+                                     &mut ticket, cancelled, (&raw const probe).cast()) };
+            if fd < 0 { return Err(VISION_TRANSFER_REJECTED); }
+            // The native API transfers ownership of this connected payload socket.
+            let socket = unsafe { std::fs::File::from_raw_fd(fd) };
+            if ticket == 0 { return Err(VISION_TRANSFER_REJECTED); }
+            images[0].upload = Some(crate::vision::Upload { ticket, _socket: socket, _slot: permit });
+            Ok(images)
+        }).await.map_err(|_| VISION_TRANSFER_REJECTED)?
     }
 
     pub(crate) fn submit_chat(
@@ -2704,7 +2785,7 @@ impl FastEngine {
 
         #[cfg(feature = "KIMI_VISION")]
         let _image_guard = {
-            let _probe = (!images.is_empty()).then(|| ImageCancelGuard::new(&eng, &is_cancelled));
+            let _probe = images.first().map(|im| ImageCancelGuard::new(&eng, &is_cancelled, im));
             let guard = install_single_images(&eng, &self.healthy, prompt, images)?;
             on_image_setup();
             guard
@@ -3215,6 +3296,10 @@ mod tests {
         fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
             KimiFastLib {
                 #[cfg(feature = "KIMI_VISION")]
+                upload_images: None,
+                #[cfg(feature = "KIMI_VISION")]
+                set_image_upload: None,
+                #[cfg(feature = "KIMI_VISION")]
                 set_image_cancel: None,
                 #[cfg(feature = "KIMI_VISION")]
                 single_images: None,
@@ -3377,7 +3462,7 @@ mod tests {
             let mut vt = lib.batch.unwrap();
             vt.seq_acquire = acquire;
             let guard = HandleGuard {
-                lib, handle: fake_handle(), step_seq: 0, last_single_top_logprobs: 0,
+                native: Arc::new(NativeHandle { lib, handle: fake_handle() }), step_seq: 0, last_single_top_logprobs: 0,
                 greedy_sampling_set: false,
             };
             let (peer, _peer_rx) = tokio_mpsc::channel(2);
@@ -3424,7 +3509,7 @@ mod tests {
             let lib = batch_capable_lib();
             let vt = BatchVtable { seq_acquire: acquire, ..lib.batch.unwrap() };
             let guard = HandleGuard {
-                lib, handle: fake_handle(), step_seq: 0, last_single_top_logprobs: 0,
+                native: Arc::new(NativeHandle { lib, handle: fake_handle() }), step_seq: 0, last_single_top_logprobs: 0,
                 greedy_sampling_set: false,
             };
             let request = |prompt_len: usize| {
@@ -3784,7 +3869,7 @@ mod tests {
             let lib = batch_capable_lib();
             let vt = BatchVtable { seq_acquire: acquire, ..lib.batch.unwrap() };
             let guard = HandleGuard {
-                lib, handle: (&raw mut producer).cast(), step_seq: 0,
+                native: Arc::new(NativeHandle { lib, handle: (&raw mut producer).cast() }), step_seq: 0,
                 last_single_top_logprobs: 0, greedy_sampling_set: false,
             };
             let mut pending = VecDeque::new();

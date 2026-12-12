@@ -489,7 +489,7 @@ all: build/libkimi_fast.so build/kimi_pack_compact build/bench_layer1 build/test
 ifeq ($(call kimi_switch_on,KIMI_VISION),1)
 vision_v1/libkimi_vision.a: FORCE
 	$(MAKE) -C vision_v1 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CXX="$(CXX)" ARCH="$(ARCH)" CODE="$(CODE)" $(SUB_EXTRA) lib
-$(CU_SRCS:.cu=.o): src/vision_serving.h src/vision_memory.h src/vision_transport.h src/vision_broadcast.h src/vision_patch_plan.h vision_v1/kimi_vision.h
+$(CU_SRCS:.cu=.o): comm_v5/vision_upload.h comm_v5/vision_frame.h comm_v5/vision_socket.h src/vision_serving.h src/vision_memory.h src/vision_transport.h src/vision_broadcast.h src/vision_patch_plan.h vision_v1/kimi_vision.h
 endif
 
 build:
@@ -969,7 +969,7 @@ build/host/test_prefill_comm_opt: bench/test_prefill_comm_opt_host.cpp comm_v5/p
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_COMM_OPT=1 $(filter-out -DKIMI_PREFILL_COMM_OPT=%,$(EXTRA_CXXFLAGS)) $< -o $@
 
-build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h include/kimi_fast_batch.h include/kimi_prefix_images.h src/vision_memory.h src/vision_patch_plan.h comm_v5/vision_frame.h comm_v5/vision_socket.h vision_v1/vision_loader.cpp vision_v1/kimi_vision.h pack_v6/kimi_pack_v6.h | build
+build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h include/kimi_fast_batch.h include/kimi_prefix_images.h src/vision_memory.h src/vision_patch_plan.h comm_v5/vision_upload.h comm_v5/vision_frame.h comm_v5/vision_socket.h vision_v1/vision_loader.cpp vision_v1/kimi_vision.h pack_v6/kimi_pack_v6.h | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_VISION=1 $(filter-out -DKIMI_VISION=%,$(EXTRA_CXXFLAGS)) -DKIMI_VISION_HOST_ONLY $< vision_v1/vision_loader.cpp -pthread -o $@
 

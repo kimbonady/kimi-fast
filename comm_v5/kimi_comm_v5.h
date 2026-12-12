@@ -371,10 +371,8 @@ int kimi_comm_v5_vision_startup_gather(CommV5Handle*, void* records, size_t reco
 int kimi_comm_v5_vision_vote(CommV5Handle*, int status, uint64_t digest,
                              int (*cancel)(const void*), const void* context);
 void kimi_comm_v5_close_vision_listener(CommV5Handle*);
-// Returns 1 on success, 0 on a payload failure, -1 on a control failure.
-int kimi_comm_v5_vision_transfer(CommV5Handle*, uint32_t tower, uint32_t count,
-                                 const void* const* send, void* const* recv, const size_t* sizes,
-                                 int (*cancel)(const void*), const void* context);
+// Cancellable, request-local payload socket. Caller owns the descriptor.
+int kimi_comm_v5_open_upload(CommV5Handle*, uint32_t tower, int (*cancel)(const void*), const void* context);
 #endif
 int kimi_comm_v5_bcast_ctrl(CommV5Handle* handle, const void* data, size_t len);
 int kimi_comm_v5_recv_ctrl(CommV5Handle* handle, void* data, size_t len);

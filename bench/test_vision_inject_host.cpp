@@ -3,7 +3,7 @@
 #include "../src/vision_memory.h"
 #if KIMI_VISION
 #include "../src/vision_patch_plan.h"
-#include "../comm_v5/vision_socket.h"
+#include "../comm_v5/vision_upload.h"
 #include <atomic>
 #include <thread>
 #include <cstring>
@@ -81,90 +81,116 @@ void test_tower_placement() {
     budgets[0] = {20, 40, 96, 96};
     budgets[4].upload_room = 40;
     CHECK(tower_rank(offers, 6, budgets, 1) == 0, "remote receive slab exceeds upload room");
+    // A provisional charge of 21 hid six bytes of late scheduler/NVMe growth.
+    budgets[4].room = final_tower_room(100, 106, 21, 96, 96);
+    CHECK(budgets[4].room == 15, "late charges disqualify the provisional owner");
+    CHECK(final_tower_room(100, 80, 0, 95, 96) == 0, "fixed KV pool must still fit");
+    offers[0].header_present = offers[0].reservation = 0;
+    budgets[2] = budgets[3] = {40, 100, 96, 96};
+    offers[2] = {71, 20, 123, 1};
+    offers[3] = {70, 20, 999, 1};
+    budgets[4] = {40, 100, 96, 96};
+    CHECK(tower_rank(offers, 6, budgets, 1) == 2, "first load");
+    CHECK(retry_tower(offers, 6, budgets, 1, 2) == 4, "failed load keeps canonical checksum");
+    CHECK(retry_tower(offers, 6, budgets, 1, 4) == UINT32_MAX, "all matching candidates exhausted");
     CHECK(plan_pages(116, 117, 80, 2, 6, 120, true) == 108, "automatic clipped pages");
     CHECK(plan_pages(116, 117, 80, 2, 6, 120, false) == 0, "fixed pages must fit");
 }
 
-void test_vote_deadline() {
+void test_upload_setup_recovery() {
     using namespace kimi::vision;
-    for (uint32_t rank : {0u, 1u}) {
-        int fds[2];
-        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds), "silent control peer");
-        ImageVote votes[2]{};
-        const auto start = SocketClock::now();
-        CHECK(request_vote(rank, 2, fds, votes, start + std::chrono::milliseconds(30), {}, {}) ==
-              KIMI_BATCH_ERR_RDMA, "silent peer must expire for rank %u", rank);
-        CHECK(SocketClock::now() - start < std::chrono::seconds(2), "bounded first-byte wait");
-        ::close(fds[0]);
-        ::close(fds[1]);
+    int ctrl[2], upload[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl), "mesh");
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, upload), "silent payload peer");
+    // A non-readable descriptor exercises the same poll used by the bootstrap listener.
+    CHECK(accept_upload(upload[0], 0, SocketClock::now() + std::chrono::milliseconds(30), {}) < 0,
+          "tower missed the connection deadline");
+    float patch = 42.f, received{};
+    KimiVisionImage image{&patch, 1, 2, 2};
+    uint64_t ticket = 0;
+    CHECK(!send_upload(upload[0], 91, &image, 1, ticket, SocketClock::now() + std::chrono::milliseconds(30), {}),
+          "silent payload hello rejects one upload");
+    ::close(upload[0]);
+    ::close(upload[1]);
+
+    // The following control command and upload must both work on the same engine.
+    const auto deadline = SocketClock::now() + std::chrono::seconds(2);
+    const uint8_t command = 17;
+    uint8_t got{};
+    CHECK(socket_frame(ctrl[0], &command, 1, deadline) && socket_frame(ctrl[1], &got, 1, deadline) && got == command,
+          "text command follows failed image setup");
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, upload), "next payload");
+    UploadSlot slot;
+    std::thread tower([&] {
+        slot.receive(upload[1], {91, 2}, &received, sizeof(received), {});
+        ::close(upload[1]);
+    });
+    CHECK(send_upload(upload[0], 91, &image, 1, ticket, deadline, {}), "next upload succeeds");
+    {
+        std::lock_guard<std::mutex> pin(slot.mutex);
+        CHECK(ticket == 2 && slot.ticket == ticket && received == patch, "ack pins the completed upload");
     }
+    ::close(upload[0]);
+    tower.join();
+    CHECK(!slot.ticket, "closing the client releases the slab");
+    ::close(ctrl[0]);
+    ::close(ctrl[1]);
 }
 
 void test_socket_recovery() {
     using namespace kimi::vision;
-    constexpr uint32_t world = 6, tower = 4;
+    constexpr uint32_t world = 6;
     int controls[world - 1][2], root[world - 1];
     for (unsigned r = 1; r < world; ++r) {
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, controls[r - 1]), "control socketpair");
         root[r - 1] = controls[r - 1][0];
     }
-    const size_t sizes[] = {8192, 2u << 20};
-    std::vector<uint8_t> pixels(sizes[0] + sizes[1], 0x5a), received(pixels.size());
-    const void* src[] = {pixels.data(), pixels.data() + sizes[0]};
-    void* dst[] = {received.data(), received.data() + sizes[0]};
+    std::vector<float> pixels(1024 * 1024, 42.f), received(pixels.size());
+    const KimiVisionImage images[] = {{pixels.data(), 2048, 0, 0},
+        {pixels.data() + 2048, pixels.size() - 2048, 0, 0}};
+    UploadSlot slot;
     for (bool interrupt : {true, false}) {
-        int upload[2], receiver[2];
+        int upload[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, upload), "payload socketpair");
         const int small = 8192;
         CHECK(!setsockopt(upload[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), "limit sender");
         std::atomic<bool> cancelled{false};
         const auto deadline = SocketClock::now() + std::chrono::seconds(5);
-        std::thread relay;
-        if (interrupt) {
-            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, receiver), "interrupted receiver");
-            relay = std::thread([&] {
-                std::vector<uint8_t> prefix(sizes[0] + 4096);
+        std::thread receiver([&] {
+            if (interrupt) {
+                const UploadHello hello{123, 1};
+                CHECK(socket_frame(upload[1], reinterpret_cast<const uint8_t*>(&hello), sizeof(hello), deadline),
+                      "payload hello");
+                std::vector<uint8_t> prefix(sizeof(uint64_t) + 2048 * sizeof(float) + 512);
                 CHECK(socket_frame(upload[1], prefix.data(), prefix.size(), deadline), "read into second tensor");
-                CHECK(socket_frame(receiver[0], static_cast<const uint8_t*>(prefix.data()), prefix.size(), deadline),
-                      "deliver partial second tensor");
                 cancelled.store(true);
-                // Only the sender's cancellation can break the back-pressured send.
                 uint8_t discard[8192];
-                size_t bytes_sent = prefix.size();
+                size_t bytes = prefix.size();
                 ssize_t n;
-                while ((n = ::recv(upload[1], discard, sizeof(discard), 0)) > 0) bytes_sent += size_t(n);
-                CHECK(bytes_sent < pixels.size(), "sender closed before finishing the second tensor");
-                ::close(upload[1]);
-                ::close(receiver[0]);
-            });
-        }
+                while ((n = ::recv(upload[1], discard, sizeof(discard), 0)) > 0) bytes += size_t(n);
+                CHECK(bytes < pixels.size() * sizeof(float), "cancel interrupted the second tensor");
+            } else {
+                slot.receive(upload[1], {123, 2}, received.data(), received.size() * sizeof(float), {});
+            }
+            ::close(upload[1]);
+        });
+        uint64_t ticket{};
+        CancelCheck stop{[](const void* ctx) -> int {
+            return static_cast<const std::atomic<bool>*>(ctx)->load();
+        }, &cancelled};
+        const bool ok = send_upload(upload[0], 123, images, 2, ticket, deadline, stop);
+        ::close(upload[0]);
+        receiver.join();
+        CHECK(ok != interrupt, "request-local upload result");
+        if (ok) CHECK(received == pixels, "next upload completed");
         std::thread peers[world];
         for (unsigned r = 0; r < world; ++r) peers[r] = std::thread([&, r] {
-            auto* ctrl = r ? &controls[r - 1][1] : root;
-            auto vote = [&](int status, uint64_t digest) {
-                ImageVote votes[world]{};
-                votes[r] = {status, digest};
-                return request_vote(r, world, ctrl, votes, deadline, {}, {});
-            };
-            CHECK(!vote(0, 123), "request agreement");
-            bool ok = true;
-            if (!r) {
-                CancelCheck stop{[](const void* ctx) -> int {
-                    return static_cast<const std::atomic<bool>*>(ctx)->load();
-                }, &cancelled};
-                ok = transfer_tensors(upload[0], true, 2, src, nullptr, sizes, deadline, stop);
-            } else if (r == tower) {
-                ok = transfer_tensors(interrupt ? receiver[1] : upload[1], false, 2, nullptr, dst, sizes, deadline);
-            }
-            if (!r || r == tower) CHECK(ok != interrupt, "rank %u transfer result", r);
-            CHECK(vote(ok ? 0 : KIMI_BATCH_ERR_VISION_TRANSFER, 0) ==
-                  (interrupt ? KIMI_BATCH_ERR_VISION_TRANSFER : 0), "rank %u request status", r);
+            auto* ctrl = r ? &controls[r-1][1] : root;
+            ImageVote votes[world]{};
+            votes[r] = {0, 123};
+            CHECK(!request_vote(r, world, ctrl, votes, deadline, {}, {}), "rank %u next command", r);
         });
         for (auto& peer : peers) peer.join();
-        if (relay.joinable()) relay.join();
-        if (interrupt) {
-            CHECK(received[0] && received[sizes[0]] && !received.back(), "truncated second frame");
-        } else CHECK(received == pixels, "next request completed on all ranks");
     }
     for (auto& pair : controls) { ::close(pair[0]); ::close(pair[1]); }
 }
@@ -182,6 +208,11 @@ void test_patch_transfer() {
     CHECK(!bad.valid(4, 4096), "unbounded frame count");
     std::vector<float> input(size_t(p.rows) * 4 * 588), got(input.size());
     for (size_t j = 0; j < input.size(); ++j) input[j] = float(int(j % 199) - 99);
+    PatchImage cached{2, 2, {}};
+    CHECK(cached.set_hash(input.data(), nullptr), "derive rank-zero hash");
+    uint64_t stale[2]{cached.hash[0], cached.hash[1]};
+    input[0] += 1;
+    CHECK(!cached.set_hash(input.data(), stale), "reject stale key even on a full prefix hit");
     size_t off = 0;
     for (auto i = 0u; i < p.count; ++i) {
         auto& im = p.images[i];
@@ -396,7 +427,7 @@ int main() {
     test_tower_placement();
     test_patch_transfer();
     test_socket_recovery();
-    test_vote_deadline();
+    test_upload_setup_recovery();
 #endif
     test_text_only_noop();
     test_captured_prefill_tail();

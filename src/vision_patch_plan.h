@@ -11,6 +11,10 @@ struct PatchImage {
 
     kimi_vision::VisionGrid grid() const { return {1, gh, gw}; }
     size_t floats() const { return size_t(grid().num_patches()) * kimi_vision::VisionConfig::kPatchDim; }
+    bool set_hash(const float* data, const uint64_t* supplied) {
+        kimi_vision::image_content_hash(data, floats(), gh, gw, hash);
+        return !supplied || (hash[0] == supplied[0] && hash[1] == supplied[1]);
+    }
     bool matches(const float* data) const {
         uint64_t actual[2];
         kimi_vision::image_content_hash(data, floats(), gh, gw, actual);
@@ -23,6 +27,8 @@ struct PatchImage {
 struct PatchPlan {
     uint32_t source, rows, count, reserved;
     PatchImage images[prefix::Images::capacity];
+
+    uint64_t ticket{};
 
     bool valid(uint32_t tower, uint32_t limit) const {
         if (source != tower || !count || count > prefix::Images::capacity || reserved) return false;
@@ -47,6 +53,7 @@ struct PatchPlan {
     uint64_t digest() const {
         uint64_t d = prefix::mix64(uint64_t(source) << 32 | rows);
         d = prefix::mix64(d ^ count);
+        d = prefix::mix64(d ^ ticket);
         for (uint32_t i = 0; i < count; ++i) {
             const auto& im = images[i];
             d = prefix::mix64(d ^ (uint64_t(im.gh) << 32 | im.gw));

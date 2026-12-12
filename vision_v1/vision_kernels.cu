@@ -777,6 +777,24 @@ bool VisionEncoder::ensure_impl(std::string* err_out) {
     return true;
 }
 
+// Keep the cuBLAS handle and event. Destroying the handle here would
+// synchronize unrelated serving work. reserve() restores both buffers.
+cudaError_t VisionEncoder::trim_workspace(cudaStream_t stream) {
+    if (!impl_) return cudaSuccess;
+    if (impl_->ws_ptr) {
+        const auto rc = cudaFreeAsync(impl_->ws_ptr, stream);
+        if (rc != cudaSuccess) return rc;
+        impl_->ws_ptr = nullptr;
+        impl_->ws_cap = 0;
+    }
+    if (impl_->gemm_workspace) {
+        const auto rc = cudaFreeAsync(impl_->gemm_workspace, stream);
+        if (rc != cudaSuccess) return rc;
+        impl_->gemm_workspace = nullptr;
+    }
+    return cudaSuccess;
+}
+
 void VisionEncoder::release_workspace() {
     delete impl_;
     impl_ = nullptr;
