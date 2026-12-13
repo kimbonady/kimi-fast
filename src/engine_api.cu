@@ -2213,14 +2213,6 @@ struct EngineInit {
 #if KIMI_B18_ALTO || KIMI_B18_FINCH
             local_d.sam_ready |= kimi::b18::vote;
 #endif
-#ifdef KIMI_HAS_PREFILL_V7
-            // The archive owns the selected implementation. Keep separate disk
-            // keys until the full output comparison has passed on TP6.
-            if (eng->turbo && eng->use_prefill_v7) {
-                const auto fp8 = eng->turbo_prefill_fp8() ? kimi_v7::moe_prefill_v7_fp8_schedule() : 0u;
-                local_d.sam_ready |= kimi::startup_prefill_trials(fp8, KIMI_P18_ROUTER != 0);
-            }
-#endif
             local_d.temp_bits             = temp_bits;
             local_d.seed_lo               = uint32_t(eng->sampling_seed & 0xFFFFFFFFull);
             local_d.seed_hi               = uint32_t(eng->sampling_seed >> 32);
@@ -2327,6 +2319,14 @@ struct EngineInit {
             local_d.opt_flags = fixed_opt_flags | (eng->opt_batch_spec ? (1u << 21) : 0u) |
                                 (nvme_dir_set ? (1u << 26) : 0u) | (kimi::kBatchSamDraft ? (1u << 10) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
+#ifdef KIMI_HAS_PREFILL_V7
+            // The archive owns the selected implementation. Keep separate disk
+            // keys until the full output comparison has passed on TP6.
+            if (eng->turbo && eng->use_prefill_v7) {
+                const auto fp8 = eng->turbo_prefill_fp8() ? kimi_v7::moe_prefill_v7_fp8_schedule() : 0u;
+                kimi::startup_prefill_trials(local_d, fp8, KIMI_P18_ROUTER != 0);
+            }
+#endif
             local_d.kda_slab_slots        = kda_slots_cfg;
             // Bit 27: the acquire fence is the one-byte AND vote (agree_acquire_fence), so ranks with the older
             // status-broadcast fence refuse to start together. Control protocol only: the NVMe fingerprint keeps

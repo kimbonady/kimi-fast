@@ -1702,11 +1702,15 @@ static void test_switch_bits() {
 static void test_prefill_trials() {
     auto base = turbo_build_digest(false);
     base.sam_ready |= (15u << 20u) | (3u << 16u) | (3u << 24u) | (2u << 26u);
-    std::set<uint32_t> tags;
-    for (unsigned mode = 0; mode < 4; ++mode) for (bool router : {false,true}) {
+    base.pf_v7_chunk_m = 4096;
+    std::set<uint64_t> tags, keys;
+    for (unsigned mode = 0; mode < 8; ++mode) for (bool router : {false,true}) {
         auto boot = base;
-        boot.sam_ready |= kimi::startup_prefill_trials(mode, router);
-        CHECK(tags.insert(boot.sam_ready).second, "two Turbo prefill choices share an identifier");
+        kimi::startup_prefill_trials(boot, mode, router);
+        CHECK((boot.pf_v7_chunk_m & ~kimi::kStartupFp8Pair) == 4096, "chunk size changed");
+        CHECK(tags.insert((uint64_t(boot.pf_v7_chunk_m) << 32) | boot.sam_ready).second, "wire collision");
+        auto key = kimi::startup_digest_fingerprint_input(boot, default_cache_key());
+        CHECK(keys.insert((uint64_t(key.pf_v7_chunk_m) << 32) | key.sam_ready).second, "disk collision");
         const bool stock = !mode && !router;
         CHECK(kimi::startup_records_match(boot, base) == stock, "prefill trial wire mismatch");
         CHECK(same_fingerprint_input(boot, base) == stock, "prefill trial reused stock cache");
@@ -1735,20 +1739,22 @@ static void test_combined_trials() {
                                   kimi::startup_glint(1, false)};
     constexpr uint32_t occupied = 1u | (15u << 1u) | (1u << 6u) | (255u << 8u) |
                                   (3u << 16u) | (15u << 20u) | (3u << 24u) | (3u << 26u);
-    std::set<uint32_t> tags;
-    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 4; ++fp8)
+    std::set<uint64_t> tags;
+    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 8; ++fp8)
         for (bool router : {false,true}) for (bool slab : {false,true}) {
-            const uint32_t tag = g | kimi::s18::vote(s) | kimi::startup_prefill_trials(fp8, router) |
-                                 (slab ? kimi::slab18::vote : 0u);
-            CHECK(!(tag & occupied), "trial overlaps a pre-existing sam_ready bit");
-            CHECK(tags.insert(tag).second, "two trial configurations alias");
             auto d = default_build_digest();
-            d.sam_ready = occupied | tag;
+            d.sam_ready = g | kimi::s18::vote(s) | (slab ? kimi::slab18::vote : 0u);
+            d.pf_v7_chunk_m = 256;
+            kimi::startup_prefill_trials(d, fp8, router);
+            const uint32_t tag = d.sam_ready;
+            CHECK(!(tag & occupied), "trial overlaps a pre-existing sam_ready bit");
+            CHECK(tags.insert((uint64_t(d.pf_v7_chunk_m) << 32) | tag).second, "two trial configurations alias");
+            d.sam_ready |= occupied;
             const auto key = kimi::startup_digest_fingerprint_input(d, default_cache_key());
             CHECK((key.sam_ready & ~occupied & ~kimi::kGlintMask) == (tag & ~kimi::kGlintMask),
                   "disk key lost a prefill, SLAB or shared K2 vote");
         }
-    CHECK(tags.size() == 256, "incomplete trial matrix");
+    CHECK(tags.size() == 512, "incomplete trial matrix");
 }
 
 static void test_glint_digest() {

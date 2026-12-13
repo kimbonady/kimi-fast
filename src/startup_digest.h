@@ -140,8 +140,12 @@ static_assert(KIMI_P18_ROUTER == 0 || KIMI_P18_ROUTER == 1);
 #if KIMI_P18_ROUTER && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
 #error "Turbo partial replication requires the prefix vote and page accounting"
 #endif
-constexpr uint32_t startup_prefill_trials(uint32_t fp8, bool router) {
-    return (fp8 << 18u) | (uint32_t(router) << 29u);
+// sam_ready has no free bits. Encode paired loads in the digest copy of the
+// chunk size (256..4096), leaving the engine's actual chunk size unchanged.
+constexpr uint32_t kStartupFp8Pair = 1u << 31u;
+constexpr void startup_prefill_trials(StartupDigest& d, uint32_t fp8, bool router) {
+    d.sam_ready |= ((fp8 & 3u) << 18u) | (uint32_t(router) << 29u);
+    if (fp8 & 4u) d.pf_v7_chunk_m |= kStartupFp8Pair;
 }
 
 // config_flags bits.

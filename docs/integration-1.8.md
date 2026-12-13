@@ -1,7 +1,10 @@
 # Offline 1.8 integration
 
-This branch builds on the frozen RC170Q source tree `f81ab98e`. It has no production
-qualification. Release 1.7 and the raw pack remain independent. [Weightless GLP](glp.md)
+The local branch `stack/v180-next` starts at the published v1.7.0 tag
+(`39ad29e`). It carries forward the changes from the RC170Q code tree
+`f81ab98e` to `a2409a7`. The v1.7.0 documentation and original pack are
+preserved. These 1.8 experiments still need hardware qualification.
+[Weightless GLP](glp.md)
 is opt-in at startup for both standard and Turbo. No direction file ships in this branch.
 The separate B18 experiments are compile-time options, all off by default.
 
@@ -105,7 +108,7 @@ and after. Hardware performance and parity on this port are unverified.
 
 The branch `stack/v180-trials` adds [shared K2](s18-shared.md), [two-wave SLAB](slab18.md),
 GLINT and [Turbo prefill](p18.md) on top of a02787e. All four are off by default.
-The host digest test enumerates 256 wire combinations, including unavailable
+On `stack/v180-next` the host digest test enumerates 512 wire combinations, including unavailable
 GLINT and the switches for both prefill and decode. The combined build is a
 link and compatibility test. It has no performance or numerical qualification.
 Benchmark individual branches with bracketed controls before combining any gains.
