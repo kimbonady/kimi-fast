@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "b18_batch.h"
 #include "wide_copy_step.h"
 #include "batch_plan_digest.h"
 #include "../sched_v7/page_restore.h"
@@ -7,6 +8,7 @@
 #include "engine_ctrl.h"
 #include "../include/kimi_prefill_dynk.cuh"
 #include "short_routed.cuh"
+#include "b18_policy.h"
 #include "longctx_collectives.cuh"
 #if KIMI_BATCH_DRAFT_TRIM
 #include "../dspark_tree/batch_draft_trim.h"
@@ -22,6 +24,9 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#if KIMI_B18_SLOTS
+#include "batch_draft_groups.h"
+#endif
 
 // Compile-time A/B of the decode graph cache policy: make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 restores one
 // shared LRU of 3 entries (4 below a 2M-token pool) for C1 captures and 4 for batched captures.
@@ -4333,6 +4338,7 @@ struct C1ShardedPass {
 #endif
             }
 
+            if (e.glp) e.glp->apply(l, prefix_ptr, M, e.d_state, st);
             if (e.has_dspark_loaded()) {
                 uint32_t layer_1b = l + 1u;
                 for (uint32_t ti = 0u; ti < 5u; ti++) {
@@ -5135,12 +5141,18 @@ struct BatchStep {
     KimiFastStatus build_draft_groups(const DSparkBatchSeqReq* reqs, const uint32_t* ids, uint32_t count) {
         for (uint32_t begin = 0; begin < count;) {
             const bool projected = engine.batch_seqs[ids[begin]].projected_taps;
+#if KIMI_B18_SLOTS
+            const uint32_t end = kimi::b18::draft_end(reqs, begin, count, [&](uint32_t i) {
+                return engine.batch_seqs[ids[i]].projected_taps == projected;
+            });
+#else
             uint32_t end = begin, rows = 0;
             while (end < count && end - begin < DSPARK_MULTI_MAX_SLOTS &&
                    rows + reqs[end].draft_len <= DSPARK_MAX_TREE_NODES &&
                    engine.batch_seqs[ids[end]].projected_taps == projected) {
                 rows += reqs[end++].draft_len;
             }
+#endif
             if (end == begin) return KIMI_FAST_ERR_INVALID_ARG;
             auto build = projected ? dspark_tree_build_batched_projected_1pass : dspark_tree_build_batched_1pass;
             auto status = build(engine.dspark_ctx, reqs + begin, end - begin, engine.dspark_cfg.use_confidence,
@@ -5304,6 +5316,17 @@ struct BatchStep {
             // Tree nodes share the log buffer. Only accepted roots need slab space.
             if (btot_lim > n_dec) {
                 uint32_t k_alloc[DSPARK_MULTI_KV_SLOTS] = {};
+#if KIMI_B18_POLICY
+                bool use_policy = n_dec >= 2 && n_dec == n_active;
+                for (uint32_t e = 0; use_policy && e < n_dec; ++e)
+                    use_policy = engine.batch_seqs[candidates[e].seq_id].temp == 0.0f;
+                if (use_policy) {
+                    static_assert(DSPARK_MULTI_KV_SLOTS == 16 && DSPARK_MAX_TREE_NODES == 16);
+                    static_assert(KIMI_MAX_DECODE_M == 16 && KimiEngine::batch_spec_max_rows >= 48);
+                    for (uint32_t e = 0; e < n_dec; ++e)
+                        k_alloc[e] = std::min(candidates[e].max_rows, b18::proposals(n_dec));
+                } else
+#endif
                 if (wide_spec) {
                     // Round-robin fill to each stream's cap (C=16 measured 85.17 tok/s at B=48).
                     for (uint32_t e = 0u; e < n_dec; e++) k_alloc[e] = 1u;
@@ -5380,6 +5403,14 @@ struct BatchStep {
                         m.dspark_pending_n = 0u;
                         clamp_tree_rows(batch_trees[q], req_rows[q]);
                         fuse_copy_draft(q, sid, req_rows[q], dreqs[q].anchor_pos, shared);
+#if KIMI_B18_POLICY
+                    }
+                    if (use_policy)
+                        b18::waterfill(n_dec, num_spec_reqs, req_sids, batch_trees, seq_sam_mask,
+                                       sched_v7_current_epoch(engine.sched));
+                    for (uint32_t q = 0u; q < num_spec_reqs; q++) {
+                        const uint32_t sid = req_sids[q];
+#endif
                         if (batch_trees[q].num_nodes >= 2u) {
                             seq_tree_idx[sid]     = int32_t(q);
                             inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;
@@ -5499,6 +5530,10 @@ struct BatchStep {
         // so det_plan_sync, different from its peers': fail closed before choosing whether to run the plan digest.
         if (sched_v7_fault_status(engine.sched) != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_fault");
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
+#if KIMI_B18_POLICY
+        // Every rank checks the final row counts, token IDs and ancestry.
+        det_plan_sync = det_plan_sync || (n_dec >= 2u && n_pf == 0u);
+#endif
 
         // Serving drafts and copies stop at page boundaries. A decoder starting a
         // new page must agree on its reservation (or refusal) before launch.
@@ -6861,12 +6896,18 @@ struct BatchStep {
         const auto t0 = clk::now();
         for (uint32_t begin = 0; begin < count;) {
             const bool projected = engine.batch_seqs[sids[begin]].projected_taps;
+#if KIMI_B18_SLOTS
+            const uint32_t end = kimi::b18::draft_end(od, begin, count, [&](uint32_t i) {
+                return engine.batch_seqs[sids[i]].projected_taps == projected;
+            });
+#else
             uint32_t end = begin, rows = 0;
             while (end < count && end - begin < DSPARK_MULTI_MAX_SLOTS &&
                    rows + od[end].draft_len <= DSPARK_MAX_TREE_NODES &&
                    engine.batch_seqs[sids[end]].projected_taps == projected) {
                 rows += od[end++].draft_len;
             }
+#endif
             if (end == begin) return KIMI_BATCH_OK;  // nothing logged for this step
             auto build = projected ? dspark_tree_build_batched_projected_1pass : dspark_tree_build_batched_1pass;
             const KimiFastStatus status = build(engine.dspark_ctx, od + begin, end - begin,
@@ -6913,6 +6954,16 @@ struct BatchStep::Recorder {
     // Only the final piece of a split reduction precedes up_proj.
     decode_l2::Range ms_piece(uint32_t end) const {
         return lookahead && end == B_grid ? lookahead->ms : decode_l2::Range{};
+    }
+#endif
+
+#if KIMI_B18_ALTO || KIMI_B18_FINCH
+    b18::Shape b18_shape() const {
+        return {S_grid, B_grid, in_graph, d_bs != nullptr, step.has_tree_spec,
+                step.all_sample_greedy, step.n_pf != 0u || step.n_pf_writes != 0u, timing != nullptr,
+                st && !engine.turbo && !engine.cms_bf16 && !engine.weights_v7_repacked &&
+                engine.tp6_sharded_moe_dense && engine.rdma_enabled && !engine.comm_mem.loopback_mode &&
+                engine.cfg.world_size == 6u};
     }
 #endif
 
@@ -7535,6 +7586,13 @@ struct BatchStep::Recorder {
         const bool wide_decode_forms = step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0);
 #if KIMI_L2_PF_WIDE
         lookahead = wide_decode_forms && !step.n_pf ? engine.moe_lookahead(l, B_grid) : nullptr;
+#if KIMI_B18_ALTO
+        // Both c_ms and c_up must see the same next-layer plan and cursor storage.
+        if (lookahead && L.shared_gate_k2 && b18_shape().alto()) {
+            const auto& alt = engine.attn_windows[1][l + 1u];
+            if (alt.ms.ptr && alt.up.ptr) lookahead = &alt;
+        }
+#endif
 #endif
         const bool shared_overlap = wide_decode_forms && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
             engine.cfg.world_size == 6u && engine.comm_mem.loopback_mode == 0u &&
@@ -7874,6 +7932,7 @@ struct BatchStep::Recorder {
         } else {
             if (!record_moe_dispatch(L, l) || !record_moe_experts(L, l, prefix_ptr)) return false;
         }
+        if (engine.glp) engine.glp->apply(l, prefix_ptr, B_grid, d_bs, st);
         if (step.capture_taps) {
             uint32_t layer_1b = l + 1u;
             for (uint32_t ti = 0u; ti < DSPARK_NUM_TAPS; ti++) {
@@ -7977,6 +8036,9 @@ struct BatchStep::Recorder {
     }
 
     bool record() {
+#if KIMI_B18_FINCH
+        b18::Scope b18_scope(b18_shape().finch() ? b18::Tag{st,d_bs,B_grid} : b18::Tag{});
+#endif
         build_batch_seq_page_tables_kernel<<<S_grid, 256, 0, st>>>(
             ba.d_step_meta, ba.d_sched_pt_ptrs,
             ba.d_batch_lpt, ba.d_batch_owned, ba.d_batch_gpages,

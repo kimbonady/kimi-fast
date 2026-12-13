@@ -49,6 +49,8 @@
 #endif
 #include "mla_local_mirror.h"
 #include "startup_digest.h"
+#include "slab18.h"
+#include "s18_shared.h"
 #include "edv_special.h"
 #include "decode_pipeline_layout.h"
 #include "../prefill_v7/moe_down_plan.h"
@@ -1697,6 +1699,101 @@ static void test_switch_bits() {
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }
 
+static void test_prefill_trials() {
+    auto base = turbo_build_digest(false);
+    base.sam_ready |= (15u << 20u) | (3u << 16u) | (3u << 24u) | (2u << 26u);
+    std::set<uint32_t> tags;
+    for (unsigned mode = 0; mode < 4; ++mode) for (bool router : {false,true}) {
+        auto boot = base;
+        boot.sam_ready |= kimi::startup_prefill_trials(mode, router);
+        CHECK(tags.insert(boot.sam_ready).second, "two Turbo prefill choices share an identifier");
+        const bool stock = !mode && !router;
+        CHECK(kimi::startup_records_match(boot, base) == stock, "prefill trial wire mismatch");
+        CHECK(same_fingerprint_input(boot, base) == stock, "prefill trial reused stock cache");
+    }
+}
+
+static void test_glp_startup_modes() {
+    for (auto reference : {default_build_digest(), turbo_build_digest(false)}) {
+        for (unsigned policy = 0; policy < 2; ++policy) {
+            if (policy) reference.sched_policy_version += SCHED_V7_POLICY_FILE_REVISION_STEP;
+            CHECK(reference.magic == kimi::startup_glp_magic(false, false), "legacy wire magic changed");
+            auto glp = reference, capture = reference;
+            glp.magic = kimi::startup_glp_magic(true, false);
+            capture.magic = kimi::startup_glp_magic(false, true);
+            CHECK(!kimi::startup_records_match(glp, reference) && !kimi::startup_records_match(capture, reference)
+                  && !kimi::startup_records_match(glp, capture), "GLP mode mismatch passed startup");
+            CHECK(kimi::startup_policy_record_follows(glp) == bool(policy), "GLP changed policy exchange");
+            CHECK(same_fingerprint_input(reference, glp), "disk separation must use the GLP directory and namespace");
+        }
+    }
+}
+
+// Exercise the full wire product, even schedules that currently select disjoint graphs.
+static void test_combined_trials() {
+    constexpr uint32_t glint[] = {0u, kimi::startup_glint(1, true), kimi::startup_glint(2, true),
+                                  kimi::startup_glint(1, false)};
+    constexpr uint32_t occupied = 1u | (15u << 1u) | (1u << 6u) | (255u << 8u) |
+                                  (3u << 16u) | (15u << 20u) | (3u << 24u) | (3u << 26u);
+    std::set<uint32_t> tags;
+    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 4; ++fp8)
+        for (bool router : {false,true}) for (bool slab : {false,true}) {
+            const uint32_t tag = g | kimi::s18::vote(s) | kimi::startup_prefill_trials(fp8, router) |
+                                 (slab ? kimi::slab18::vote : 0u);
+            CHECK(!(tag & occupied), "trial overlaps a pre-existing sam_ready bit");
+            CHECK(tags.insert(tag).second, "two trial configurations alias");
+            auto d = default_build_digest();
+            d.sam_ready = occupied | tag;
+            const auto key = kimi::startup_digest_fingerprint_input(d, default_cache_key());
+            CHECK((key.sam_ready & ~occupied & ~kimi::kGlintMask) == (tag & ~kimi::kGlintMask),
+                  "disk key lost a prefill, SLAB or shared K2 vote");
+        }
+    CHECK(tags.size() == 256, "incomplete trial matrix");
+}
+
+static void test_glint_digest() {
+    static_assert(kimi::startup_glint(1, true) == (1u << 5u));
+    static_assert(kimi::startup_glint(2, true) == (1u << 28u));
+    static_assert(kimi::startup_glint(1, false) == kimi::startup_glint(2, false));
+    static_assert((kimi::kGlintMask & (1u << 7u)) == 0u);
+    static_assert((kimi::kGlintMask & ((3u << 16u) | kimi::kStartupShortPrefill | (3u << 26u))) == 0u);
+    for (auto reference : {default_build_digest(), turbo_build_digest(false)}) {
+        // Both batch votes, short prefill and ALTO2 must coexist with GLINT.
+        reference.sam_ready |= (1u << 7u) | (3u << 16u) | kimi::kStartupShortPrefill | (2u << 26u);
+        for (unsigned arm : {1u, 2u}) {
+            auto ready = reference, disabled = reference, other = reference;
+            ready.sam_ready |= kimi::startup_glint(arm, true);
+            disabled.sam_ready |= kimi::startup_glint(arm, false);
+            other.sam_ready |= kimi::startup_glint(3u - arm, true);
+            CHECK(!kimi::startup_records_match(ready, disabled), "GLINT readiness hidden by B18 ALTO");
+            CHECK(!kimi::startup_records_match(ready, other), "different GLINT arms passed startup");
+            CHECK(!kimi::startup_records_match(reference, disabled), "GLINT build mismatch passed startup");
+#if KIMI_AST_GLINT
+            CHECK(same_fingerprint_input(reference, ready) && same_fingerprint_input(reference, disabled),
+                  "GLINT gather changed NVMe key");
+            auto shared = ready;
+            shared.sam_ready ^= (1u << 7u);
+            CHECK(!kimi::startup_records_match(shared, ready), "GLINT shadowed the S18 shared vote");
+            ready.sam_ready ^= (1u << 17u);
+            CHECK(!same_fingerprint_input(reference, ready), "GLINT dropped the batch FINCH disk bit");
+#if !KIMI_B18_ALTO
+            disabled.sam_ready ^= (1u << 16u);
+            CHECK(!same_fingerprint_input(reference, disabled), "GLINT dropped the ALTO vote");
+#endif
+#endif
+        }
+    }
+}
+
+static void test_short_prefill_digest() {
+    for (const auto& reference : {default_build_digest(), turbo_build_digest(false)}) {
+        auto experimental = reference;
+        experimental.sam_ready |= kimi::kStartupShortPrefill;
+        CHECK(!kimi::startup_records_match(reference, experimental), "short prefill skew passed startup");
+        CHECK(!same_fingerprint_input(reference, experimental), "short prefill shared an NVMe key");
+    }
+}
+
 static void test_copy_model_digest() {
     // Change one policy input at a time. Rank agreement must fail, while the
     // historical NVMe fingerprint and the low mode/bypass bits stay identical.
@@ -1741,6 +1838,11 @@ int main() {
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();
+    test_prefill_trials();
+    test_glp_startup_modes();
+    test_glint_digest();
+    test_combined_trials();
+    test_short_prefill_digest();
     test_copy_model_digest();
     test_fingerprint_pinned();
     test_turbo_prefill_dynk();

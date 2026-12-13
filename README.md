@@ -1,5 +1,9 @@
 # kimi-fast ⚡
 
+> **Offline 1.8 integration branch.** See the [experiment matrix](docs/integration-1.8.md)
+> and [optional Weightless GLP](docs/glp.md). Both GLP and the batch experiments default
+> to off. The published figures below predate these experiments.
+
 **Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks.
 One stream reaches 38.2 tok/s in default mode and 46.3 tok/s with `--turbo`
 on the 30-prompt quick benchmark.**

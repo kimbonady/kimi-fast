@@ -1,6 +1,13 @@
 use crate::tokenizer::IncrementalTokenize;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug)]
+pub struct Glp {
+    pub file: String,
+    pub base: String,
+    pub alpha: Option<f32>,
+}
+
 /// Command-line configuration for `kimi-serve`.
 #[derive(Clone, Debug)]
 pub struct Args {
@@ -23,6 +30,7 @@ pub struct Args {
     /// Opt-in LOSSY W4A8 / W6A8 dense decode weights (`--turbo`; the mix is the library's compile-time
     /// KIMI_TURBO_PROFILE); every rank must use the same value.
     pub enable_turbo: bool,
+    pub glp: Option<Glp>,
     pub kv_admission_cap: bool,
     pub incremental_tokenize: IncrementalTokenize,
     pub nvme_cache_dir: Option<PathBuf>,
@@ -77,6 +85,7 @@ impl Args {
         let mut enable_ec_mxfp8 = false;
         let mut enable_l2_prefetch = true;
         let mut enable_turbo = false;
+        let (mut glp_path, mut glp_base, mut glp_alpha) = (None, None, None);
         let mut kv_admission_cap = false;
         let mut incremental_tokenize = IncrementalTokenize::Off;
         let mut nvme_cache_dir: Option<PathBuf> = None;
@@ -153,6 +162,17 @@ impl Args {
                     };
                 }
                 "--turbo" => enable_turbo = true,
+                "--glp" | "--glp-base" | "--glp-alpha" => {
+                    let slot = match arg {
+                        "--glp" => &mut glp_path,
+                        "--glp-base" => &mut glp_base,
+                        _ => &mut glp_alpha,
+                    };
+                    let value = next(&mut i, arg)?;
+                    if value.is_empty() || value.starts_with("--") || slot.replace(value).is_some() {
+                        return Err(format!("missing or duplicate {arg}"));
+                    }
+                }
                 "--kv-admission-cap" => kv_admission_cap = true,
                 "--nvme-cache-dir" => nvme_cache_dir = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--policy-file" => policy_file = Some(PathBuf::from(next(&mut i, arg)?)),
@@ -171,6 +191,17 @@ impl Args {
             i += 1;
         }
 
+        let glp = match (glp_path, glp_base, glp_alpha) {
+            (None, None, None) => None,
+            (Some(file), Some(base), a) => {
+                let alpha = a.map(|v| {
+                    v.parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| format!("invalid --glp-alpha: {v}"))
+                }).transpose()?;
+                Some(Glp { file, base, alpha })
+            }
+            _ => return Err("GLP requires --glp and --glp-base together".into()),
+        };
         let model = model.ok_or_else(|| format!("--model <dir> is required\n\n{}", usage()))?;
         let model_id = model_id.unwrap_or_else(|| {
             model
@@ -208,6 +239,7 @@ impl Args {
             enable_ec_mxfp8,
             enable_l2_prefetch,
             enable_turbo,
+            glp,
             kv_admission_cap,
             incremental_tokenize,
             nvme_cache_dir,
@@ -251,6 +283,9 @@ fn usage() -> String {
         "  --no-l2-prefetch          Disable RDMA-wait L2 prefetch\n",
         "  --kv-admission-cap        Guarantee KV capacity through each admitted output budget (all ranks)\n",
         "  --incremental-tokenize <off|on|check>  Cache chat message text and IDs (default: off; check compares the full prompt)\n",
+        "  --glp <file>              Experimental GLP projection, fixed at boot, supports --turbo\n",
+        "  --glp-base <org/name[@revision]>  Required acknowledgement of vector metadata\n",
+        "  --glp-alpha <float>       Override GLP alpha before file scales (0 for identity)\n",
         "  --turbo                   Opt-in LOSSY W4A8/W6A8 dense decode weights (library build profile;\n",
         "                            MXFP4/MXFP6 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
@@ -304,6 +339,29 @@ mod tests {
         assert_eq!(args.step_trace, Some(PathBuf::from("/tmp/run.ktrace")));
         raw.push("--policy-file".into());
         assert!(Args::parse_from(&raw).is_err());
+    }
+
+    #[test]
+    fn glp_is_explicit_and_unambiguous() {
+        let parse = |s: &str| {
+            let args = format!("--model /tmp/test {s}");
+            Args::parse_from(&args.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        };
+        assert!(parse("").unwrap().glp.is_none());
+        let valid = "--glp /vector --glp-base org/name@rev";
+        assert_eq!(parse(valid).unwrap().glp.unwrap().alpha, None);
+        assert_eq!(parse(&format!("{valid} --glp-alpha 0")).unwrap().glp.unwrap().alpha, Some(0.));
+        for err in ["--glp /v", "--glp-base a/b", "--glp-alpha 1"] {
+            assert!(parse(err).is_err());
+        }
+        for args in [format!("{valid} --turbo"), format!("--turbo {valid}")] {
+            let combined = parse(&args).unwrap();
+            assert!(combined.enable_turbo);
+            assert_eq!(combined.glp.unwrap().base, "org/name@rev");
+        }
+        for err in ["--glp /v", "--glp-alpha NaN", "--glp-alpha -1", "--glp-alpha inf"] {
+            assert!(parse(&format!("{valid} {err}")).is_err());
+        }
     }
 
     #[test]

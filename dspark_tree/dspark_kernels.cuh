@@ -433,18 +433,18 @@ struct DSparkBatchGqaDesc {
     uint32_t _pad[3];
 };
 
-static constexpr uint32_t DSPARK_BATCH_MAX_TAPS = 64u;
+static constexpr uint32_t DSPARK_BATCH_MAX_TAPS = DSPARK_BATCH_TAP_LIMIT;
 
 struct DSparkBatchMeta {
     DSparkBatchTapRow  tap_rows[DSPARK_BATCH_MAX_TAPS];
-    DSparkBatchGqaDesc gqa_descs[DSPARK_MULTI_MAX_SLOTS];
+    DSparkBatchGqaDesc gqa_descs[DSPARK_BATCH_LAUNCH_SLOTS];
     uint32_t           row_to_req[DSPARK_MAX_TREE_NODES];
     uint32_t           blk_toks[DSPARK_MAX_TREE_NODES];
     uint32_t           blk_pos[DSPARK_MAX_TREE_NODES];
-    GpuTreeBuildParams tree_params[DSPARK_MULTI_MAX_SLOTS];
-    uint32_t           total_tap_rows;  // Dynamic active tap count for CUDA Graph replay (0..16)
+    GpuTreeBuildParams tree_params[DSPARK_BATCH_LAUNCH_SLOTS];
+    uint32_t           total_tap_rows;  // Dynamic active tap count for CUDA Graph replay (0..64)
     uint32_t           total_blk_rows;  // Active block rows (1..16)
-    uint32_t           num_reqs;        // Active requests (1..8)
+    uint32_t           num_reqs;        // Active requests (1..DSPARK_BATCH_LAUNCH_SLOTS)
     uint32_t           _pad;
 };
 using BatchDSparkGraphState = DSparkBatchMeta;

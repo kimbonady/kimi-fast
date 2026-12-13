@@ -261,6 +261,7 @@ bool launch_moe_prefill_v7(
 
 // KIMI_TURBO_PREFILL_FP8 as this library was compiled (0 = no lossy FC1 compiled in).
 uint32_t moe_prefill_v7_turbo_fp8_variant();
+uint32_t moe_prefill_v7_fp8_schedule();
 
 #if KIMI_PREFILL_GROUP_PARALLEL
 enum MoeV7GroupForm : uint32_t {

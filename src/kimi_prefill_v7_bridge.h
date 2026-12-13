@@ -14,6 +14,7 @@
 #include <algorithm>
 
 #include "prefill_down_owner.h"
+#include "kimi_glp_runtime.h"
 #include "packed_prefill.h"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_vision_inject.h"
@@ -485,6 +486,8 @@ typedef KimiFastStatus (*ShardedMlaPrefillFn)(
     cudaStream_t stream);
 
 struct PrefillV7RunArgs {
+    const kimi_glp::Runtime* glp = nullptr;
+    kimi_glp::Capture* capture = nullptr;
     const kimi::LoadedLayer*     layers          = nullptr;
     uint32_t                     num_layers      = KIMI_NUM_LAYERS;
     const __nv_bfloat16*         embed_table     = nullptr;

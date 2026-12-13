@@ -6936,6 +6936,33 @@ struct T15Fold {
     uint64_t hash_r0[T15_NM] = {};
 };
 
+#if KIMI_P18_FP8
+// Compare all FP32 output words and both pairs of fallback flags. The two
+// schedules run with separate scratch on the same input and use the same Down.
+static bool t15_p18(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, const std::vector<float>& pf) {
+    const auto flags = t10_d2h(c.d_trace, 4u);
+    MoeAbCall ref{};
+    ref.x = c.d_lat;
+    ref.ids = c.d_tids;
+    ref.gates = c.d_tg;
+    ref.blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
+    ref.compact = L.moe_layout == kimi::MoeLayout::Compact;
+    ref.out = c.d_of2;
+    ref.M = M;
+    ref.ext = c.d_ext;
+    ref.ext_rows = T15_EXT_ROWS;
+    ref.prewht = ref.postwht = 1;
+    ref.sign_trace = c.d_trace;
+    ref.turbo_fp8 = c.variant;
+    CHECK_CUDA(cudaMemsetAsync(ref.out, 0xa5, pf.size()*sizeof(float), c.stream));
+    CHECK_CUDA(cudaMemsetAsync(c.d_trace, 0xa5, 4u*sizeof(uint32_t), c.stream));
+    if (!p18_reference::moe_ab_api().run(ref, c.stream)) return false;
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    return flags == t10_d2h(c.d_trace, 4u) &&
+           std::memcmp(pf.data(), t10_d2h(ref.out, pf.size()).data(), pf.size()*sizeof(float)) == 0;
+}
+#endif
+
 static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold& fold, bool& repro_ok) {
     bool ok = kimi_v7::launch_moe_v7_verify_signs(static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), c.d_meta, true, true,
                                                   c.stream, L.moe_layout);
@@ -6958,6 +6985,12 @@ static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold
         CHECK_CUDA(cudaStreamSynchronize(c.stream));
         const std::vector<float> pf = t10_d2h(c.d_of, n), pf2 = t10_d2h(c.d_of2, n);
         repro_ok &= std::memcmp(pf.data(), pf2.data(), n * 4) == 0;
+#if KIMI_P18_FP8
+        if (!t15_p18(c, L, M, pf)) {
+            fprintf(stderr, "  FP8 stock comparison failed on shard %u M=%u\n", r, M);
+            return false;
+        }
+#endif
         fold.rel_partial[mi][r] = compare_f32(pe.data(), pf.data(), n).rel_l2;
         std::vector<float>& ff = fold.f[mi];
         if (r == 0u) ff.assign(n, 0.0f);
@@ -7070,7 +7103,18 @@ static bool test_turbo_fp8_moe_v7(const std::string& model_dir, const std::vecto
         printf("  FP8 launch on a library without it rejected: %s\n", rejected ? "yes" : "NO");
         ok &= rejected;
     }
+#if KIMI_P18_FP8
+    if (!c.variant || layers.empty() || kimi_v7::moe_prefill_v7_fp8_schedule() != KIMI_P18_FP8 ||
+        !p18_reference::moe_ab_api().alloc()) {
+        c.free();
+        return false;
+    }
+    printf("  P18 schedule %u vs stock FP8, all six shards and all sizes\n", unsigned(KIMI_P18_FP8));
+#endif
     for (size_t i = 0; i < layers.size(); i++) ok &= t15_layer(c, model_dir, layers[i], h, i == 0u);
+#if KIMI_P18_FP8
+    p18_reference::moe_ab_api().free();
+#endif
     c.free();
     printf("  [15] verdict: %s (errors and timings are information only)\n", ok ? "PASS" : "FAIL");
     return ok;

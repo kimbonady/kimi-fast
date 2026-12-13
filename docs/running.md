@@ -18,6 +18,8 @@ walk through that. Everything after is reference.
 13. [Network fabric](#13-network-fabric)
 14. [System settings](#14-system-settings)
 
+The [experimental GLP lab](glp.md) describes the optional activation projection and offline tests.
+
 For what the modes do under the hood, see [internals.md](internals.md). To run the benchmarks, match the reference
 environment in sections 12 to 14 and use the commands in [section 5](#5-check-and-benchmark).
 

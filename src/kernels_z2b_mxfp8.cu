@@ -25,6 +25,7 @@
 #if KIMI_AST_JET
 #include <type_traits>
 #include "ast_jet_scope.h"
+#include "b18_batch.h"
 #endif
 
 namespace kimi {
@@ -1016,6 +1017,9 @@ bool z2b_view_ok(const Z2bView& w) {
 #include "ast_jet.cuh"
 #if KIMI_AST_WEFT
 #include "ast_weft_live.cuh"
+#if KIMI_B18_FINCH
+#include "b18_finch.cuh"
+#endif
 #endif
 #endif
 
@@ -1074,6 +1078,17 @@ bool launch_z2b_mxfp8_gemv_multi(
             return false;
         }
     }
+#if KIMI_B18_FINCH
+    if (!force && b18::current().matches(stream,d_state,explicit_m) && !z2b_mis(xs,3u)) {
+        Z2bSegPack pack{};
+        if (b18_finch_pack(pack,segs,num_segs,K)) {
+            const dim3 grid(pack.row0[num_segs] / 8u);
+            const auto fn = K == 7168 ? b18_finch_gemv<7168> :
+                            K == 3584 ? b18_finch_gemv<3584> : b18_finch_gemv<2048>;
+            return launch_pdl(grid,dim3(128u),0u,stream,fn,xq,xs,pack,d_state,explicit_m) == cudaSuccess;
+        }
+    }
+#endif
 #if KIMI_AST_JET
     if(ast_jet_match(segs,num_segs,K,d_state,explicit_m,stream,force)) {
 #if KIMI_AST_WEFT

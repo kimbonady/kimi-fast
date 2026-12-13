@@ -353,6 +353,8 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
     if (ckpts) set_prefill_kda_ckpts(*this, ckpts, pargs, stream_main, num_tokens);
 #endif
     pargs.layers              = layers.data();
+    pargs.glp                 = glp.get();
+    pargs.capture             = glp_capture;
     pargs.num_layers          = num_layers;
     pargs.embed_table         = static_cast<const __nv_bfloat16*>(embed_buf.ptr);
 #if KIMI_VISION
@@ -844,6 +846,7 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
             }
         }
 
+        if (glp) glp->apply(l, prefix_ptr, M, nullptr, st);
         if (has_dspark_loaded()) {
             uint32_t layer_1b = l + 1u;
             for (uint32_t ti = 0; ti < 5u; ti++) {
@@ -1924,6 +1927,7 @@ struct ShardedPrefillStep {
 
         kimi_prefill_v7::PrefillV7RunArgs pargs{};
         pargs.layers              = engine.layers.data();
+        pargs.glp                 = engine.glp.get();
         pargs.num_layers          = engine.num_layers;
         pargs.embed_table         = static_cast<const __nv_bfloat16*>(engine.embed_buf.ptr);
 #if KIMI_VISION
@@ -2408,6 +2412,7 @@ struct ShardedPrefillStep {
                 }
             }
 
+            if (engine.glp) engine.glp->apply(l, prefix_ptr, M, nullptr, st);
             if (capture_dspark && engine.has_dspark_loaded()) {
                 uint32_t layer_1b = l + 1u;
                 for (uint32_t ti = 0u; ti < 5u; ti++) {

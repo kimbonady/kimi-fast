@@ -190,6 +190,13 @@ build/ref_attnres_router.o build/ref_extra_dspark.o: build/ref_%.o: ../src/kerne
 	$(NVCC) $(NVCCFLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 endif
 
+# Test 15 compares the selected FP8 schedule against a separate stock copy.
+ifneq ($(filter-out -DKIMI_P18_FP8=0,$(filter -DKIMI_P18_FP8 -DKIMI_P18_FP8=%,$(EXTRA_CXXFLAGS))),)
+MOE_AB_OBJS += build/p18_reference.o
+build/p18_reference.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS_AB) $(filter-out -DKIMI_P18_FP8 -DKIMI_P18_FP8=%,$(EXTRA_CXXFLAGS)) -DKIMI_MOE_AB_NS=p18_reference -DKIMI_P18_FP8=0 -c $< -o $@
+endif
+
 # Test 16 (KIMI_TURBO_PREFILL_DYNK) also dispatches the v5 routed MoE: link its reference object only in such builds.
 ifneq ($(filter-out -DKIMI_TURBO_PREFILL_DYNK=0,$(filter -DKIMI_TURBO_PREFILL_DYNK -DKIMI_TURBO_PREFILL_DYNK=%,$(EXTRA_CXXFLAGS))),)
 REF_CU_OBJS += build/ref_v5_moe.o

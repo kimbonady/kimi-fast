@@ -50,8 +50,21 @@ extern "C" {
 #define DSPARK_TOPK_PER_PARENT  8u
 #define DSPARK_RMS_EPS          1e-5f
 #define DSPARK_ROPE_THETA       10000.0f
-#define DSPARK_MULTI_MAX_SLOTS         8u   // Maximum requests in one draft launch
-#define DSPARK_MULTI_KV_SLOTS          16u  // Two groups of eight requests share the same KV budget
+#define DSPARK_MULTI_MAX_SLOTS         8u   // Base KV slots and threshold for the wide scheduler
+#define DSPARK_MULTI_KV_SLOTS          16u  // Resident slots sharing the same KV budget
+// Only the launch width changes. Keep KV sizing, admission and verify policy independent.
+#ifndef KIMI_B18_SLOTS
+#define KIMI_B18_SLOTS 0
+#endif
+#if KIMI_B18_SLOTS != 0 && KIMI_B18_SLOTS != 1
+#error "KIMI_B18_SLOTS must be 0 or 1"
+#endif
+#if KIMI_B18_SLOTS
+#define DSPARK_BATCH_LAUNCH_SLOTS DSPARK_MULTI_KV_SLOTS
+#else
+#define DSPARK_BATCH_LAUNCH_SLOTS DSPARK_MULTI_MAX_SLOTS
+#endif
+#define DSPARK_BATCH_TAP_LIMIT 64u
 #define DSPARK_MULTI_MAX_TAPS_PER_SLOT 8u   // Max pending accepted taps per slot (B_seq <= 8)
 
 // ============================================================================
@@ -681,7 +694,7 @@ void dspark_tree_reset_slot(
     uint32_t slot_id,
     uint32_t kv_min_pos);
 
-// Batched 1-Pass DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
+// Batched 1-Pass DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..DSPARK_BATCH_LAUNCH_SLOTS)
 // in ONE M_blk = sum(reqs[q].draft_len) <= 16 pass! Writes out_trees[0..num_reqs-1].
 KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkTreeCtx* ctx,

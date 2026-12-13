@@ -79,6 +79,23 @@ int kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t cap,
     return kimi_fast_init(cfg, out);
 }
 
+typedef struct { uint32_t size, turbo, cap; } InitOpts;
+typedef struct { uint32_t size, flags; float alpha; uint32_t reserved; const char *path, *base; } GlpOpts;
+static int check_glp(const InitOpts* o, const GlpOpts* g, uint32_t turbo) {
+    return o && g && o->size == sizeof(*o) && g->size == sizeof(*g) &&
+           o->turbo == turbo && o->cap == 1 && g->flags == 1 && !g->reserved &&
+           g->alpha == 0.375f && !strcmp(g->path, "/vector") && !strcmp(g->base, "org/name@rev");
+}
+int kimi_fast_init_glp_turbo(const KimiFastConfig* cfg, const InitOpts* o, const GlpOpts* g,
+                             const uint32_t* ids, uint32_t count, void** out) {
+    if (!check_glp(o, g, 1)) return -21;
+    return kimi_fast_init_edv_special(cfg, o->cap, ids, count, out);
+}
+int kimi_fast_init_v3(const KimiFastConfig* cfg, const InitOpts* o, const GlpOpts* g, void** out) {
+    if (!check_glp(o, g, 0)) return -22;
+    return kimi_fast_init(cfg, out);
+}
+
 int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
                             uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
     (void)seq_id;
@@ -208,6 +225,24 @@ fn guarded_turbo_init_receives_tokenizer_ids_on_every_rank() {
         };
         let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
         FastEngine::open_with_options(lib, &params, true, true).unwrap();
+        for turbo in [false, true] {
+            for good in [true, false] {
+                let glp = kimi_serve::cli::Glp {
+                    file: "/vector".into(), base: "org/name@rev".into(),
+                    alpha: Some(if good { 0.375 } else { 0.25 }),
+                };
+                let result = FastEngine::open_with_glp(
+                    KimiFastLib::load(Some(&lib_path)).unwrap(), &params, turbo, true,
+                    kimi_serve::tokenizer::IncrementalTokenize::Off, Some(&glp),
+                );
+                if good {
+                    assert_eq!(result.unwrap().1.is_some(), turbo);
+                } else {
+                    let err = result.err().expect("bad GLP must reach the requested native initializer");
+                    assert!(err.contains(if turbo { "status -21" } else { "status -22" }), "{err}");
+                }
+            }
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

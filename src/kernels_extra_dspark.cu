@@ -7,6 +7,7 @@
 //   5. Device-side Tree-KDA / Conv1d / Paged FP8 KV Leaf Commit (zero host sync!)
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
+#include "slab18.h"
 
 namespace kimi {
 
@@ -77,6 +78,9 @@ void kimi_situ_quant_kernel(
 }
 
 // 3. Fused Routed RMSNorm (3584) + MXFP8 act_quant for up_proj
+#if KIMI_B18_SLAB
+template<bool Split>
+#endif
 __global__ __launch_bounds__(256, 4)
 void kimi_routed_norm_quant_kernel(
     const float* __restrict__ x_in,
@@ -100,7 +104,11 @@ void kimi_routed_norm_quant_kernel(
 #pragma unroll
     for (int i = 0; i < 14; i++) {
         uint32_t col = i * 256u + tid;
-        float v = x_in[uint64_t(row) * KIMI_ROUTED_HIDDEN + col];
+        uint64_t idx = uint64_t(row) * KIMI_ROUTED_HIDDEN + col;
+#if KIMI_B18_SLAB
+        if constexpr (Split) idx = slab18::index(explicit_m, row, col);
+#endif
+        float v = x_in[idx];
         vals[i] = v;
         sq = fmaf(v, v, sq);
     }
@@ -314,9 +322,22 @@ void launch_routed_norm_quant(const float* x_in, const __nv_bfloat16* norm_w,
                               uint8_t* out_q, uint8_t* out_s,
                               const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream, kimi_routed_norm_quant_kernel,
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream,
+#if KIMI_B18_SLAB
+                        kimi_routed_norm_quant_kernel<false>,
+#else
+                        kimi_routed_norm_quant_kernel,
+#endif
                         x_in, norm_w, out_q, out_s, d_state, explicit_m);
 }
+
+#if KIMI_B18_SLAB
+void slab18_norm(const float* x, const __nv_bfloat16* norm, uint8_t* q, uint8_t* sc,
+                 const KimiStepState* state, uint32_t rows, cudaStream_t st) {
+    latch_launch_error(launch_pdl_if(rows <= KIMI_MAX_DECODE_M, dim3(rows), dim3(256u), 0u, st,
+                                    kimi_routed_norm_quant_kernel<true>, x, norm, q, sc, state, rows));
+}
+#endif
 
 void launch_dspark_markov_shortlist(const uint32_t* shortlist_ids, const float* shortlist_base,
                                     const __nv_bfloat16* markov_w1, const __nv_bfloat16* markov_w2,

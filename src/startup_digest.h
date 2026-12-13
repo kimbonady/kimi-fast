@@ -33,6 +33,19 @@ namespace kimi {
 constexpr uint32_t kStartupDigestLayerWords = 3u;  // per-layer bitmaps, 96 bits >= KIMI_NUM_LAYERS (93)
 constexpr uint32_t kStartupDigestPriorBins  = 5u;  // DSPARK_IRLS_NUM_BINS warm-prior intercepts
 
+// The experimental concurrent short-prefill route can change FP arithmetic.
+// Keep this bit in the on-disk fingerprint as well as the boot vote.
+constexpr uint32_t kStartupShortPrefill = 1u << 25u;  // sam_ready
+
+// GLINT changes the live gather schedule. Use only sam_ready bits 5 and 28.
+// Zero means stock. A disabled arm issues no gather and advertises both bits.
+constexpr uint32_t kGlintArm1 = 1u << 5u;
+constexpr uint32_t kGlintArm2 = 1u << 28u;
+constexpr uint32_t kGlintMask = kGlintArm1 | kGlintArm2;
+constexpr uint32_t startup_glint(unsigned arm, bool ready) {
+    return ready ? (arm == 1u ? kGlintArm1 : kGlintArm2) : kGlintMask;
+}
+
 struct StartupDigest {
     uint64_t magic;
     uint32_t world_size;
@@ -116,6 +129,19 @@ constexpr uint32_t kStartupBindingReclaim = 1u << 3u;
 constexpr uint32_t kStartupCopyStopLimit = 1u << 3;  // stop-aware proposal wire format, including legacy width
 inline uint32_t startup_copy_policy_bits(uint32_t cap, const spec_boost::WideCopyModel& model = spec_boost::wide_model) {
     return ((1u + cap / 32u) << 1u) | kStartupCopyStopLimit | (model.digest() << 4u);
+}
+
+// Turbo prefill experiments are off unless explicitly requested. Unlike
+// device scheduling hints, keep these variants out of the stock NVMe cache.
+#ifndef KIMI_P18_ROUTER
+#define KIMI_P18_ROUTER 0
+#endif
+static_assert(KIMI_P18_ROUTER == 0 || KIMI_P18_ROUTER == 1);
+#if KIMI_P18_ROUTER && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
+#error "Turbo partial replication requires the prefix vote and page accounting"
+#endif
+constexpr uint32_t startup_prefill_trials(uint32_t fp8, bool router) {
+    return (fp8 << 18u) | (uint32_t(router) << 29u);
 }
 
 // config_flags bits.
@@ -474,6 +500,11 @@ static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383139ull;  // "KI
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 static constexpr uint64_t KIMI_SHORT_PRIOR_DIGEST_MAGIC = 0x4B494D4953503031ull;  // "KIMISP01"
 
+// Only GLP serving adds the 64-byte record. A capture engine has no steering vector.
+constexpr uint64_t startup_glp_magic(bool serving, bool collector) {
+    return KIMI_V8_DIGEST_MAGIC ^ (serving ? (1ull << 63) : collector ? (1ull << 62) : 0ull);
+}
+
 // spec_beam_passes: the one-pass default (pass-2 band fixed to [0, 1000]) keeps its historical value 1. Every other
 // combination stores the pass count in bits 0..7, the pass-2 root band [LO, HI] permille in bits 8..17 and 18..27
 // (both endpoints always, 0..1000 fits 10 bits) and bit 28, so each legal combination has its own value.
@@ -534,6 +565,9 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     if ((d.config_flags & kStartupConfigTurboPrefillDynK) != 0u) {
         fp.use_prefill_v7 |= 1u << kStartupFingerprintTurboPrefillDynkBit;
     }
+#if KIMI_AST_GLINT
+    fp.sam_ready &= ~kGlintMask;  // Only short MLA input schedule
+#endif
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
 #if KIMI_AST_WEFT
     // Keep WEFT in the live comparison, drop only its layout tag in the disk key.
@@ -549,6 +583,9 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     // Order of independent memory operations. Keep the live tag,
     // the same numeric prefix key, and all unrelated bits.
     fp.sam_ready &= ~(255u << 8u);
+#endif
+#if KIMI_B18_ALTO
+    fp.sam_ready &= ~(1u << 16u); // batch ALTO changes only prefetch. Retain FINCH bit 17 during trials.
 #endif
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;
@@ -694,6 +731,7 @@ inline uint32_t startup_record_print_diff(FILE* out, const char* prefix, const v
 //   5. depth-2 sibling policy    decision-policy bit 13 (KIMI_TREE_D2_SIBLING)
 //   6. deep chain limits         decision-policy bit 14 (KIMI_TREE_DEEP_CHAIN)
 //   7. KIMIPL01 policy record    the policy-file revision of sched_policy_version (KIMI_POLICY_FILE, v1.7.0)
+//   8. GLP stack and content     GLP magic only, two SHA-256 values (64 bytes total)
 // With --turbo and KIMI_POLICY_FILE both, the turbo control record (3) comes before the policy record (7); each is
 // parsed whole by its own exchange, and neither's presence depends on the other's contents.
 inline bool startup_policy_record_follows(const StartupDigest& d) {

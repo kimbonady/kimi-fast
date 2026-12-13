@@ -88,7 +88,7 @@ fn run() -> Result<(), String> {
 
     let lib = KimiFastLib::load(args.lib.as_deref())?;
     let world_size = args.world_size();
-    let (engine, tokenizer) = FastEngine::open_for_serving(
+    let (engine, tokenizer) = FastEngine::open_with_glp(
         lib,
         &InitParams {
             rank: args.rank,
@@ -107,6 +107,7 @@ fn run() -> Result<(), String> {
         args.enable_turbo,
         args.kv_admission_cap,
         args.incremental_tokenize,
+        args.glp.as_ref(),
     )?;
 
     if args.rank > 0 {

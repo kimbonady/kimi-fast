@@ -190,6 +190,33 @@ typedef struct KimiFastInitOptions {
     uint32_t kv_admission_cap;  // 1 = guarantee serving KV budgets at acquire, default 0
 } KimiFastInitOptions;
 
+// Experimental GLP. Borrowed strings live through init. Bit 0 overrides file alpha.
+typedef struct KimiFastGlpOptions {
+    uint32_t struct_size, flags;
+    float alpha;
+    uint32_t reserved;
+    const char* path;
+    const char* base_ack;  // file-declared organization/name, optionally @revision
+} KimiFastGlpOptions;
+
+KimiFastStatus kimi_fast_init_v3(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
+                                 const KimiFastGlpOptions* glp, KimiFastHandle** out_handle);
+
+// GLP + turbo. Pass the same sorted tokenizer IDs as kimi_fast_init_edv_special
+// when that symbol is present, otherwise pass nullptr and zero.
+KimiFastStatus kimi_fast_init_glp_turbo(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
+                                        const KimiFastGlpOptions* glp, const uint32_t* ids,
+                                        uint32_t count, KimiFastHandle** out_handle);
+
+// Dedicated lab handles only. Every rank initializes a collector, followers
+// enter kimi_fast_run_follower. Rank zero submits one complete cold prompt
+// per call and receives [KIMI_NUM_LAYERS, KIMI_HIDDEN] raw BF16 words.
+// No HTTP admission, decode, prefix lookup, publication or GLP projection.
+KimiFastStatus kimi_fast_init_collector(const KimiFastConfig* cfg, KimiFastHandle** out_handle,
+                                       uint64_t manifests[KIMI_TP_RANKS]);
+KimiFastStatus kimi_fast_capture_last(KimiFastHandle* h, const uint32_t* tokens, uint32_t n,
+                                       uint16_t* out_bf16, uint64_t out_elements);
+
 // kimi_fast_init plus explicit options. kimi_fast_init(cfg, out) behaves exactly like
 // kimi_fast_init_v2(cfg, &{sizeof, 0}, out); it never reads anything beyond the KimiFastConfig fields.
 // Callers that need --turbo must resolve this symbol and fail when it is missing (older library).

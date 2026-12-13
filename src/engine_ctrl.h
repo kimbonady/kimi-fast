@@ -10,6 +10,7 @@ enum CtrlOp : uint32_t {
     CTRL_PREFILL            = 1u,
     CTRL_VERIFY             = 2u,
     CTRL_COMMIT             = 3u,
+    CTRL_GLP_CAPTURE        = 13u,
     CTRL_SHUTDOWN           = 4u,
     CTRL_SET_SAMPLING       = 5u,
     CTRL_BATCH_ACQUIRE      = 6u,

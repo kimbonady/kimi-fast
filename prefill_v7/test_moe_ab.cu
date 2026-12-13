@@ -50,7 +50,7 @@ bool ab_run(const MoeAbCall& c, cudaStream_t stream) {
     if (c.q14 && c.pass_ok) cb.pack_postwht = &ab_on_pack;
     return launch_moe_prefill_v7(c.x, c.ids, c.gates, c.blobs, c.out, c.M, g_sc, stream, c.ext, c.ext_rows, &cb,
                                  c.prewht, c.postwht, static_cast<const MoeV7SignMeta*>(c.cached_meta),
-                                 c.compact ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full, c.sign_trace);
+                                 c.compact ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full, c.sign_trace, c.turbo_fp8);
 }
 
 }  // namespace
