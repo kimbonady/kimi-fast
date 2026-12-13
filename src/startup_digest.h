@@ -140,6 +140,14 @@ static_assert(KIMI_P18_ROUTER == 0 || KIMI_P18_ROUTER == 1);
 #if KIMI_P18_ROUTER && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
 #error "Turbo partial replication requires the prefix vote and page accounting"
 #endif
+#ifndef KIMI_P18_SHARED
+#define KIMI_P18_SHARED 0
+#endif
+static_assert(KIMI_P18_SHARED == 0 || KIMI_P18_SHARED == 1);
+#if KIMI_P18_SHARED && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE || KIMI_PREFILL_DOWN_OWNER_ROWS)
+#error "Turbo partial shared K2 requires the page-rounded prefix layout without owner-Down"
+#endif
+constexpr uint32_t kStartupSharedPrefix = 1u << 20u;  // digest copy of pf_v7_chunk_m only
 // sam_ready has no free bits. Encode paired loads in the digest copy of the
 // chunk size (256..4096), leaving the engine's actual chunk size unchanged.
 constexpr uint32_t kStartupFp8Pair = 1u << 31u;

@@ -145,7 +145,7 @@ struct PrefillReplicaSet {
     mutable uint64_t down_chunks = 0;
     KimiFastStatus report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync = cudaSuccess) const;
 #endif
-    bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
+    bool                shared = false;  // at least one layer, validated per layer by sh_rep()
     bool                router = false;  // at least one layer, validated per layer by rt_rep()
     uint32_t            ranks  = 0u;
     kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data

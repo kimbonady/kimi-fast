@@ -1717,6 +1717,30 @@ static void test_prefill_trials() {
     }
 }
 
+static void test_p18_shared_digest() {
+    auto base = turbo_build_digest(false);
+    base.pf_v7_chunk_m = 4096;
+    for (unsigned mode = 0; mode < 8; ++mode) for (bool router : {false,true}) {
+        auto stock = base;
+        kimi::startup_prefill_trials(stock, mode, router);
+        auto trial = stock;
+        trial.pf_v7_chunk_m |= kimi::kStartupSharedPrefix;
+        CHECK(!kimi::startup_records_match(trial, stock), "shared prefix absent from boot vote");
+        CHECK(!same_fingerprint_input(trial, stock), "shared prefix reused stock cache");
+        CHECK((trial.pf_v7_chunk_m & ~kimi::kStartupSharedPrefix) == stock.pf_v7_chunk_m,
+              "shared prefix altered the underlying geometry");
+    }
+    // Disk salt applied after the vote. Check the no-replica fallback, every
+    // partial shared prefix and every router prefix on the full shared tier.
+    std::set<uint32_t> salts;
+    uint8_t geometry[KIMI_NUM_LAYERS]{};
+    for (unsigned i = 0; i <= 2u * (KIMI_NUM_LAYERS - 1u); ++i) {
+        if (i > 0) geometry[1u + (i-1u) % (KIMI_NUM_LAYERS-1u)] = i < KIMI_NUM_LAYERS ? 1u : 3u;
+        CHECK(salts.insert(nvme_cache_crc32c(geometry, sizeof(geometry), 0x50313853u)).second,
+              "replica checkpoint salt collision");
+    }
+}
+
 static void test_glp_startup_modes() {
     for (auto reference : {default_build_digest(), turbo_build_digest(false)}) {
         for (unsigned policy = 0; policy < 2; ++policy) {
@@ -1846,6 +1870,7 @@ int main() {
     test_horizon_collision();
     test_dspark_prior();
     test_prefill_trials();
+    test_p18_shared_digest();
     test_glp_startup_modes();
     test_glint_digest();
     test_combined_trials();

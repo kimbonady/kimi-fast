@@ -2346,6 +2346,9 @@ struct EngineInit {
             if (eng->turbo && eng->use_prefill_v7) {
                 const auto fp8 = eng->turbo_prefill_fp8() ? kimi_v7::moe_prefill_v7_fp8_schedule() : 0u;
                 kimi::startup_prefill_trials(local_d, fp8, KIMI_P18_ROUTER != 0);
+#if KIMI_P18_SHARED
+                local_d.pf_v7_chunk_m |= kimi::kStartupSharedPrefix;
+#endif
             }
 #endif
             local_d.kda_slab_slots        = kda_slots_cfg;
@@ -2705,6 +2708,42 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+#if KIMI_P18_SHARED && defined(KIMI_HAS_PREFILL_V7)
+#ifndef KIMI_P18_SHARED_CAP
+#define KIMI_P18_SHARED_CAP KIMI_NUM_LAYERS
+#endif
+    static_assert(KIMI_P18_SHARED_CAP >= 0 && KIMI_P18_SHARED_CAP <= KIMI_NUM_LAYERS);
+    // Last tier only. Keep the agreed order of MoE indices. Truncating a copy
+    // limits both the gather and the pointer bindings to complete TP6 layers.
+    KimiFastStatus build_partial_shared(const kimi_prefill_v7::PrefillReplicaLayout& plan,
+                                        uint32_t rk, uint64_t& payload, uint32_t& elected) {
+        auto partial = plan;
+        partial.router_prefix = 0u;
+        // Keep both temporary CUDA gather buffers outside the retained budget
+        // as well as respecting the original future allocations and 2 GiB floor.
+        constexpr uint64_t blob = kimi_prefill_v7::REP_SH_BLOB_BYTES;
+        constexpr uint64_t page = KIMI_HUGEPAGE_ALIGN;
+        const auto rounded = [](uint64_t n) { return (n + page - 1u) & ~(page - 1u); };
+        const uint64_t stage = rounded(blob) + rounded(rk * blob);
+        partial.max_retained = plan.max_retained > stage ? plan.max_retained - stage : 0u;
+        uint8_t local[KIMI_NUM_LAYERS]{}, agreed[KIMI_NUM_LAYERS]{};
+        const uint32_t limit = std::min(plan.count, uint32_t(KIMI_P18_SHARED_CAP));
+        for (uint32_t n = 1u; n <= limit; ++n) {
+            partial.count = n;
+            local[n-1u] = partial.fits_retained(partial.peer_bytes(rk, false));
+        }
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local, agreed, sizeof(local)))
+            return KIMI_FAST_ERR_RDMA;
+        elected = 0u;
+        while (elected < limit && agreed[elected]) ++elected;
+        partial.count = elected;
+        payload = partial.peer_bytes(rk, false);
+        if (!elected) return KIMI_FAST_OK;
+        return kimi_prefill_v7::build_prefill_replicas(eng->comm, &eng->comm_mem, eng->layers.data(),
+                                                       partial, false, eng->stream_main, eng->pf_replicas);
+    }
+#endif
+
     // 4a. Prefill-only replicated shared K2 + router shards, after the digest proved identical builds. Tier 0
     //     replicates shared K2 and the router, tier 1 shared K2 only. A tier is used only when every rank has
     //     the RAM for it (lockstep AND); otherwise all ranks keep the zero-RAM shared direct-row schedule.
@@ -2765,6 +2804,9 @@ struct EngineInit {
         // Bit 0 keeps the existing query result. Bit 1 requires unanimous support.
         const bool allow_prefix = !eng->turbo || KIMI_P18_ROUTER;
         if (fits[2] && allow_prefix) fits[2] |= 2u;
+#if KIMI_P18_SHARED
+        if (fits[2] && eng->turbo) fits[2] |= 4u;
+#endif
 #endif
         for (int t = 0; t < 2; t++) {
 #if KIMI_AST_PAGE_VOTE
@@ -2774,6 +2816,10 @@ struct EngineInit {
                        avail >= need[t] + vote_lazy + margin) ? 1u : 0u;
 #endif
         }
+#if KIMI_P18_SHARED
+        // An optional qualification cap can only reduce the feasible set.
+        if (eng->turbo && layout.count > uint32_t(KIMI_P18_SHARED_CAP)) fits[0] = fits[1] = 0u;
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
         layout.down = true;
         layout.weights_v7 = eng->weights_v7_repacked;
@@ -2841,6 +2887,32 @@ struct EngineInit {
                 return rc;
             }
         }
+#if KIMI_P18_SHARED
+        if (all_fit[2] & 4u) {
+            uint32_t elected = all_fit[1] ? layout.count : 0u;
+            if (!all_fit[1] && !eng->pf_replicas.shared) {
+                const auto rc = build_partial_shared(layout, rk, need[1], elected);
+                if (rc != KIMI_FAST_OK && rc != KIMI_FAST_ERR_OOM) {
+                    delete eng;
+                    return rc;
+                }
+            }
+            uint32_t actual = 0u;
+            for (uint32_t i = 0; i < layout.count; ++i) {
+                const auto& R = eng->pf_replicas.layers[layout.indices[i]];
+                uint32_t complete = 0u;
+                for (uint32_t r = 0; r < rk; ++r) complete += R.shared_k2[r] != nullptr;
+                actual += complete == rk;
+            }
+            std::fprintf(stderr, "[p18-shared r%u] full=%u elected=%u count=%u actual=%u limit=%llu alloc=%llu\n",
+                         unsigned(cfg->rank), unsigned(all_fit[1]), elected, layout.count, actual,
+                         (unsigned long long)layout.max_retained, (unsigned long long)eng->pf_replicas.buf.alloc_bytes);
+            if (cfg->rank == 0u && actual && actual < layout.count)
+                std::fprintf(stderr, "[kimi_fast r0] partial prefill replicas: shared_k2_layers=%u/%u router=0 "
+                             "(+%.2f GiB/rank; MemAvailable %.2f GiB)\n", actual, layout.count,
+                             double(need[1]) / double(1ull << 30), double(avail) / double(1ull << 30));
+        }
+#endif
         eng->ram_plan.set(Charge::replicas, eng->pf_replicas.buf.alloc_bytes);
 #if KIMI_AST_ROUTER_PREFIX
         if (allow_prefix) {
@@ -2865,6 +2937,9 @@ struct EngineInit {
 #endif
         if (cfg->rank == 0u) {
 #if KIMI_AST_ROUTER_PREFIX
+#if KIMI_P18_SHARED
+            if (eng->pf_replicas.shared && !all_fit[1]) return KIMI_FAST_OK;  // partial tier logged above
+#endif
             if (eng->pf_replicas.router && layout.router_prefix<layout.count) {
                 std::fprintf(stderr,"[kimi_fast r0] partial prefill replicas: shared_k2=1 router_layers=%u/%u "
                     "(+%.2f GiB/rank; MemAvailable %.2f GiB; fit all/shared=%u/%u)\n",
@@ -2906,6 +2981,18 @@ struct EngineInit {
             fp ^= uint64_t(nvme_cache_crc32c(
                 cfg->pack_path, std::strlen(cfg->pack_path),
                 cfg->rank ^ (eng->sharded_kv ? 0x9E37u : 0u)));
+#if KIMI_P18_SHARED && defined(KIMI_HAS_PREFILL_V7)
+            // Startup agreed the feature before the memory vote. Isolate disk
+            // checkpoints by the actual bound layers too, including OOM fallback.
+            if (local_d.pf_v7_chunk_m & kimi::kStartupSharedPrefix) {
+                uint8_t geometry[KIMI_NUM_LAYERS]{};
+                for (uint32_t l = 0; l < KIMI_NUM_LAYERS; ++l) {
+                    const auto& R = eng->pf_replicas.layers[l];
+                    geometry[l] = (R.shared_k2[0] ? 1u : 0u) | (R.router_w[0] ? 2u : 0u);
+                }
+                fp ^= uint64_t(nvme_cache_crc32c(geometry, sizeof(geometry), 0x50313853u));
+            }
+#endif
             eng->nvme_env_fingerprint = fp;
             NvmeCacheConfig ncfg{};
             std::string glp_dir;
