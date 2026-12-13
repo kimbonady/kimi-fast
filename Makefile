@@ -549,6 +549,8 @@ src/kernels_kda_mla.o: src/ast_tide.cuh
 src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: src/tm18.h
 src/engine_api.o: src/tm18_check.h
+src/engine_batch.o src/engine_api.o src/engine_decode.o: src/tl18.h
+src/engine_batch.o: src/tl18.cuh src/tl18_check.cuh include/kimi_turbo_w6a8.cuh
 src/engine_batch.o: src/batch_plan_digest.h
 src/engine_batch.o src/engine_api.o: src/b18_policy.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
@@ -772,6 +774,14 @@ test-host-tm18: bench/test_tm18_host.cpp src/tm18.h src/tm18_check.h src/startup
 		./build/test_tm18_host_$$mode; \
 	done
 test-host: test-host-tm18
+
+.PHONY: test-host-tl18
+test-host-tl18: bench/test_tl18_host.cpp src/tl18.h src/tl18.cuh src/startup_digest.h | build
+	@set -e; for mode in 0 1; do \
+		$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_TL18=$$mode $< -o build/test_tl18_host_$$mode; \
+		./build/test_tl18_host_$$mode; \
+	done
+test-host: test-host-tl18
 
 .PHONY: test-host-s18
 test-host-s18: bench/test_s18_shared.cpp src/s18_shared.h src/startup_digest.h | build

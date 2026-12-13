@@ -1,5 +1,12 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "tl18.h"
+#if KIMI_TL18
+#if !KIMI_REMOTE_KV_CACHE || KIMI_MLA_RANK_PARTIAL_LSE || KIMI_MOE_DOWN_PIPELINED || KIMI_L2_PF_WIDE_CHECK
+#error "TL18 requires the stock C1 remote-KV path"
+#endif
+#include "kimi_turbo_w6a8.cuh"
+#endif
 #include "b18_batch.h"
 #include "l18_finch.h"
 #if KIMI_L18_FINCH
@@ -75,6 +82,13 @@ static_assert(KIMI_BATCH_OVERDRAFT_LOG == 0 || (KIMI_BATCH_OVERDRAFT_LOG == 1 &&
 #endif
 
 namespace kimi {
+
+#if KIMI_TL18
+#include "tl18.cuh"
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+#include "tl18_check.cuh"
+#endif
+#endif
 
 #if KIMI_SPEC_STEP_LOG > 0
 extern uint64_t g_spec_step_log_steps;  // engine_api.cu
@@ -4020,22 +4034,37 @@ struct C1ShardedPass {
             mla_in[n_in++] = {L.w_g,   L.s_g,   e.qkvg_out,    2048u};
             if (L.w_idx_wk) mla_in[n_in++] = {L.w_idx_wk, L.s_idx_wk, e.dsa_k_out, 128u};
             if (L.w_idx_w)  mla_in[n_in++] = {L.w_idx_w,  L.s_idx_w,  e.dsa_w_out, 32u};
-#if KIMI_MOE_DOWN_PIPELINED
-            if (!e.mla_input(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st, in_graph)) return KIMI_FAST_ERR_CUDA;
-#else
-            launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in, n_in, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-#endif
-#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
-            e.check_attn_projection(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st);
-#endif
-            launch_rms_norm_quant(e.mla_qa_out, L.q_norm, nullptr, e.mla_qr_fp8, e.mla_qr_sc, 1536u, e.d_state, M, st);
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     e.mla_qb_out, 3072u},
                 {L.w_idx_wq, L.s_idx_wq, e.dsa_q_out,  4096u},
             };
-            launch_mxfp8_gemv_multi(e.mla_qr_fp8, e.mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-            stages.cut(ProfileAcc::B_MLA_DENSE);
-            launch_mla_absorb_q(e.mla_qb_out, L.kv_b_bf16, e.mla_q_nope, e.mla_q_rope, e.d_state, M, st, L.wuk_stride_rows);
+#if KIMI_TL18
+            tl18::Plan plan;
+            bool remote = rkv_on;
+#if KIMI_MLA_LOCAL_MIRROR
+            remote = remote && !mirror_on;
+#endif
+            const bool split = plan.prepare(e, L, M, st, in_graph, with_head && !short_suffix,
+                                            remote, mla_in, n_in, q_segs);
+            if (split) {
+                if (!plan.early(e, L, M, mla_in, st)) return KIMI_FAST_ERR_CUDA;
+                stages.cut(ProfileAcc::B_MLA_DENSE);
+            } else
+#endif
+            {
+#if KIMI_MOE_DOWN_PIPELINED
+                if (!e.mla_input(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st, in_graph)) return KIMI_FAST_ERR_CUDA;
+#else
+                launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in, n_in, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+#endif
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+                e.check_attn_projection(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st);
+#endif
+                launch_rms_norm_quant(e.mla_qa_out, L.q_norm, nullptr, e.mla_qr_fp8, e.mla_qr_sc, 1536u, e.d_state, M, st);
+                launch_mxfp8_gemv_multi(e.mla_qr_fp8, e.mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+                stages.cut(ProfileAcc::B_MLA_DENSE);
+                launch_mla_absorb_q(e.mla_qb_out, L.kv_b_bf16, e.mla_q_nope, e.mla_q_rope, e.d_state, M, st, L.wuk_stride_rows);
+            }
 
             KimiFastStatus rc = ctx_v6_mla_stage_kv(&pool, e.mla_kva_out, L.kv_norm, M, st);
             if (rc != KIMI_FAST_OK) return rc;
@@ -4074,6 +4103,10 @@ struct C1ShardedPass {
                 ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st);
             if (rc != KIMI_FAST_OK) return rc;
 
+#if KIMI_TL18
+            // Fork at the last local DSA operation. Build the communication branch first.
+            if (split && cudaEventRecord(e.ev_split, st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+#endif
 #if KIMI_LONGCTX_CTRL_SLIM
             gather_dsa_keys(d_dd);
 #else
@@ -4121,6 +4154,14 @@ struct C1ShardedPass {
 #endif
 #if KIMI_UU_OVERLAP_PROBE
             uu_probe_copy(ba, kv_rank, mla_idx, M, st);
+#endif
+#if KIMI_TL18
+            if (split) {
+                if (!plan.late(e, L, M, st)) return KIMI_FAST_ERR_CUDA;
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+                if (!tl18::check(e, L, M, st, mla_in, q_segs)) return KIMI_FAST_ERR_CUDA;
+#endif
+            }
 #endif
             rc = e.attend_c1_selected_mla(mla_base, page_stride, mla_idx, M, st);
             if (rc != KIMI_FAST_OK) return rc;
@@ -4831,6 +4872,9 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     if (rc != KIMI_FAST_OK) return abort_step(*eng, rc);
 #endif
     rc = pass.launch();
+#if KIMI_TL18 && KIMI_C1_SHORT_UNFUSED_CHECK
+    if (eng->turbo && !eng->short_check_report(false, rc == KIMI_FAST_OK)) return abort_step(*eng, KIMI_FAST_ERR_CUDA);
+#endif
 #if KIMI_C1_RESIDUAL_FUSED_CHECK
     if (rc == KIMI_FAST_OK) rc = eng->residual_check_report(false);
 #endif

@@ -10,6 +10,7 @@ static_assert(8ull * KIMI_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
 #endif
 #include "short_routed.cuh"
 #include "slab18.h"
+#include "tl18.h"
 #if KIMI_L2_PF_WIDE
 #include "decode_l2_weights.cuh"
 #endif
@@ -173,6 +174,12 @@ bool KimiEngine::short_check_report(bool release, bool launched) {
     }
 #endif
     vote.compared = vote.ok && local[0] > short_last_bytes;
+#if KIMI_TL18
+    if (turbo && vote.ok && local[1] != 0u) {
+        std::fprintf(stderr, "[tl18-check] rank=%u bytes=%llu mismatches=%llu\n", cfg.rank, local[0], local[1]);
+        vote.ok = 0;
+    }
+#endif
     auto* bytes = reinterpret_cast<uint8_t*>(&vote);
     if ((has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(comm, bytes, bytes, sizeof(vote))) || !vote.ok) {
         if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);

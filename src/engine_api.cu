@@ -2,6 +2,7 @@
 #include "engine_state.h"
 #include "l18_finch.h"
 #include "t18_rides.h"
+#include "tl18.h"
 #include "slab18.h"
 #include "b18_batch.h"
 #include "short_routed.cuh"
@@ -2335,6 +2336,9 @@ struct EngineInit {
 #endif
 #if KIMI_TM18
             local_d.pf_v7_chunk_m |= kimi::tm18::vote(eng->turbo != nullptr);
+#endif
+#if KIMI_TL18
+            local_d.pf_v7_chunk_m |= kimi::tl18::chunk_vote(eng->turbo != nullptr);
 #endif
 #ifdef KIMI_HAS_PREFILL_V7
             // The archive owns the selected implementation. Keep separate disk
