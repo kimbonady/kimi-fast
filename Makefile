@@ -547,6 +547,8 @@ src/kernels_turbo_w6a8.o: src/t18_rides.cuh
 src/engine_decode.o: src/t18_check.cuh src/t18_launch.cuh include/kimi_turbo_w6a8.cuh
 src/kernels_kda_mla.o: src/ast_tide.cuh
 src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
+src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: src/tm18.h
+src/engine_api.o: src/tm18_check.h
 src/engine_batch.o: src/batch_plan_digest.h
 src/engine_batch.o src/engine_api.o: src/b18_policy.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
@@ -762,6 +764,14 @@ build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/slab18.h 
 test-host-t18: bench/test_t18_host.cpp src/t18_rides.h src/t18_rides.cuh src/startup_digest.h | build
 	$(CXX) $(HOST_TEST_CXXFLAGS) -Wno-unknown-pragmas -fno-strict-aliasing -Isrc $< -o build/test_t18_host
 	./build/test_t18_host
+
+.PHONY: test-host-tm18
+test-host-tm18: bench/test_tm18_host.cpp src/tm18.h src/tm18_check.h src/startup_digest.h sched_v7/prefill_plan.h | build
+	@set -e; for mode in 0 1; do \
+		$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -D__host__= -D__device__= -DKIMI_TM18=1 -DKIMI_PREFILL_ONE_PASS_FORCE_REDO=$$mode $< -o build/test_tm18_host_$$mode; \
+		./build/test_tm18_host_$$mode; \
+	done
+test-host: test-host-tm18
 
 .PHONY: test-host-s18
 test-host-s18: bench/test_s18_shared.cpp src/s18_shared.h src/startup_digest.h | build

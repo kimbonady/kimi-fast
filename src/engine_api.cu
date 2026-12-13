@@ -28,6 +28,9 @@
 #include "vision_transport.h"
 #endif
 #include "../sched_v7/prefill_plan.h"
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+#include "tm18_check.h"
+#endif
 
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
 static_assert(int32_t(SCHED_ERR_KV_CAP) == KIMI_BATCH_ERR_KV_CAP, "acquire passes the KV-cap refusal through unchanged");
@@ -243,6 +246,9 @@ bool KimiEngine::w6_check_report(bool release) {
 #endif
 
 KimiEngine::~KimiEngine() {
+#if KIMI_TM18
+    if (turbo) tm18_stats.report(cfg.rank);
+#endif
 #if KIMI_STEP_TRACE
     trace::close(stderr, "[kimi_fast r0]");
 #endif
@@ -2326,6 +2332,9 @@ struct EngineInit {
 #endif
 #if KIMI_T18_RIDES
             if (eng->turbo) local_d.pf_v7_chunk_m |= kimi::t18::vote(KIMI_T18_RIDES);
+#endif
+#if KIMI_TM18
+            local_d.pf_v7_chunk_m |= kimi::tm18::vote(eng->turbo != nullptr);
 #endif
 #ifdef KIMI_HAS_PREFILL_V7
             // The archive owns the selected implementation. Keep separate disk
@@ -6119,11 +6128,23 @@ static_assert(SCHED_V7_PLAN_MAX_CKPTS == kimi::PrefillKdaCkpts::kMax &&
 
 // Merge limits of the one-pass plan for this pass (SchedV7C1MergeLimits), or false where no pass may merge: the
 // switch is off, the sharded prefill_v7 workspace (which fixes the attention paths) is not set up yet, the MoE
-// fallback trace is missing, --turbo (whose W4 GEMMs pick their MMA by row count), the C=1 SAM session is the
+// fallback trace is missing, --turbo outside the guarded HYBRID trial, the C=1 SAM session is the
 // engine's (a redone pass would append the prompt twice), or this run already redid a merged pass.
 bool c1_merge_limits(kimi::KimiEngine* eng, bool sh_use_v7, bool no_merge, SchedV7C1MergeLimits& lim) {
 #ifdef KIMI_HAS_PREFILL_V7
-    if (!kPrefillOnePass || !sh_use_v7 || no_merge || eng->turbo || !eng->pf_v7_ws.initialized ||
+    if (eng->turbo) {
+#if KIMI_TM18
+        // Only QKVG is W4 in HYBRID. Both the <256-row direct QKVG path
+        // and the staged path expand it to MXFP8 before the dot product.
+        if (kimi::turbo_profile() != kimi::kTurboProfileHybrid || eng->weights_v7_repacked ||
+            !eng->rdma_enabled || !eng->tp6_sharded_moe_dense || !eng->has_ctrl || eng->cfg.world_size != 6u ||
+            !eng->opt_moe_prewht_fc1 || !eng->opt_moe_postwht_4pass || !eng->turbo_prefill_fp8() ||
+            eng->glp || eng->glp_collector || eng->glp_capture || eng->num_layers != KIMI_NUM_LAYERS) return false;
+#else
+        return false;
+#endif
+    }
+    if (!kPrefillOnePass || !sh_use_v7 || no_merge || !eng->pf_v7_ws.initialized ||
         !eng->pf_v7_ws.moe_sign_trace || eng->c1_seq_sam() == nullptr) {
         return false;
     }
@@ -6249,6 +6270,9 @@ bool c1_merged_pass_row_local(kimi::KimiEngine* eng, bool& read_ok) {
     }
     for (uint32_t l = 0u; l < KIMI_NUM_LAYERS; l++) {
         const uint32_t* t = tr + 4u * l;
+#if KIMI_TM18
+        if (eng->turbo && !eng->layers[l].is_dense_ffn && !kimi::tm18::certified(t)) return false;
+#endif
 #if KIMI_PREFILL_SUPERCHUNK
         if (eng->pf_segmented_flags) {
             if ((t[2] & ~t[0]) || (t[3] & ~t[1])) return false;
@@ -6303,13 +6327,19 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     bool read_ok = true;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     const bool forced = merged && c1_force_redo_due(eng);
-    const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok) && !forced;
 #else
     (void)merged;
-    const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+    constexpr bool forced = false;
 #endif
+    const bool certified = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+    const bool row_local = certified && !forced;
     if (!read_ok) local = KIMI_BATCH_ERR_CUDA;
     uint8_t local_b = uint8_t((local == KIMI_BATCH_OK ? 1u : 0u) | (row_local ? 2u : 0u));
+#if KIMI_TM18
+    // Carry the actual vote separately so a forced retry can validate
+    // precisely the passes that the timing build would publish.
+    if (eng->turbo && certified) local_b |= 8u;
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
     // Bit 2 reports byte parity on debug ranks. Release ranks have no comparison to fail.
     local_b |= 4u;
@@ -6328,6 +6358,9 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     if (eng->pf_segmented_flags) check.finish_super_step((global_b & 4u) != 0u);
 #endif
     row_local_all = (global_b & 2u) != 0u;
+#if KIMI_TM18
+    if (eng->turbo) eng->tm18_stats.clean_vote = (global_b & 8u) != 0u;
+#endif
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     if (merged) c1_force_redo_count(eng, forced);
 #endif
@@ -6385,7 +6418,11 @@ int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
 // interior checkpoints followed by the rest of the pass as a chunk (c1_prefill_commit_chunk).
 int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, KimiFastStatus frc, uint32_t len,
                               uint32_t chunk, uint32_t reg_prefix, uint32_t kda_sync_slot, C1MergedPass& held,
-                              bool& redo) {
+                              bool& redo
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+                              , const uint32_t& next_token
+#endif
+                              ) {
     bool row_local_all = false;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     eng->pf_vote_sid = held.sid;
@@ -6393,6 +6430,22 @@ int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, Kimi
 #endif
     const int32_t vrc = c1_merged_pass_vote(eng, frc, row_local_all);
     if (vrc != KIMI_BATCH_OK) return vrc;
+#if KIMI_TM18
+    if (eng->turbo) {
+        auto& stats = eng->tm18_stats;
+        ++stats.admitted;
+        if (stats.clean_vote) ++stats.clean;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+        if (row_local_all) return KIMI_BATCH_ERR_STATE;
+        if (stats.clean_vote) {
+            const bool saved = kimi::tm18::remember(*eng, m, held.ck, len, next_token);
+            const int32_t rc = eng->sync_ctrl_status(saved ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+            if (rc != KIMI_BATCH_OK) return rc;
+        }
+#endif
+        if (!row_local_all) ++stats.redo;
+    }
+#endif
     if (!row_local_all) {
         redo = true;
         return c1_redo_merged_pass(eng, m, kda_sync_slot, m.prefill_pos + chunk, held);
@@ -6678,7 +6731,17 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
             (init_prefill_pos == 0u && m.prefill_pos < ctx_pf_limit) ||
             (n_prompt <= KIMI_IDX_KEEP);
         SchedV7C1MergeLimits lim{};
-        const bool may_merge = !can_ctx_pf && c1_merge_limits(eng, sh_use_v7, no_merge, lim);
+        bool may_merge = !can_ctx_pf && c1_merge_limits(eng, sh_use_v7, no_merge, lim);
+#if KIMI_TM18
+        if (eng->turbo) {
+            may_merge = may_merge && !m.cache_images &&
+                kimi::tm18::candidate(m.prefill_pos, m.prefix_hit_tokens, n_prompt, sh_max_chunk) &&
+                sched_v7_seq_prefix_publish_allowed(eng->sched, sid);
+#if KIMI_PARTIAL_TIP_CACHE
+            may_merge = may_merge && !sched_v7_seq_tip_derived(eng->sched, sid);
+#endif
+        }
+#endif
         SchedV7C1PrefillPass pass = can_ctx_pf
             ? sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, ctx_pf_limit, max_pf_chunk, true, nullptr)
             : sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false,
@@ -6743,6 +6806,9 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
             // Always reserve writable KDA root & check KDA slot admission upfront. A merged pass falls back to the
             // plan's chunk here unless its extra pages and checkpoint slots are free.
             const bool planned_merge = pass.n_ckpt > 0u;
+#if KIMI_TM18
+            if (planned_merge && eng->turbo) ++eng->tm18_stats.planned;
+#endif
             const SchedStatus pst = planned_merge
                 ? c1_prepare_merged_pass(eng, pass, m.prefill_pos, held, &kda_sync_slot, &need_kda_sync)
                 : sched_v7_c1_prepare_step(eng->sched, sid, m.prefill_pos + pass.len, 1u, 1u, &kda_sync_slot,
@@ -6813,8 +6879,25 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         } else
 #endif
         if (held.ck.n > 0u) {
-            crc = c1_commit_merged_pass(eng, m, frc, chunk, pass.chunk, reg_prefix, kda_sync_slot, held, redo);
+            crc = c1_commit_merged_pass(eng, m, frc, chunk, pass.chunk, reg_prefix, kda_sync_slot, held, redo
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+                                        , tok0
+#endif
+                                        );
+#if KIMI_TM18
+            if (eng->turbo && crc == KIMI_BATCH_OK) {
+                if (!redo) ++eng->tm18_stats.committed;
+                if (!eng->cfg.rank) eng->tm18_stats.report(0);
+            }
+#endif
         } else {
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+            if (eng->turbo && m.tm18_probe.active()) {
+                const bool ok = frc == KIMI_FAST_OK && kimi::tm18::verify(*eng, m, chunk, tok0);
+                const auto check = eng->sync_ctrl_status(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+                if (check != KIMI_BATCH_OK) return check;
+            }
+#endif
             crc = (frc == KIMI_FAST_OK)
                 ? c1_prefill_commit_chunk(eng, sid, m, chunk, reg_prefix, kda_sync_slot, can_ctx_pf)
                 : int32_t(frc);
@@ -8560,6 +8643,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     }
 #endif
     eng->c1_pass_state.release(seq_id);  // its pages and its id may come back with other rows
+#endif
+#if KIMI_TM18
+    if (eng->turbo && !eng->cfg.rank && eng->batch_seqs[seq_id].prefix_hit_tokens)
+        eng->tm18_stats.report(0);
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     if (!eng->short_check_report(true)) return KIMI_BATCH_ERR_CUDA;

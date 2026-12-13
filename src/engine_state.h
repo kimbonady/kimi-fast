@@ -40,6 +40,7 @@
 #include "../comm_v5/kimi_comm_v5.h"
 #include "../comm_v5/comm_ptx_v5.cuh"
 #include "../sched_v7/sched_v7.h"
+#include "tm18.h"
 #if KIMI_WIDE_COPY_ADAPTIVE
 #include "../spec_boost_v7/wide_copy_policy.hpp"
 #endif
@@ -332,6 +333,9 @@ struct BatchStepGpuMeta {
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+    tm18::Probe tm18_probe;
+#endif
 #if KIMI_TURBO_CONTROL_VETO
     ControlVeto veto;
 #endif
@@ -986,6 +990,9 @@ struct KimiEngine {
         bool     no_merge   = false;  // a merged pass of this run was redone: the rest takes the chunk plan
     };
     C1PrefillRun c1_pf_run;
+#if KIMI_TM18
+    tm18::Stats tm18_stats;
+#endif
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
