@@ -44,11 +44,12 @@
 #endif
 // Experimental Turbo-only schedule. 1 fuses the activation passes, 2 shares
 // the weight decoder across all tile sizes, 4 pairs FP8 activation loads.
+// 8 folds the weight conversion into DP4A and FMA for the width-specialized path.
 #ifndef KIMI_P18_FP8
 #define KIMI_P18_FP8 0
 #endif
-#if KIMI_P18_FP8 < 0 || KIMI_P18_FP8 > 7 || (KIMI_P18_FP8 && !KIMI_TURBO_PREFILL_FP8)
-#error "KIMI_P18_FP8 requires Turbo FP8 and a value in 0..7"
+#if KIMI_P18_FP8 < 0 || KIMI_P18_FP8 > 9 || (KIMI_P18_FP8 && !KIMI_TURBO_PREFILL_FP8)
+#error "KIMI_P18_FP8 requires Turbo FP8 and a value in 0..9"
 #endif
 // Separate specializations with paired loads spill on Compact. Only expose
 // pairs with the shared decoder, which uses the same path for all tile counts.
@@ -2528,12 +2529,17 @@ __device__ __forceinline__ uint32_t pf_cvt_e4m3x2(float lo, float hi) {
     return uint32_t(p);
 }
 
+#if KIMI_P18_FP8 & 8
+#include "p18_fp8_direct.cuh"
+#else
 // One lane's four decoded weights of one row: h01 = K {2t, 2t+1}, h89 = K {2t+8, 2t+9} (exact FP16 integers).
 __device__ __forceinline__ uint32_t pf_e4m3x4(uint32_t h01, uint32_t h89, float wsf) {
     const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h01));
     const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&h89));
     return pf_cvt_e4m3x2(a.x * wsf, a.y * wsf) | (pf_cvt_e4m3x2(b.x * wsf, b.y * wsf) << 16u);
 }
+
+#endif
 
 // A = weights (16 output columns of warp j), B = activations (8 rows per m16n8k32), one scale pair per 32 K.
 template <uint32_t NT, uint32_t CAP>
@@ -2542,6 +2548,9 @@ __device__ __forceinline__ void pf_mma_fp8_sub(
     uint32_t j, uint32_t lane, const kimi::WordMap& wm, float acc[CAP][4], uint32_t active = NT)
 {
     const uint32_t g = lane >> 2u;
+#if KIMI_P18_FP8 & 8
+    const auto scale = p18_scale(wsf);
+#endif
 #if KIMI_P18_FP8 & 4
     // Each group of 8 lanes supplies one 16-byte address per row. The second
     // pair of matrices uses the next 8 rows. x2 ignores the upper 16 lanes.
@@ -2553,11 +2562,17 @@ __device__ __forceinline__ void pf_mma_fp8_sub(
 #pragma unroll
     for (uint32_t p = 0u; p < 4u; p++) {
         // Rows g / g + 8 of tile 2p -> w0 / w1, of tile 2p + 1 -> w2 / w3.
+#if KIMI_P18_FP8 & 8
+        uint32_t w0, w1, w2, w3;
+        p18_tile(wtiles + ((2u * p) * 8u + j) * 12u, wm, scale, w0, w1);
+        p18_tile(wtiles + ((2u * p + 1u) * 8u + j) * 12u, wm, scale, w2, w3);
+#else
         uint32_t f[4];
         pf_decode_tile_k1p5(wtiles + ((2u * p) * 8u + j) * 12u, wm, f);
         const uint32_t w0 = pf_e4m3x4(f[0], f[2], wsf), w1 = pf_e4m3x4(f[1], f[3], wsf);
         pf_decode_tile_k1p5(wtiles + ((2u * p + 1u) * 8u + j) * 12u, wm, f);
         const uint32_t w2 = pf_e4m3x4(f[0], f[2], wsf), w3 = pf_e4m3x4(f[1], f[3], wsf);
+#endif
 #if KIMI_P18_FP8 & 4
         // The b16 load is a bitwise transfer. For output lane 4*g+t, each
         // word holds the same four E4M3 bytes as the scalar path below.

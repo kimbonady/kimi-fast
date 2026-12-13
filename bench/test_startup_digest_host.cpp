@@ -1704,10 +1704,10 @@ static void test_prefill_trials() {
     base.sam_ready |= (15u << 20u) | (3u << 16u) | (3u << 24u) | (2u << 26u);
     base.pf_v7_chunk_m = 4096;
     std::set<uint64_t> tags, keys;
-    for (unsigned mode = 0; mode < 8; ++mode) for (bool router : {false,true}) {
+    for (unsigned mode = 0; mode < 10; ++mode) for (bool router : {false,true}) {
         auto boot = base;
         kimi::startup_prefill_trials(boot, mode, router);
-        CHECK((boot.pf_v7_chunk_m & ~kimi::kStartupFp8Pair) == 4096, "chunk size changed");
+        CHECK((boot.pf_v7_chunk_m & ~(kimi::kStartupFp8Pair | kimi::kStartupFp8Direct)) == 4096, "chunk size changed");
         CHECK(tags.insert((uint64_t(boot.pf_v7_chunk_m) << 32) | boot.sam_ready).second, "wire collision");
         auto key = kimi::startup_digest_fingerprint_input(boot, default_cache_key());
         CHECK(keys.insert((uint64_t(key.pf_v7_chunk_m) << 32) | key.sam_ready).second, "disk collision");
@@ -1765,7 +1765,7 @@ static void test_combined_trials() {
     constexpr uint32_t occupied = 1u | (15u << 1u) | (1u << 6u) | (255u << 8u) |
                                   (3u << 16u) | (15u << 20u) | (3u << 24u) | (3u << 26u);
     std::set<uint64_t> tags;
-    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 8; ++fp8)
+    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 10; ++fp8)
         for (bool router : {false,true}) for (bool slab : {false,true}) {
             auto d = default_build_digest();
             d.sam_ready = g | kimi::s18::vote(s) | (slab ? kimi::slab18::vote : 0u);
@@ -1779,7 +1779,7 @@ static void test_combined_trials() {
             CHECK((key.sam_ready & ~occupied & ~kimi::kGlintMask) == (tag & ~kimi::kGlintMask),
                   "disk key lost a prefill, SLAB or shared K2 vote");
         }
-    CHECK(tags.size() == 512, "incomplete trial matrix");
+    CHECK(tags.size() == 640, "incomplete trial matrix");
 }
 
 static void test_glint_digest() {

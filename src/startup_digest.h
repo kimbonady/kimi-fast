@@ -148,12 +148,14 @@ static_assert(KIMI_P18_SHARED == 0 || KIMI_P18_SHARED == 1);
 #error "Turbo partial shared K2 requires the page-rounded prefix layout without owner-Down"
 #endif
 constexpr uint32_t kStartupSharedPrefix = 1u << 20u;  // digest copy of pf_v7_chunk_m only
-// sam_ready has no free bits. Encode paired loads in the digest copy of the
-// chunk size (256..4096), leaving the engine's actual chunk size unchanged.
+// sam_ready has no free bits. Use only the digest copy of the chunk size
+// (256..4096) for the two FC1 flags. The engine's chunk size is untouched.
 constexpr uint32_t kStartupFp8Pair = 1u << 31u;
+constexpr uint32_t kStartupFp8Direct = 1u << 23u;
 constexpr void startup_prefill_trials(StartupDigest& d, uint32_t fp8, bool router) {
     d.sam_ready |= ((fp8 & 3u) << 18u) | (uint32_t(router) << 29u);
     if (fp8 & 4u) d.pf_v7_chunk_m |= kStartupFp8Pair;
+    if (fp8 & 8u) d.pf_v7_chunk_m |= kStartupFp8Direct;
 }
 
 // config_flags bits.

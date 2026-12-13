@@ -65,7 +65,7 @@ FORCE:
 build/dsa_tc_prefill_v7.o: dsa_threshold.h dsa_dispatch.h
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
-build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h moe_prewht_mma.cuh
+build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h moe_prewht_mma.cuh p18_fp8_direct.cuh
 
 build/kda_wy_v7.o: kda_wy_intra_exact_opt.cuh
 
@@ -81,7 +81,7 @@ build/moe_ab_reuse.o: AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_reuse -DKIMI_PREFILL_T
 build/moe_ab_rowt.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_rowt  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_both.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_both  -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_lagg.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_lagg  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=1
-$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
+$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh p18_fp8_direct.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
 
 # Standalone A/B of KIMI_PREFILL_DOWN_LOCAL_AGG (its two moe_prefill_v7 copies pin their switches; the test program
@@ -193,7 +193,7 @@ endif
 # Test 15 compares the selected FP8 schedule against a separate stock copy.
 ifneq ($(filter-out -DKIMI_P18_FP8=0,$(filter -DKIMI_P18_FP8 -DKIMI_P18_FP8=%,$(EXTRA_CXXFLAGS))),)
 MOE_AB_OBJS += build/p18_reference.o
-build/p18_reference.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
+build/p18_reference.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh p18_fp8_direct.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS_AB) $(filter-out -DKIMI_P18_FP8 -DKIMI_P18_FP8=%,$(EXTRA_CXXFLAGS)) -DKIMI_MOE_AB_NS=p18_reference -DKIMI_P18_FP8=0 -c $< -o $@
 endif
 

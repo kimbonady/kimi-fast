@@ -783,6 +783,12 @@ test-host-tl18: bench/test_tl18_host.cpp src/tl18.h src/tl18.cuh src/startup_dig
 	done
 test-host: test-host-tl18
 
+.PHONY: test-host-p18-direct
+test-host-p18-direct: bench/test_p18_direct_host.cpp prefill_v7/p18_fp8_direct.cuh | build
+	$(CXX) $(HOST_TEST_CXXFLAGS) $< -o build/test_p18_direct
+	./build/test_p18_direct
+test-host: test-host-p18-direct
+
 .PHONY: test-host-s18
 test-host-s18: bench/test_s18_shared.cpp src/s18_shared.h src/startup_digest.h | build
 	@set -e; for mode in 0 1 2 3; do \
