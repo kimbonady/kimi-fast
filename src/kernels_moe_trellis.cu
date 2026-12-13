@@ -2665,6 +2665,149 @@ void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, fl
                        partials, ids, accum, state, rows, mask);
 }
 
+// Self-contained C1 Post-WHT Down experiment. Leaves the 256-column baseline
+// in place for Q14, fallback, long rows, standalone reductions and disabled builds.
+#ifndef KIMI_AST_DEC_SLAB
+#define KIMI_AST_DEC_SLAB 0
+#endif
+#ifndef KIMI_AST_SLAB_REGS
+#define KIMI_AST_SLAB_REGS 64
+#endif
+static_assert(KIMI_AST_DEC_SLAB >= 0 && KIMI_AST_DEC_SLAB <= 4);
+
+#if KIMI_AST_DEC_SLAB
+template<bool COMPACT, unsigned OB>
+__device__ __forceinline__ const uint8_t* ast_slab_weight(
+    const uint8_t* blobs, const ActiveExpertGroup* groups, uint32_t task) {
+    constexpr uint32_t chunks=28u / OB;
+    const auto e = groups[task / chunks].expert_id;
+    return blobs + uint64_t(e) * MoeBlobLayout<COMPACT>::STRIDE + OFF_DOWN_CODES
+                 + (task % chunks) * (OB * 12288u);
+}
+
+// One or two complete output blocks per CTA. v1 carries a whole OB for the
+// next task in registers. v2 loads exactly one. v3/v4 use cp.async (1/2 OB).
+template<bool COMPACT, bool USE_PDL, unsigned V>
+__global__ __maxnreg__(KIMI_AST_SLAB_REGS)
+void ast_slab_kernel(const uint32_t* __restrict__ down_btab,
+                     const uint8_t* __restrict__ blobs,
+                     const ActiveExpertGroup* __restrict__ groups,
+                     const uint32_t* __restrict__ d_num_groups,
+                     float* __restrict__ out_buf, const __half* __restrict__ mags) {
+    if constexpr (USE_PDL) pdl_wait();
+    constexpr uint32_t OB = V == 4 ? 2u : 1u;
+    constexpr uint32_t chunks = 28u / OB;
+    static_assert(KIMI_ROUTED_HIDDEN == 28u * 128u && KIMI_TOP_K == 16u && V >= 1u && V <= 4u);
+    const uint32_t total_tasks = *d_num_groups * chunks;
+    if (blockIdx.x >= total_tasks) return;
+    const uint32_t tid = threadIdx.x, w = tid >> 5u, lane = tid & 31u;
+    const auto wm = map_word_pair<3u>(lane);
+    const uint64_t pol = l2_evict_first_policy();
+    __shared__ alignas(16) uint32_t sm_b[2048];
+    __shared__ alignas(16) uint32_t sm_w[3072u * OB];
+
+    uint4 reg[3];
+    auto preload = [&](uint32_t t) {
+        const auto* wt = ast_slab_weight<COMPACT,1u>(blobs,groups,t);
+#pragma unroll
+        for (unsigned k=0; k<3; ++k)
+            reg[k] = ld_evict_v4(wt + (k * 256u + tid) * 16u,pol);
+    };
+    if constexpr (V <= 2u) preload(blockIdx.x);
+
+    for (uint32_t task = blockIdx.x; task < total_tasks; task += gridDim.x) {
+        const uint32_t slot = task / chunks, ob0 = (task % chunks) * OB;
+        const auto* group = groups + slot;
+        const uint32_t e = group->expert_id, nr = group->nr;
+        const uint32_t next = task + gridDim.x;
+        const bool last = next >= total_tasks;
+        const auto* src = down_btab + slot * 2048u;
+        if constexpr (V >= 3u) {
+            const auto* wt = ast_slab_weight<COMPACT,OB>(blobs,groups,task);
+#pragma unroll
+            for (unsigned i = 0u; i < OB * 3u; i++) {
+                const unsigned k = i * 256u + tid;
+                cp_async16(sm_w + 4u * k,wt + 16u * k);
+            }
+            cp_async_commit();
+        }
+
+        // Two 16-byte vectors per thread. Each row in one u occupies two vectors.
+        uint4 bw[2];
+#pragma unroll
+        for (unsigned k=0; k<2; ++k) {
+            const uint32_t s = tid + k * 256u;
+            bw[k] = ((s >> 1u) & 7u) < nr ? __ldg(reinterpret_cast<const uint4*>(src + 4u*s))
+                                          : make_uint4(0u,0u,0u,0u);
+        }
+        if constexpr (V <= 2u) {
+#pragma unroll
+            for (unsigned i=0; i<3u; i++) reinterpret_cast<uint4*>(sm_w)[tid + i*256u]=reg[i];
+        }
+#pragma unroll
+        for (unsigned k=0; k<2; ++k) reinterpret_cast<uint4*>(sm_b)[tid+k*256u]=bw[k];
+        if constexpr (V >= 3u) cp_async_wait<0>();
+        __syncthreads();
+        if constexpr (V == 1u) { if (!last) preload(next); }
+
+#pragma unroll 1
+        for (uint32_t o=0; o<OB; ++o) {
+            const uint32_t ob = ob0 + o;
+            const float mag = __half2float(__ldg(mags + e*MOE_DEC_MAG_STRIDE + MOE_DEC_MAG_DOWN + ob));
+            float acc[4] = {};
+#pragma unroll 1
+            for (uint32_t k = 0u; k < 4u; k++)
+                blk_mma_pmul1x<3u>(sm_w + o * 3072u + k * 768u, sm_b + k * 512u, w, lane, wm, acc);
+            if constexpr (USE_PDL) { if (last && o + 1u == OB) pdl_launch_dependents(); }
+            const uint32_t col = ob * 128u + w * 16u + (lane >> 2u);
+#pragma unroll
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                const uint32_t r = 2u * (lane & 3u) + i;
+                if (r < nr) {
+                    const float gm = __fmul_rn(group->gates[r],mag);
+                    const uint32_t ps = group->row_ids[r] * KIMI_TOP_K + group->k_slots[r];
+                    auto* out = out_buf + uint64_t(ps) * KIMI_ROUTED_HIDDEN + col;
+                    out[0] = __fmul_rn(__fmul_rn(acc[i], MUL1_SCALE), gm);
+                    out[8] = __fmul_rn(__fmul_rn(acc[i + 2u], MUL1_SCALE), gm);
+                }
+            }
+        }
+        if constexpr (V == 1u) { if (!last) __syncthreads(); }
+        else break;  // grid size is max_groups * chunks for the one-shot launches
+    }
+}
+
+template<bool COMPACT, unsigned V>
+static void ast_slab_launch(bool use_pdl, uint32_t max_groups, cudaStream_t stream, const uint32_t* down_btab,
+                            const uint8_t* blobs, const ActiveExpertGroup* groups, const uint32_t* d_num_groups,
+                            float* partials, const __half* mags) {
+    constexpr uint32_t chunks = V == 4u ? 14u : 28u;
+    uint32_t grid = max_groups * chunks;
+    if constexpr (V == 1u) grid = min(grid,192u);
+    if (use_pdl) {
+        latch_launch_error(launch_pdl(dim3(grid), dim3(256u), 0u, stream, ast_slab_kernel<COMPACT, true, V>,
+                                      down_btab, blobs, groups, d_num_groups, partials, mags));
+    } else {
+        ast_slab_kernel<COMPACT, false, V><<<grid, 256u, 0, stream>>>(
+            down_btab, blobs, groups, d_num_groups, partials, mags);
+        latch_launch_error(cudaPeekAtLastError());
+    }
+}
+#endif
+
+#if KIMI_AST_DEC_SLAB
+void ast_slab_c1(
+    const uint32_t* bt,const uint8_t* blobs,const ActiveExpertGroup* groups,
+    const uint32_t* ng,uint32_t mg,cudaStream_t st,float* part,const MoeDecodeWht* wht,MoeLayout layout)
+{
+    const bool pdl=mg*14u<=KIMI_PDL_MAX_MOE_TASKS;
+    if(layout==MoeLayout::Compact)
+        ast_slab_launch<true,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
+    else
+        ast_slab_launch<false,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
+}
+#endif
+
 static void moe_down_quadob_impl(
     const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,

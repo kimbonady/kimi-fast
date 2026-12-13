@@ -117,6 +117,7 @@ struct QuoteNode {
     uint32_t children;       // SCHED_INVALID_SLOT once evicted
     uint32_t pins;
     uint32_t publish_at;     // first logical page allocated after this block can be published
+    uint32_t alias_refs = 0; // only used for private pages, never a radix node
 };
 
 struct PrefixTreeCache {
@@ -171,6 +172,62 @@ struct RetiredKvPage {
 };
 
 struct KvPagePool {
+    // Keep RAM checkpoints bound to the pages used to create them.
+    // The radix tree stays unique by token. A checkpoint keeps the subset of
+    // immutable pages where its publisher had a different physical history.
+#ifndef KIMI_AST_ALIAS_CAP
+#define KIMI_AST_ALIAS_CAP 256
+#endif
+    static_assert(KIMI_AST_ALIAS_CAP>0 && KIMI_AST_ALIAS_CAP<=4095);
+    struct PageBinding {
+        uint32_t slot, block, page;
+        uint64_t retire;
+    };
+    PageBinding alt[KIMI_AST_ALIAS_CAP]{};
+    uint32_t alt_size=0, alt_peak=0, alt_binds=0, alt_hits=0, alt_refused=0;
+    // A private page may be shared by multiple KDA slots or by a later reader.
+    // Its last detach must observe EVERY reader, including a different prefix.
+    std::vector<uint64_t> alias_last_use;
+    void detach_bindings(uint32_t slot, uint64_t epoch) {
+        if (slot==SCHED_INVALID_SLOT) return;
+        uint32_t dst=0;
+        for(uint32_t i=0;i<alt_size;++i) {
+            auto v=alt[i];
+            if(v.slot==slot) {
+                // Relinquish this ownership now. A newer sequence still using
+                // the page must be free to queue its own, later retirement.
+                release_safe(v.page,epoch,false,false);
+                if (refcount[index(v.page)]) continue;
+                v.slot=SCHED_INVALID_SLOT;
+                v.retire=alias_last_use[index(v.page)];
+            }
+            alt[dst++]=v;
+        }
+        alt_size=dst;
+    }
+    void reclaim_bindings(uint64_t safe) {
+        uint32_t dst=0;
+        for(uint32_t i=0;i<alt_size;++i) {
+            const auto v=alt[i];
+            if (v.slot==SCHED_INVALID_SLOT && v.retire<=safe) {
+                if(!refcount[index(v.page)]) recycle(v.page);
+            }
+            else alt[dst++]=v;
+        }
+        alt_size=dst;
+    }
+    // Entries for a slot are contiguous and sorted by block. Stable compaction
+    // preserves this property across eviction and immediate slot reuse.
+    uint32_t first_binding(uint32_t slot) const {
+        if(slot!=SCHED_INVALID_SLOT)
+            for(uint32_t i=0;i<alt_size;++i) if(alt[i].slot==slot) return i;
+        return alt_size;
+    }
+    uint32_t page_for(uint32_t slot, uint32_t block, uint32_t fallback, uint32_t& i) {
+        if (i>=alt_size || alt[i].slot!=slot || alt[i].block!=block) return fallback;
+        ++alt_hits;
+        return alt[i++].page;
+    }
     uint32_t total_pages = 0;
     uint32_t used_pages = 0;
     uint32_t prefix_only_pages = 0;
@@ -203,6 +260,7 @@ struct KvPagePool {
     }
 
     void init(uint32_t n, uint32_t ws = 1u, uint32_t replicas = 0u) {
+        alt_size=alt_peak=alt_binds=alt_hits=alt_refused=0;
         sharded_pages = n;
         repl_base = 1u + (n - 1u) / (ws ? ws : 1u);
         repl_free.clear();
@@ -217,6 +275,7 @@ struct KvPagePool {
         free_pages_count = total_pages;
         next_rr_owner = 0u;
         refcount.assign(total_pages, 0u);
+        alias_last_use.assign(total_pages, 0u);
         in_prefix_cache.assign(total_pages, 0u);
         owner_free.assign(world_size, {});
         for (uint32_t r = 0u; r < world_size; r++) {
@@ -287,6 +346,7 @@ struct KvPagePool {
     }
 
     void recycle(uint32_t page) {
+        alias_last_use[index(page)]=0u;
         if (page & SCHED_PAGE_REPL_BIT) repl_free.push_back(page);
         else owner_free[page % world_size].push_back(page);
         --used_pages;
@@ -326,6 +386,7 @@ struct KvPagePool {
         uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
         if (from_prefix) in_prefix_cache[p] = 0u;
+        alias_last_use[p]=std::max(alias_last_use[p],retire_epoch);
         refcount[p]--;
         if (refcount[p] == 0u && queue) {
             retired.push_back(RetiredKvPage{page, retire_epoch});
@@ -335,6 +396,9 @@ struct KvPagePool {
     // Non-head-of-line-blocking reclaim across arbitrary retirement epochs.
     uint32_t reclaim(uint64_t completed_epoch) {
         uint32_t reclaimed = 0u;
+        const uint32_t used=used_pages;
+        reclaim_bindings(completed_epoch);
+        reclaimed+=used-used_pages;
         size_t n = retired.size();
         for (size_t i = 0; i < n; i++) {
             RetiredKvPage e = retired.front();

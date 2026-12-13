@@ -212,8 +212,55 @@ __device__ __forceinline__ void wy_opt_solve_t(WyIntraSmemOpt& sm, uint32_t tid)
     __syncthreads();
 }
 
+template<bool INPLACE, typename SourceIndex>
+__device__ __forceinline__ void wy_prepare_decay(
+    WyIntraSmemOpt& sm, uint32_t tid, uint32_t Lc, uint32_t r0, uint32_t h_off,
+    const float* q_prep, const float* k_prep, const float* g_src, SourceIndex src_at,
+    float* w_dst, float* eg_dst, float* p_dst, float* qd_dst, float* kd_dst) {
+    // 1. Cumulative log-decay G[64][128] into CTA-private w_dst (L2 scratch) + exp_G63 + Q_dec/K_dec.
+    if (tid < 128u) {
+        float acc = 0.0f;
+        for (uint32_t r = 0u; r < 64u; r++) {
+            float gl = (r < Lc) ? g_src[src_at(r, tid)] : 0.0f;
+            acc += gl;
+            w_dst[r * 128u + tid] = acc;
+        }
+        eg_dst[tid] = __expf(acc);
+        sm.u.diag.g_b[0][tid] = acc;
+    }
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        sm.a.A[idx >> 6u][idx & 63u] = 0.0f;
+        p_dst[idx] = 0.0f;
+    }
+    __syncthreads();
+
+    if constexpr (!INPLACE) {
+        for (uint32_t idx = tid; idx < 8192u; idx += 256u) {
+            uint32_t r = idx >> 7u;
+            uint32_t i = idx & 127u;
+            if (r < Lc) {
+                uint64_t gi  = (r0 + r) * KIMI_KDA_OUT_TP6 + h_off + i;
+                float gr     = w_dst[idx];
+                float g_last = sm.u.diag.g_b[0][i];
+                qd_dst[idx]  = q_prep[gi] * __expf(gr);
+                kd_dst[idx]  = k_prep[gi] * __expf(g_last - gr);
+            } else {
+                qd_dst[idx] = 0.0f;
+                kd_dst[idx] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+    }
+}
+
+#if KIMI_AST_KDA_REUSE
+template<bool INPLACE>
+__device__ __forceinline__ void ast_wy_intra_core(
+#else
 __global__ __launch_bounds__(256, 2)
 void kda_wy_intra_chunk_opt_kernel(
+#endif
     const float* __restrict__ q_prep,
     const float* __restrict__ k_prep,
     const float* __restrict__ v_prep,
@@ -255,38 +302,26 @@ void kda_wy_intra_chunk_opt_kernel(
     float* qd_dst = q_dec   + ch_idx * (64ull * 128ull);
     float* eg_dst = exp_g63 + ch_idx * 128ull;
 
-    // 1. Cumulative log-decay G[64][128] into CTA-private w_dst (L2 scratch) + exp_G63 + Q_dec/K_dec.
-    if (tid < 128u) {
-        float acc = 0.0f;
-        for (uint32_t r = 0u; r < 64u; r++) {
-            float gl = (r < Lc) ? g_log[uint64_t(r0 + r) * KIMI_KDA_OUT_TP6 + h_off + tid] : 0.0f;
-            acc += gl;
-            w_dst[r * 128u + tid] = acc;
-        }
-        eg_dst[tid] = __expf(acc);
-        sm.u.diag.g_b[0][tid] = acc;
-    }
-    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
-        sm.a.A[idx >> 6u][idx & 63u] = 0.0f;
-        p_dst[idx] = 0.0f;
-    }
-    __syncthreads();
+#if !KIMI_AST_KDA_REUSE
+    constexpr bool INPLACE = false;
+#endif
+    // One restricted base per allocation. On the in-place path no prep input pointer
+    // is passed to the core. Each CTA owns all 8192 values including its padded rows.
+    const float* q_src = INPLACE ? qd_dst : q_prep;
+    const float* k_src = INPLACE ? kd_dst : k_prep;
+    const float* v_src = INPLACE ? u_dst  : v_prep;
+    const float* g_src = INPLACE ? w_dst  : g_log;
+    // Offsets are relative to the current slab, never to the full prompt.
+    // Avoid two local spill words in the out-of-place specialization.
+    static_assert(uint64_t(KDA_WY_MAX_SUB) * KIMI_KDA_OUT_TP6 <= 0xffffffffull);
+    static_assert(KDA_WY_MAX_SUB % 64u == 0u && KIMI_HEAD_DIM == 128u &&
+                  KIMI_HEADS_TP6 * KIMI_HEAD_DIM == KIMI_KDA_OUT_TP6);
+    const auto src_at = [&](uint32_t r, uint32_t i) -> uint32_t {
+        return INPLACE ? r * 128u + i : (r0 + r) * KIMI_KDA_OUT_TP6 + h_off + i;
+    };
 
-    for (uint32_t idx = tid; idx < 8192u; idx += 256u) {
-        uint32_t r = idx >> 7u;
-        uint32_t i = idx & 127u;
-        if (r < Lc) {
-            uint64_t gi  = uint64_t(r0 + r) * KIMI_KDA_OUT_TP6 + h_off + i;
-            float gr     = w_dst[idx];
-            float g_last = sm.u.diag.g_b[0][i];
-            qd_dst[idx]  = q_prep[gi] * __expf(gr);
-            kd_dst[idx]  = k_prep[gi] * __expf(g_last - gr);
-        } else {
-            qd_dst[idx] = 0.0f;
-            kd_dst[idx] = 0.0f;
-        }
-    }
-    __syncthreads();
+    wy_prepare_decay<INPLACE>(sm, tid, Lc, r0, h_off, q_prep, k_prep, g_src, src_at,
+                              w_dst, eg_dst, p_dst, qd_dst, kd_dst);
 
     // 2A. 4 Diagonal 16x16 sub-blocks (bi == bj).
     for (uint32_t b = 0u; b < 4u; b++) {
@@ -298,9 +333,9 @@ void kda_wy_intra_chunk_opt_kernel(
             uint32_t gr = bi + r;
             sm.u.diag.g_b[r][i] = w_dst[gr * 128u + i];
             if (gr < Lc) {
-                uint64_t gi = uint64_t(r0 + gr) * KIMI_KDA_OUT_TP6 + h_off + i;
-                sm.u.diag.k_b[r][i] = k_prep[gi];
-                sm.u.diag.q_b[r][i] = q_prep[gi];
+                uint64_t gi = src_at(gr, i);
+                sm.u.diag.k_b[r][i] = k_src[gi];
+                sm.u.diag.q_b[r][i] = q_src[gi];
             } else {
                 sm.u.diag.k_b[r][i] = 0.0f;
                 sm.u.diag.q_b[r][i] = 0.0f;
@@ -367,10 +402,10 @@ void kda_wy_intra_chunk_opt_kernel(
             uint32_t gr_r    = bi + r;
             float vk = 0.0f, vq = 0.0f;
             if (gr_r < Lc) {
-                uint64_t gi = uint64_t(r0 + gr_r) * KIMI_KDA_OUT_TP6 + h_off + i;
+                uint64_t gi = src_at(gr_r, i);
                 float ex_r  = __expf(w_dst[gr_r * 128u + i] - anc);
-                vk = k_prep[gi] * ex_r;
-                vq = q_prep[gi] * ex_r;
+                vk = k_src[gi] * ex_r;
+                vq = q_src[gi] * ex_r;
             }
             split_f16(vk, sm.u.off.kr_hi[r][swz_col], sm.u.off.kr_lo[r][swz_col]);
             split_f16(vq, sm.u.off.qr_hi[r][swz_col], sm.u.off.qr_lo[r][swz_col]);
@@ -385,7 +420,7 @@ void kda_wy_intra_chunk_opt_kernel(
                 float anc        = w_dst[bi * 128u + i];
                 uint32_t gr_c    = bj + r;
                 float vc = (gr_c < Lc)
-                    ? (k_prep[uint64_t(r0 + gr_c) * KIMI_KDA_OUT_TP6 + h_off + i] *
+                    ? (k_src[src_at(gr_c, i)] *
                        __expf(anc - w_dst[gr_c * 128u + i]))
                     : 0.0f;
                 split_f16(vc, sm.u.off.kc_hi[r][swz_col], sm.u.off.kc_lo[r][swz_col]);
@@ -458,10 +493,23 @@ void kda_wy_intra_chunk_opt_kernel(
         uint32_t swz = ((seg ^ (r & 7u)) << 3u) | (i & 7u);
         float bk = (r < Lc)
             ? (rate_prep[uint64_t(r0 + r) * KIMI_HEADS_TP6 + h] *
-               k_prep[uint64_t(r0 + r) * KIMI_KDA_OUT_TP6 + h_off + i] *
+               k_src[src_at(r, i)] *
                __expf(w_dst[idx]))
             : 0.0f;
         split_f16(bk, sm.u.b.B_hi[r][swz], sm.u.b.B_lo[r][swz]);
+        if constexpr (INPLACE) {
+            // The solve and the last read of K for B_k are complete. No other thread
+            // reads this (r,i) now. G stays live to the CTA barrier just below.
+            if (r < Lc) {
+                const float gr = w_dst[idx];
+                const float g_last = w_dst[63u * 128u + i];
+                qd_dst[idx] = qd_dst[idx] * __expf(gr);
+                kd_dst[idx] = kd_dst[idx] * __expf(g_last - gr);
+            } else {
+                qd_dst[idx] = 0.0f;
+                kd_dst[idx] = 0.0f;
+            }
+        }
     }
     __syncthreads();  // all G reads from w_dst finished before Stage 4A overwrites w_dst!
 
@@ -485,10 +533,43 @@ void kda_wy_intra_chunk_opt_kernel(
         uint32_t swz = ((seg ^ (r & 7u)) << 3u) | (i & 7u);
         float bv = (r < Lc)
             ? (rate_prep[uint64_t(r0 + r) * KIMI_HEADS_TP6 + h] *
-               v_prep[uint64_t(r0 + r) * KIMI_KDA_OUT_TP6 + h_off + i])
+               v_src[src_at(r, i)])
             : 0.0f;
         split_f16(bv, sm.u.b.B_hi[r][swz], sm.u.b.B_lo[r][swz]);
     }
     __syncthreads();
     wy_opt_t_times_b_mma(sm, lm_id, g, t, m0, n0, a_lm_r, b_lm_r, b_lm_s, u_dst);
 }
+
+#if KIMI_AST_KDA_REUSE
+__global__ __launch_bounds__(256, 2)
+void kda_wy_intra_chunk_opt_kernel(
+    const float* __restrict__ q_prep,
+    const float* __restrict__ k_prep,
+    const float* __restrict__ v_prep,
+    const float* __restrict__ g_log,
+    const float* __restrict__ rate_prep,
+    float* __restrict__ w_buf,
+    float* __restrict__ u_buf,
+    float* __restrict__ p_buf,
+    float* __restrict__ k_dec,
+    float* __restrict__ q_dec,
+    float* __restrict__ exp_g63,
+    uint32_t M_sub,
+    uint32_t num_chunks)
+{
+    ast_wy_intra_core<false>(q_prep, k_prep, v_prep, g_log, rate_prep,
+        w_buf, u_buf, p_buf, k_dec, q_dec, exp_g63, M_sub, num_chunks);
+}
+
+__global__ __launch_bounds__(256, 2)
+void kda_wy_intra_reuse_kernel(
+    const float* __restrict__ rate_prep,
+    float* __restrict__ w_buf, float* __restrict__ u_buf, float* __restrict__ p_buf,
+    float* __restrict__ k_dec, float* __restrict__ q_dec, float* __restrict__ exp_g63,
+    uint32_t M_sub, uint32_t num_chunks)
+{
+    ast_wy_intra_core<true>(nullptr, nullptr, nullptr, nullptr, rate_prep,
+        w_buf, u_buf, p_buf, k_dec, q_dec, exp_g63, M_sub, num_chunks);
+}
+#endif

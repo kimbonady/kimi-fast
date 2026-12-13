@@ -382,7 +382,25 @@ P151_HEUR_FLAGS := -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24 -DKIMI_B
                    -DKIMI_BATCH_DRAFT_TRIM=1 -DKIMI_HORIZON_CONF_FLOOR=1 -DKIMI_DSPARK_CTX_WITH_TIP=1 \
                    -DKIMI_LONE_DECODER_FAST_PATH=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
+# v1.7.0. Pass this complete set to every sub-build through SUB_EXTRA.
+# A plain top-level make selects the measured profile. Explicit EXTRA_CXXFLAGS
+# still selects an independent experiment, including a build with no extra flags.
+# To keep this profile with an additional flag, use
+# make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DNAME=1'.
+KIMI_170_DEFAULTS := \
+    -DKIMI_AST_QPART=2 -DKIMI_AST_CPAIR=1 -DKIMI_AST_CFOLD=1 \
+    -DKIMI_AST_DOWN_DZIP=1 -DKIMI_AST_ZPACK=1 -DKIMI_AST_KDA_REUSE=1 \
+    -DKIMI_AST_MXQUAD=1 -DKIMI_ROOT_MARKOV=1 -DKIMI_AST_RATE_TABLE=2 \
+    -DKIMI_AST_RIDES=4 -DKIMI_AST_DEC_SLAB=2 -DKIMI_AST_JET=6 \
+    -DKIMI_AST_JET_MASK=15 -DKIMI_AST_WEFT=15 -DKIMI_AST_SIFT=1 \
+    -DKIMI_AST_ALIAS_CAP=2048 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_STAGE_HEAD=1 \
+    -DKIMI_AST_FLUX=51 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
+    -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
+ifeq ($(KIMI_PREFILL_V7),0)
 EXTRA_CXXFLAGS ?=
+else
+EXTRA_CXXFLAGS ?= $(KIMI_170_DEFAULTS)
+endif
 # $(call kimi_switch_on,NAME) is 1 when switch NAME is on in this build, from EXTRA_CXXFLAGS and the switch's default
 # (KIMI_DEFAULT_ON_SWITCHES): kimi_switches.mk. Used only to add switch-specific test targets.
 include kimi_switches.mk
@@ -514,6 +532,11 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 ifeq ($(call kimi_switch_on,KIMI_WIDE_COPY_ADAPTIVE),1)
 $(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp
 endif
+src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
+src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h
+src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
+src/kernels_attnres_router.o: src/ast_rides.cuh
+src/kernels_kda_mla.o: src/ast_tide.cuh
 src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
 src/engine_batch.o: src/batch_plan_digest.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \

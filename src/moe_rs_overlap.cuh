@@ -40,6 +40,15 @@ void vote_down_check(Slots& slots, const CommV5DevMem* mem, float* vote, bool lo
 }
 #endif
 
+#if KIMI_AST_ZPACK
+extern "C" void kimi_ast_postwht_zip_send_split(
+    const CommV5DevMem* mem, const float* accum_q14,
+    const uint32_t* sign_ok, const uint32_t* sign_mask,
+    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
+    uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum,
+    uint32_t prefill_slot, cudaStream_t stream, const uint32_t* zip_sums);
+#endif
+
 struct MoeRsOverlapState {
     using CollectFn = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t*);
     using BarrierFn = void (*)(void*, cudaStream_t);
@@ -71,6 +80,9 @@ struct MoeRsOverlapState {
     bool                side_has_comm = true;
     // Set by pack_postwht: the Down accumulator still holds Q14.17 and is finalized straight into staging.
     const kimi_v7::MoeV7SignMeta* postwht = nullptr;
+#if KIMI_AST_ZPACK
+    const uint32_t* zip_sums = nullptr;
+#endif
 #if KIMI_PREFILL_SUPERCHUNK_CHECK
     // Test hook (KIMI_PREFILL_SUPERCHUNK_CHECK): sees the reduced owner rows in finish() before routed normalization.
     using ReducedFn = void (*)(void*, const float* owner_rows, uint32_t rows, cudaStream_t);
@@ -83,6 +95,14 @@ struct MoeRsOverlapState {
             // moe_f32 is dead after this pack (the owner reduce reads staging only; every later user of the
             // region writes it first), so its consumed lines are dropped from L2 instead of written back.
             if (split_rows != 0u) {
+#if KIMI_AST_ZPACK
+                if (zip_sums) {
+                    kimi_ast_postwht_zip_send_split(comm_mem, moe_f32, &postwht->sign_out_ok,
+                                                   postwht->sign_out_mask, M, split_rows,
+                                                   KIMI_ROUTED_HIDDEN, col0, cols, 1u, slot, cst, zip_sums);
+                    return;
+                }
+#endif
                 kimi_comm_v5_prefill_postwht_scatter_send_split(comm_mem, moe_f32, &postwht->sign_out_ok,
                                                                 postwht->sign_out_mask, M, split_rows,
                                                                 KIMI_ROUTED_HIDDEN, col0, cols, 1u, slot, cst);
@@ -208,6 +228,9 @@ struct MoeRsOverlapState {
         cb.on_pass_done = &on_pass_done;
         cb.pack_postwht = &pack_postwht;
         cb.ob_step_override = width;
+#if KIMI_AST_ZPACK
+        if (split_rows && split_rows < M) cb.ast_zip_slot = &zip_sums;
+#endif
         return cb;
     }
 

@@ -48,6 +48,45 @@ __device__ __forceinline__ void ar_zero_bank_rows(
     }
 }
 
+// A distinct kernel instantiation keeps the regular prefill and decode paths
+// free of dependent launches. An off build has the original entry points.
+__device__ __forceinline__ void preload_residual_norm(
+    uint32_t tid, uint32_t n, const __nv_bfloat16* out_norm,
+    const __nv_bfloat16* res_norm, const __nv_bfloat16* res_proj,
+    __nv_bfloat16* sm_on, float* sm_gp) {
+    // Preload out_norm and (res_norm * res_proj) ONCE per CTA with coalesced 16B uint4 loads!
+#pragma unroll
+    for (uint32_t s = 0u; s < 2u; s++) {
+        uint32_t idx = (s * AR_THREADS + tid) * 8u;
+        uint4 ow4 = *reinterpret_cast<const uint4*>(out_norm + idx);
+        *reinterpret_cast<uint4*>(sm_on + idx) = ow4;
+        if (n > 1u) {
+            uint4 rn4 = *reinterpret_cast<const uint4*>(res_norm + idx);
+            uint4 rp4 = *reinterpret_cast<const uint4*>(res_proj + idx);
+            const __nv_bfloat162* rn2 = reinterpret_cast<const __nv_bfloat162*>(&rn4);
+            const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rp4);
+            float4 gp_lo = make_float4(
+                __bfloat162float(rn2[0].x) * __bfloat162float(rp2[0].x),
+                __bfloat162float(rn2[0].y) * __bfloat162float(rp2[0].y),
+                __bfloat162float(rn2[1].x) * __bfloat162float(rp2[1].x),
+                __bfloat162float(rn2[1].y) * __bfloat162float(rp2[1].y));
+            float4 gp_hi = make_float4(
+                __bfloat162float(rn2[2].x) * __bfloat162float(rp2[2].x),
+                __bfloat162float(rn2[2].y) * __bfloat162float(rp2[2].y),
+                __bfloat162float(rn2[3].x) * __bfloat162float(rp2[3].x),
+                __bfloat162float(rn2[3].y) * __bfloat162float(rp2[3].y));
+            *reinterpret_cast<float4*>(sm_gp + idx)      = gp_lo;
+            *reinterpret_cast<float4*>(sm_gp + idx + 4u) = gp_hi;
+        }
+    }
+}
+
+#if KIMI_AST_RIDES
+#define KIMI_AST_ATTN_DISPATCH(kernel) kernel<AstEarly>
+template <bool AstEarly>
+#else
+#define KIMI_AST_ATTN_DISPATCH(kernel) kernel
+#endif
 __global__ __launch_bounds__(AR_THREADS, 2)
 void kimi_attn_res_norm_kernel(
     const __nv_bfloat16* __restrict__ c0,
@@ -73,7 +112,15 @@ void kimi_attn_res_norm_kernel(
 {
     uint32_t m = d_state ? d_state->active_rows : explicit_m;
     const bool do_zero = (zero_bank_dst != nullptr && blockIdx.x < zero_rows);
-    if (blockIdx.x >= m && !do_zero) return;
+#if KIMI_AST_RIDES
+    if constexpr (AstEarly) pdl_launch_dependents();
+#endif
+    if (blockIdx.x >= m && !do_zero) {
+#if KIMI_AST_RIDES
+        if constexpr (AstEarly) pdl_wait();
+#endif
+        return;
+    }
 
     uint32_t tid  = threadIdx.x;
     uint32_t warp = tid >> 5u;
@@ -94,31 +141,7 @@ void kimi_attn_res_norm_kernel(
             sm_cands[6] = c6; sm_cands[7] = c7; sm_cands[8] = c8;
         }
 
-        // Preload out_norm and (res_norm * res_proj) ONCE per CTA with coalesced 16B uint4 loads!
-#pragma unroll
-        for (uint32_t s = 0u; s < 2u; s++) {
-            uint32_t idx = (s * AR_THREADS + tid) * 8u;
-            uint4 ow4 = *reinterpret_cast<const uint4*>(out_norm + idx);
-            *reinterpret_cast<uint4*>(sm_on + idx) = ow4;
-            if (n > 1u) {
-                uint4 rn4 = *reinterpret_cast<const uint4*>(res_norm + idx);
-                uint4 rp4 = *reinterpret_cast<const uint4*>(res_proj + idx);
-                const __nv_bfloat162* rn2 = reinterpret_cast<const __nv_bfloat162*>(&rn4);
-                const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rp4);
-                float4 gp_lo = make_float4(
-                    __bfloat162float(rn2[0].x) * __bfloat162float(rp2[0].x),
-                    __bfloat162float(rn2[0].y) * __bfloat162float(rp2[0].y),
-                    __bfloat162float(rn2[1].x) * __bfloat162float(rp2[1].x),
-                    __bfloat162float(rn2[1].y) * __bfloat162float(rp2[1].y));
-                float4 gp_hi = make_float4(
-                    __bfloat162float(rn2[2].x) * __bfloat162float(rp2[2].x),
-                    __bfloat162float(rn2[2].y) * __bfloat162float(rp2[2].y),
-                    __bfloat162float(rn2[3].x) * __bfloat162float(rp2[3].x),
-                    __bfloat162float(rn2[3].y) * __bfloat162float(rp2[3].y));
-                *reinterpret_cast<float4*>(sm_gp + idx)      = gp_lo;
-                *reinterpret_cast<float4*>(sm_gp + idx + 4u) = gp_hi;
-            }
-        }
+        preload_residual_norm(tid, n, out_norm, res_norm, res_proj, sm_on, sm_gp);
         __syncthreads();
     }
     pdl_wait();
@@ -430,6 +453,9 @@ __device__ __forceinline__ void ar_store_quant(const float (&yl)[8], const float
     }
 }
 
+#if KIMI_AST_RIDES
+template <bool AstEarly>
+#endif
 __global__ __launch_bounds__(AR_CL_THREADS)
 void kimi_attn_res_norm_cluster_kernel(
     AttnResPtrs ptrs,
@@ -447,7 +473,15 @@ void kimi_attn_res_norm_cluster_kernel(
     namespace cg = cooperative_groups;
     const uint32_t m = d_state ? d_state->active_rows : explicit_m;
     const bool do_zero = (zero_bank_dst != nullptr && blockIdx.y < zero_rows);
-    if (blockIdx.y >= m && !do_zero) return;  // uniform across the cluster (same blockIdx.y)
+#if KIMI_AST_RIDES
+    if constexpr (AstEarly) pdl_launch_dependents();
+#endif
+    if (blockIdx.y >= m && !do_zero) {
+#if KIMI_AST_RIDES
+        if constexpr (AstEarly) pdl_wait();
+#endif
+        return;
+    }  // uniform across the cluster (same blockIdx.y)
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t n = ptrs.num_cands;
     const uint32_t tid = threadIdx.x, lw = tid >> 5u, lane = tid & 31u;
@@ -609,6 +643,7 @@ static bool ar_cluster_rejected(cudaError_t err) {
            err == cudaErrorInvalidConfiguration || err == cudaErrorLaunchOutOfResources;
 }
 
+template <bool AstEarly = false>
 static cudaError_t ar_cluster_supported(const cudaLaunchConfig_t& cfg, bool& supported) {
     const cudaError_t pending = cudaPeekAtLastError();
     if (pending != cudaSuccess) return pending;
@@ -627,7 +662,7 @@ static cudaError_t ar_cluster_supported(const cudaLaunchConfig_t& cfg, bool& sup
         return cudaSuccess;
     }
     int active = 0;
-    cudaError_t err = cudaOccupancyMaxActiveClusters(&active, kimi_attn_res_norm_cluster_kernel, &cfg);
+    cudaError_t err = cudaOccupancyMaxActiveClusters(&active, KIMI_AST_ATTN_DISPATCH(kimi_attn_res_norm_cluster_kernel), &cfg);
     if (err != cudaSuccess) {
         if (!ar_cluster_rejected(err) && err != cudaErrorInvalidValue) return err;
         (void)cudaGetLastError();
@@ -663,6 +698,7 @@ bool attn_res_cluster_active() {
     return ar_cluster_supported(ar_cluster_config(1u, nullptr, attr), supported) == cudaSuccess && supported;
 }
 
+template <bool AstEarly = false>
 static cudaError_t ar_launch(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,
@@ -694,13 +730,13 @@ static cudaError_t ar_launch(
         attrs[1].val.programmaticStreamSerializationAllowed = 1;
         const cudaLaunchConfig_t occ_cfg = ar_cluster_config(eff_rows, stream, attrs[0]);
         bool supported = false;
-        cudaError_t err = ar_cluster_supported(occ_cfg, supported);
+        cudaError_t err = ar_cluster_supported<AstEarly>(occ_cfg, supported);
         if (err != cudaSuccess) return err;
         if (supported) {
             cudaLaunchConfig_t cfg = occ_cfg;
             cfg.attrs = attrs;
             cfg.numAttrs = 2u;
-            err = cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
+            err = cudaLaunchKernelEx(&cfg, KIMI_AST_ATTN_DISPATCH(kimi_attn_res_norm_cluster_kernel), ptrs, res_norm, res_proj, out_norm,
                                      out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m, zero_bank_dst, zero_rows);
             if (!ar_cluster_rejected(err)) return err;
             (void)cudaGetLastError();  // cluster could not be scheduled, retry the row on this stream
@@ -708,7 +744,7 @@ static cudaError_t ar_launch(
     }
     uint32_t grid_m = (eff_rows > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : eff_rows;
     return launch_pdl_if(eff_rows <= KIMI_MAX_DECODE_M, dim3(grid_m), dim3(AR_THREADS), 0u, stream,
-                         kimi_attn_res_norm_kernel,
+                         KIMI_AST_ATTN_DISPATCH(kimi_attn_res_norm_kernel),
                          ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
                          ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
                          ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
@@ -734,6 +770,7 @@ cudaError_t launch_attn_res_norm(
     return ar_latch(ar_launch(ptrs, res_norm, res_proj, out_norm, out_bf16, out_fp8, out_fp8_scales,
                               d_state, explicit_m, stream, impl, zero_bank_dst, zero_rows));
 }
+#undef KIMI_AST_ATTN_DISPATCH
 
 // ============================================================================
 // 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
@@ -1028,6 +1065,33 @@ __device__ __forceinline__ void warp_bitonic_sort32_desc(float& v, uint32_t& e, 
         }
     }
 }
+
+
+#if KIMI_AST_RIDES
+__global__ __launch_bounds__(256, 4)
+void kimi_router_local_topk16_kernel(
+    const float* __restrict__ logits,     // [M, 896] (first router_count valid)
+    const float* __restrict__ bias,       // [router_count]
+    uint32_t router_offset,
+    uint32_t router_count,
+    RouterCand* __restrict__ out_cands,   // [M, 16]
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m);
+#include "ast_rides.cuh"
+
+void ast_rides_block(const AttnResPtrs& ap,
+    const __nv_bfloat16* rn, const __nv_bfloat16* rp, const __nv_bfloat16* on,
+    __nv_bfloat16* x, uint8_t* xq, uint8_t* xs, const KimiStepState* state,
+    uint32_t m, cudaStream_t st, Fp8Seg dp, const __nv_bfloat16* wr,
+    const float* bias, uint32_t offset,uint32_t count,RouterCand* top,float* scratch)
+{
+    const auto err=ar_latch(ar_launch<(KIMI_AST_RIDES>=4)>(ap,rn,rp,on,x,xq,xs,state,m,st,AttnResImpl::Auto,
+                                      nullptr,0u));
+    if(err!=cudaSuccess) return;
+    constexpr int sh=(KIMI_AST_RIDES==2 || KIMI_AST_RIDES==4) ? 0 : 8;
+    (void)ar_latch(ast_launch_rides<sh>(xq,xs,dp,x,wr,bias,offset,count,top,scratch,state,m,st));
+}
+#endif
 
 __global__ __launch_bounds__(256, 4)
 void kimi_router_local_topk16_kernel(

@@ -3,6 +3,10 @@
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_turbo.cuh"
 
+#ifndef KIMI_AST_MXQUAD
+#define KIMI_AST_MXQUAD 0
+#endif
+
 namespace kimi_v7 {
 
 bool Mxfp8WeightV7::alloc(uint32_t n, uint32_t k) {
@@ -130,9 +134,82 @@ void repack_mxfp8_v7_kernel(
 struct alignas(16) Smem128x256 {
     uint8_t  a[3][128][64];     // 24,576 B (XOR-swizzled seg ^ (r & 3))
     uint2    b[3][32][2][32];   // 49,152 B ([stage][tile8 0..31][kb 0..1][lane 0..31] -> 0 bank conflicts!)
+#if KIMI_AST_MXQUAD
+    // Each uint32 holds four consecutive scale bytes of a single activation row.
+    uint16_t sa[8][128][2];
+#else
     uint16_t sa[128][16];       //  4,096 B (16 K=64 steps coalesced uint4)
+#endif
     uint16_t sb[3][256];        //  1,536 B (s_kb0 | s_kb1<<8)
 };  // Total = 79,360 B <= 101,376 B!
+
+#if KIMI_AST_MXQUAD
+static_assert(sizeof(Smem128x256) == 79360u, "No extra MXFP8 scratch");
+template <uint16_t BYTE, uint16_t PA, uint16_t TB>
+__device__ __forceinline__ void ast_mx_mma(
+    float d[4], uint2 a0, uint2 a1, uint2 b, uint32_t sfa, uint32_t sfb)
+{
+    static_assert(BYTE < 2 && PA < 2 && TB < 4, "packed selector bounds");
+    // PTX ISA 9, block_scale 1X. Select A lane pair PA and B lane TB in each
+    // quad. One instruction consumes the low byte, the next K step the high.
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0.x), "r"(a1.x), "r"(a0.y), "r"(a1.y), "r"(b.x), "r"(b.y),
+          "r"(sfa), "h"(BYTE), "h"(PA), "r"(sfb), "h"(BYTE), "h"(TB));
+}
+
+template <uint32_t BYTE, uint32_t NI>
+__device__ __forceinline__ void ast_mx_n(
+    float acc[4][8][4], const uint2 a0[4], const uint2 a1[4], uint2 b, const uint32_t sa[2], uint32_t sb)
+{
+    ast_mx_mma<BYTE, 0, NI & 3u>(acc[0][NI], a0[0], a1[0], b, sa[0], sb);
+    ast_mx_mma<BYTE, 1, NI & 3u>(acc[1][NI], a0[1], a1[1], b, sa[0], sb);
+    ast_mx_mma<BYTE, 0, NI & 3u>(acc[2][NI], a0[2], a1[2], b, sa[1], sb);
+    ast_mx_mma<BYTE, 1, NI & 3u>(acc[3][NI], a0[3], a1[3], b, sa[1], sb);
+}
+
+template <uint32_t BYTE>
+__device__ __forceinline__ void ast_mx_part(
+    float acc[4][8][4], const Smem128x256& sm, uint32_t cur, uint32_t wy, uint32_t t8_base,
+    uint32_t lane, const uint32_t sa[2], const uint32_t sb[2])
+{
+    const uint32_t g = lane >> 2u, t = lane & 3u;
+    const uint32_t seg = 2u * BYTE + (t & 1u), h8 = (t >> 1u) * 8u;
+    uint2 a0[4], a1[4];
+#pragma unroll
+    for (uint32_t mi = 0u; mi < 4u; mi++) {
+        const uint32_t r0 = wy * 64u + mi * 16u + g, r1 = r0 + 8u;
+        a0[mi] = *reinterpret_cast<const uint2*>(&sm.a[cur][r0][((seg ^ (r0 & 3u)) << 4u) + h8]);
+        a1[mi] = *reinterpret_cast<const uint2*>(&sm.a[cur][r1][((seg ^ (r1 & 3u)) << 4u) + h8]);
+    }
+    // Constant selectors, independent of the compiler's loop unroll decisions.
+    ast_mx_n<BYTE, 0>(acc, a0, a1, sm.b[cur][t8_base + 0u][BYTE][lane], sa, sb[0]);
+    ast_mx_n<BYTE, 1>(acc, a0, a1, sm.b[cur][t8_base + 1u][BYTE][lane], sa, sb[0]);
+    ast_mx_n<BYTE, 2>(acc, a0, a1, sm.b[cur][t8_base + 2u][BYTE][lane], sa, sb[0]);
+    ast_mx_n<BYTE, 3>(acc, a0, a1, sm.b[cur][t8_base + 3u][BYTE][lane], sa, sb[0]);
+    ast_mx_n<BYTE, 4>(acc, a0, a1, sm.b[cur][t8_base + 4u][BYTE][lane], sa, sb[1]);
+    ast_mx_n<BYTE, 5>(acc, a0, a1, sm.b[cur][t8_base + 5u][BYTE][lane], sa, sb[1]);
+    ast_mx_n<BYTE, 6>(acc, a0, a1, sm.b[cur][t8_base + 6u][BYTE][lane], sa, sb[1]);
+    ast_mx_n<BYTE, 7>(acc, a0, a1, sm.b[cur][t8_base + 7u][BYTE][lane], sa, sb[1]);
+}
+
+__device__ __forceinline__ void ast_mx_step(
+    float acc[4][8][4], const Smem128x256& sm, uint32_t cur, uint32_t wy, uint32_t t8_base,
+    uint32_t lane, uint32_t ps)
+{
+    const uint32_t g = lane >> 2u, t = lane & 3u;
+    // In a quad, A lanes 0,1 supply rows g and g+8 of the even M tile.
+    // Lanes 2,3 do the same for the odd M tile. B lane t supplies N tile t.
+    const uint32_t row = (wy * 64u + t * 8u + g) ^ ((ps & 8u) << 1u);
+    const uint32_t col = (t8_base + t) * 8u + g;
+    uint32_t sa[2] = {sm.sa[ps >> 1u][row][ps & 1u], sm.sa[ps >> 1u][row + 32u][ps & 1u]};
+    uint32_t sb[2] = {sm.sb[cur][col], sm.sb[cur][col + 32u]};
+    ast_mx_part<0>(acc, sm, cur, wy, t8_base, lane, sa, sb);
+    ast_mx_part<1>(acc, sm, cur, wy, t8_base, lane, sa, sb);
+}
+#endif
 
 struct QkvgSplitPtrs {
     __nv_bfloat16* p0;
@@ -151,8 +228,7 @@ void dense_mxfp8_128x256_3stage_kernel(
     __nv_bfloat16* __restrict__ out,    // [M, N]
     QkvgSplitPtrs qkvg_out,
     uint32_t M, uint32_t N, uint32_t K,
-    uint32_t grid_m, uint32_t grid_n)
-{
+    uint32_t grid_m, uint32_t grid_n) {
     constexpr uint32_t GROUP_M = 8u;
     uint32_t bid = blockIdx.x;
     uint32_t group_tiles = GROUP_M * grid_n;
@@ -174,7 +250,9 @@ void dense_mxfp8_128x256_3stage_kernel(
     uint32_t wx   = warp & 3u;   // 0..3 (N: 64 cols/warp)
     uint32_t g    = lane >> 2u;  // 0..7
     uint32_t t    = lane & 3u;   // 0..3
+#if !KIMI_AST_MXQUAD
     bool odd      = (lane & 1u) != 0u;
+#endif
 
     uint32_t m_cta  = tm * 128u;
     uint32_t n_cta  = tn * 256u;
@@ -217,15 +295,30 @@ void dense_mxfp8_128x256_3stage_kernel(
         uint32_t c_half  = (tid & 1u) * 16u;
         if (sa_u4 && rem >= 32u) {
             uint32_t gr = m_cta + r_local;
+#if KIMI_AST_MXQUAD
+            // The two half-rows of a warp use opposite banks for their four stores.
+            const uint4 v = (gr < M)
+                ? *reinterpret_cast<const uint4*>(xs + uint64_t(gr) * KB + k0 + c_half) : pad_sa;
+            const uint32_t sr = r_local ^ c_half, q = c_half >> 2u;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 0u][sr][0]) = v.x;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 1u][sr][0]) = v.y;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 2u][sr][0]) = v.z;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 3u][sr][0]) = v.w;
+#else
             *reinterpret_cast<uint4*>(&sm.sa[r_local][c_half >> 1u]) =
                 (gr < M) ? *reinterpret_cast<const uint4*>(xs + uint64_t(gr) * KB + k0 + c_half) : pad_sa;
+#endif
         } else if (tid < 128u) {
             uint32_t gr = m_cta + tid;
             for (uint32_t s = 0u; s < 16u; s++) {
                 uint32_t idx = k0 + 2u * s;
                 uint8_t s0 = (gr < M && idx < KB)      ? xs[uint64_t(gr) * KB + idx]      : 127u;
                 uint8_t s1 = (gr < M && idx + 1u < KB) ? xs[uint64_t(gr) * KB + idx + 1u] : 127u;
+#if KIMI_AST_MXQUAD
+                sm.sa[s >> 1u][tid ^ ((s & 8u) << 1u)][s & 1u] = uint16_t(s0) | (uint16_t(s1) << 8u);
+#else
                 sm.sa[tid][s] = uint16_t(s0) | (uint16_t(s1) << 8u);
+#endif
             }
         }
     };
@@ -294,10 +387,12 @@ void dense_mxfp8_128x256_3stage_kernel(
         kimi::cp_async_commit();
     };
 
+#if !KIMI_AST_MXQUAD
     uint32_t seg0 = t & 1u;
     uint32_t seg1 = 2u + (t & 1u);
     uint32_t h8   = (t >> 1u) * 8u;
 
+#endif
     load_scales_a_16(0u);
     load_stage(0u, 0u);
     if (P > 1u) load_stage(1u, 1u);
@@ -319,6 +414,9 @@ void dense_mxfp8_128x256_3stage_kernel(
             load_stage(nxt2, p + 2u);
         }
 
+#if KIMI_AST_MXQUAD
+        ast_mx_step(acc, sm, cur, wy, t8_base, lane, ps);
+#else
         // --- Pass kb0 (k = 0..31) ---
         uint2 a0[4], a1[4];
         uint32_t sfa[4];
@@ -381,6 +479,7 @@ void dense_mxfp8_128x256_3stage_kernel(
             s_cur = s_nxt;
         }
 
+#endif
         if (p + 2u < P) {
             kimi::cp_async_wait<1>();
         } else if (p + 1u < P) {
@@ -1419,8 +1518,7 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
     const uint8_t* __restrict__ xs,
     Mxfp8MultiParams params,
     uint32_t M, uint32_t K,
-    uint32_t grid_m, uint32_t total_grid_n)
-{
+    uint32_t grid_m, uint32_t total_grid_n) {
     constexpr uint32_t GROUP_M = 8u;
     uint32_t bid = blockIdx.x;
     uint32_t group_tiles = GROUP_M * total_grid_n;
@@ -1459,7 +1557,9 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
     uint32_t wx   = warp & 3u;
     uint32_t g    = lane >> 2u;
     uint32_t t    = lane & 3u;
+#if !KIMI_AST_MXQUAD
     bool odd      = (lane & 1u) != 0u;
+#endif
 
     uint32_t m_cta  = tm * 128u;
     uint32_t n_cta  = tn * 256u;
@@ -1502,15 +1602,30 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
         uint32_t c_half  = (tid & 1u) * 16u;
         if (sa_u4 && rem >= 32u) {
             uint32_t gr = m_cta + r_local;
+#if KIMI_AST_MXQUAD
+            // The two half-rows of a warp use opposite banks for their four stores.
+            const uint4 v = (gr < M)
+                ? *reinterpret_cast<const uint4*>(xs + uint64_t(gr) * KB + k0 + c_half) : pad_sa;
+            const uint32_t sr = r_local ^ c_half, q = c_half >> 2u;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 0u][sr][0]) = v.x;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 1u][sr][0]) = v.y;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 2u][sr][0]) = v.z;
+            *reinterpret_cast<uint32_t*>(&sm.sa[q + 3u][sr][0]) = v.w;
+#else
             *reinterpret_cast<uint4*>(&sm.sa[r_local][c_half >> 1u]) =
                 (gr < M) ? *reinterpret_cast<const uint4*>(xs + uint64_t(gr) * KB + k0 + c_half) : pad_sa;
+#endif
         } else if (tid < 128u) {
             uint32_t gr = m_cta + tid;
             for (uint32_t s = 0u; s < 16u; s++) {
                 uint32_t idx = k0 + 2u * s;
                 uint8_t s0 = (gr < M && idx < KB)      ? xs[uint64_t(gr) * KB + idx]      : 127u;
                 uint8_t s1 = (gr < M && idx + 1u < KB) ? xs[uint64_t(gr) * KB + idx + 1u] : 127u;
+#if KIMI_AST_MXQUAD
+                sm.sa[s >> 1u][tid ^ ((s & 8u) << 1u)][s & 1u] = uint16_t(s0) | (uint16_t(s1) << 8u);
+#else
                 sm.sa[tid][s] = uint16_t(s0) | (uint16_t(s1) << 8u);
+#endif
             }
         }
     };
@@ -1576,10 +1691,12 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
         kimi::cp_async_commit();
     };
 
+#if !KIMI_AST_MXQUAD
     uint32_t seg0 = t & 1u;
     uint32_t seg1 = 2u + (t & 1u);
     uint32_t h8   = (t >> 1u) * 8u;
 
+#endif
     load_scales_a_16(0u);
     load_stage(0u, 0u);
     if (P > 1u) load_stage(1u, 1u);
@@ -1601,6 +1718,9 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
             load_stage(nxt2, p + 2u);
         }
 
+#if KIMI_AST_MXQUAD
+        ast_mx_step(acc, sm, cur, wy, t8_base, lane, ps);
+#else
         uint2 a0[4], a1[4];
         uint32_t sfa[4];
 #pragma unroll
@@ -1661,6 +1781,7 @@ void dense_mxfp8_128x256_multi_3stage_kernel(
             s_cur = s_nxt;
         }
 
+#endif
         if (p + 2u < P) {
             kimi::cp_async_wait<1>();
         } else if (p + 1u < P) {

@@ -25,6 +25,24 @@
 
 namespace kimi_prefill_v7 {
 
+#ifndef KIMI_AST_QPART
+#define KIMI_AST_QPART 0
+#endif
+#if KIMI_AST_QPART == 2
+// Logical positions are below 49152. UINT_MAX is the mask value. The
+// BF16 all-gather below transports opaque bytes, with no arithmetic.
+static __global__ void ast_qpos_pack(const uint32_t* src, uint16_t* dst, uint32_t n) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        dst[i] = static_cast<uint16_t>(src[i]);
+}
+static __global__ void ast_qpos_expand(const uint16_t* src, uint32_t* dst, uint32_t n) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const uint32_t p = src[i];
+        dst[i] = p == 0xffffu ? 0xffffffffu : p;
+    }
+}
+#endif
+
 #if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
 KimiFastStatus PrefillReplicaSet::report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync) const {
     if (!down) return KIMI_FAST_OK;
@@ -3800,6 +3818,36 @@ struct PrefillChunk {
         return StageRepack::kReady;
     }
 
+    // The rank computing a query group is the sole reader of those indexer rows.
+    // Keep Q_B replicated. Preserve the same TC kernel by rounding out to 128
+    // and never moving from the 128x256 to the 128x128 launch geometry.
+    bool ast_qproject = false;
+    uint32_t ast_qlo = 0u, ast_qhi = 0u;
+    bool ast_maybe_project_q(const uint8_t* xq, const uint8_t* xs, const kimi_v7::Mxfp8MultiSeg* g,
+                             uint32_t segments, uint32_t m, uint32_t k) {
+        auto full = [&]() { return kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, g, segments, m, k, st); };
+        if (k != 1536u || segments != 2u || m < 256u || !ast_qproject ||
+            g[0].N != 3072u || g[1].N != 4096u) return full();
+        const uint32_t r0 = xq == ws.mla_qr_fp8 ? 0u : pp_M0;
+        if (r0 + m > M || xq != ws.mla_qr_fp8 + size_t(r0) * k ||
+            xs != ws.mla_qr_sc + size_t(r0) * (k / 32u) || g[1].out != ws.idx_q + size_t(r0) * g[1].N)
+            return full();
+        const uint32_t begin = std::max(r0, ast_qlo), end = std::min(r0 + m, ast_qhi);
+        if (begin >= end) return kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, g, 1u, m, k, st);
+        uint32_t lo = (begin - r0) & ~127u;
+        uint32_t hi = std::min(m, ((end - r0) + 127u) & ~127u);
+        if (hi - lo < 256u) {
+            if (lo) lo -= 128u;
+            hi = std::min(m, std::max(hi, lo + 256u));
+        }
+        if (hi - lo < 256u || hi - lo == m) return full();
+        if (!kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, g, 1u, m, k, st)) return false;
+        kimi_v7::Mxfp8MultiSeg iq = g[1];
+        iq.out += size_t(lo) * iq.N;
+        return kimi_v7::launch_dense_mxfp8_multi_v7(xq + size_t(lo) * k, xs + size_t(lo) * (k / 32u),
+                                                     &iq, 1u, hi - lo, k, st);
+    }
+
     bool try_run_mxfp8_multi(const uint8_t* xq, const uint8_t* xs,
                              const RawMxfp8Seg* rsegs, uint32_t num_segs,
                              uint32_t m_rows, uint32_t K,
@@ -3831,7 +3879,7 @@ struct PrefillChunk {
                     rsegs[s].N
                 };
             }
-            if (!kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, gem, num_segs, m_rows, K, st)) {
+            if (!ast_maybe_project_q(xq, xs, gem, num_segs, m_rows, K)) {
                 out_launch_ok = false;
                 return true;
             }
@@ -3875,7 +3923,7 @@ struct PrefillChunk {
             gem[s] = {dw, ds, rsegs[s].out, rsegs[s].N};
         }
         if (!kimi_v7::launch_repack_mxfp8_multi_v7(rep, num_segs, K, st) ||
-            !kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, gem, num_segs, m_rows, K, st)) {
+            !ast_maybe_project_q(xq, xs, gem, num_segs, m_rows, K)) {
             out_launch_ok = false;
             return true;
         }
@@ -3898,8 +3946,24 @@ struct PrefillChunk {
             gem[s]     = cache.segs[s];
             gem[s].out = outs[s];
         }
-        return kimi_v7::launch_dense_mxfp8_multi_v7(xq, xs, gem, cache.num_segs, m_rows, cache.K, st);
+        return ast_maybe_project_q(xq, xs, gem, cache.num_segs, m_rows, cache.K);
     }
+
+#if KIMI_AST_QPART
+    // Each query is independent after the K table has been gathered. Share
+    // work in rows, use the same local TC + exact top-k and gather only the
+    // selected logical positions. Do not mix with packed or callback paths.
+    bool ast_query_split(uint32_t rows, uint32_t end) const {
+        return !legacy_dsa && seq_sp && collectives.sp_ranks == KIMI_TP_RANKS &&
+            rows >= 1024u && rows <= 4096u && end <= 49152u &&
+            end <= ws.sh_tmp_cap && end <= ws.sh_tmp_dsa_cap &&
+            args.comm_mem && args.comm_mem->prefill_peer_bytes >= KIMI_IDX_KEEP * 4u
+#if KIMI_PACKED_PREFILL
+            && !paired
+#endif
+            ;
+    }
+#endif
 
     void compute_mla_dispatch(const kimi::LoadedLayer& L, uint32_t kv_start_pos, uint32_t full_m,
                               bool& need_dsa, bool& use_sharded_bulk, bool& use_sharded_2stage) {
@@ -3950,7 +4014,11 @@ struct PrefillChunk {
         // A later split may use the complete table on the one-stage gather: unpack
         // masks pos >= prefix_len, and the append writes every new contiguous row.
         // Preserve the historical callback whenever the full two-stage path is ineligible.
-        if (use_sharded_2stage && !legacy_dsa && sub_tot_kv <= dsa_policy.two_stage &&
+        if (use_sharded_2stage && !legacy_dsa && (sub_tot_kv <= dsa_policy.two_stage
+#if KIMI_AST_QPART
+            || ast_query_split(full_m, sub_tot_kv)
+#endif
+            ) &&
             sub_tot_kv <= ws.sh_tmp_cap && sub_tot_kv <= ws.sh_tmp_dsa_cap
 #if KIMI_PACKED_PREFILL
             && !paired
@@ -3965,6 +4033,22 @@ struct PrefillChunk {
         if (args.sharded_bulk_kv && args.sharded_bulk_kv->early_two_stage && !use_sharded_2stage &&
             can_bulk(std::min({kimi_v7::legacy_dsa_dispatch.two_stage, ws.sh_tmp_cap, ws.sh_tmp_dsa_cap})))
             use_sharded_bulk = true;
+#endif
+#if KIMI_AST_QPART && !KIMI_PREFILL_DSA_THRESH_CHECK
+        // Every call selecting MLA computes the dispatch anew, including
+        // ping-pong H0 and H1. Never omit any rows of a sub-tile or a reference.
+        ast_qproject = false;
+        if (use_sharded_bulk && need_dsa && full_m == M && kv_start_pos == start_pos &&
+            ast_query_split(full_m, sub_tot_kv)) {
+            const uint32_t dense = kv_start_pos < KIMI_IDX_KEEP ?
+                std::min(full_m, KIMI_IDX_KEEP - kv_start_pos) : 0u;
+            const uint32_t qcount = full_m - dense;
+            if (qcount >= 1024u) {
+                ast_qlo = dense + kimi_comm_v5_owner_row_begin(sp_rank, qcount, collectives.sp_ranks);
+                ast_qhi = ast_qlo + kimi_comm_v5_owner_row_count(sp_rank, qcount, collectives.sp_ranks);
+                ast_qproject = true;
+            }
+        }
 #endif
     }
 
@@ -5191,8 +5275,18 @@ struct PrefillChunk {
             }
 
             const uint32_t dsa_slab = ws.cfg.dsa_slab_m;
-            for (uint32_t q0 = dense_m; q0 < tile.sub_m; q0 += dsa_slab) {
-                uint32_t qm = std::min<uint32_t>(dsa_slab, tile.sub_m - q0);
+            uint32_t q_begin = dense_m, q_end = tile.sub_m;
+#if KIMI_AST_QPART
+            const uint32_t q_total = tile.sub_m - dense_m;
+            const bool split_queries = use_sharded_bulk && q_total >= 1024u &&
+                                       ast_query_split(tile.sub_m, tile.sub_tot_kv);
+            if (split_queries) {
+                q_begin += kimi_comm_v5_owner_row_begin(sp_rank, q_total, collectives.sp_ranks);
+                q_end = q_begin + kimi_comm_v5_owner_row_count(sp_rank, q_total, collectives.sp_ranks);
+            }
+#endif
+            for (uint32_t q0 = q_begin; q0 < q_end; q0 += dsa_slab) {
+                uint32_t qm = std::min<uint32_t>(dsa_slab, q_end - q0);
                 uint32_t slab_start_pos = tile.kv_start_pos + q0;
                 uint32_t slab_kv_len    = slab_start_pos + qm;
                 kimi_v7::DsaPruneStats pstats{};
@@ -5215,6 +5309,38 @@ struct PrefillChunk {
                 }
             }
 
+#if KIMI_AST_QPART
+            if (split_queries) {
+#if KIMI_PREFILL_DSA_THRESH_CHECK
+                if (!sp_rank && tile.mla_idx == 0u)
+                    std::fprintf(stderr, "[ast-qpart] q=%u end=%u wire=%u\n",
+                                 q_total, tile.sub_tot_kv, KIMI_AST_QPART == 2 ? 16u : 32u);
+#endif
+                auto* local = ws.dsa_topk_pos + size_t(q_begin) * KIMI_IDX_KEEP;
+                auto* global = ws.dsa_topk_pos + size_t(dense_m) * KIMI_IDX_KEEP;
+                // The collective stages the local slice before writing any rows.
+                // Multi-wave gathers cover disjoint offsets on each owner.
+                tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+#if KIMI_AST_QPART == 2
+                    // idx_q has finished scoring on this rank and will be regenerated
+                    // for the next MLA layer. Capacity >= 4096 BF16 words per input row.
+                    static_assert(KIMI_IDX_HEADS * KIMI_IDX_DIM >= KIMI_IDX_KEEP);
+                    {
+                        auto* packed = reinterpret_cast<uint16_t*>(ws.idx_q);
+                        auto* own = packed + size_t(q_begin - dense_m) * KIMI_IDX_KEEP;
+                        ast_qpos_pack<<<256, 256, 0, st>>>(local, own, (q_end - q_begin) * KIMI_IDX_KEEP);
+                        collectives.comm_sp_ag_bf16(reinterpret_cast<const __nv_bfloat16*>(own), nullptr, nullptr,
+                            reinterpret_cast<__nv_bfloat16*>(packed), nullptr, nullptr, q_total, KIMI_IDX_KEEP, st);
+                        ast_qpos_expand<<<256, 256, 0, st>>>(packed, global, q_total * KIMI_IDX_KEEP);
+                        return;
+                    }
+#endif
+                    collectives.comm_sp_ag_bf16(reinterpret_cast<const __nv_bfloat16*>(local), nullptr, nullptr,
+                        reinterpret_cast<__nv_bfloat16*>(global), nullptr, nullptr, q_total, 2u * KIMI_IDX_KEEP, st);
+                });
+                if (cudaGetLastError() != cudaSuccess) return fail_cuda("dsa_owner_gather", l);
+            }
+#endif
             if (tile.use_absorbed_sparse) {
                 prof_mla_path = use_sharded_bulk ? "1s_abs" : "loc_abs";
                 uint32_t abs_slab = std::min<uint32_t>(tile.abs_max_m, 2048u);

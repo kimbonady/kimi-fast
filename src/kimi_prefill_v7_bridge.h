@@ -145,7 +145,7 @@ struct PrefillReplicaSet {
     KimiFastStatus report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync = cudaSuccess) const;
 #endif
     bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
-    bool                router = false;  // ... and of the router (implies shared)
+    bool                router = false;  // at least one layer, validated per layer by rt_rep()
     uint32_t            ranks  = 0u;
     kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data
     PrefillReplicaLayer layers[KIMI_NUM_LAYERS] = {};
@@ -162,6 +162,33 @@ struct PrefillReplicaLayout {
     uint32_t indices[KIMI_NUM_LAYERS]{};
     uint32_t count = 0;
 
+    // Retain full shared shards everywhere and router shards only on an agreed prefix.
+    uint32_t router_prefix = KIMI_NUM_LAYERS;
+#if KIMI_AST_PAGE_VOTE
+#if !KIMI_AST_ROUTER_PREFIX
+#error "Page vote requires the unified router-prefix layout"
+#endif
+    // Only the engine vote supplies a limit. Direct callers retain their
+    // existing behavior unless they explicitly supply a budget.
+    uint64_t max_retained = ~uint64_t(0);
+    static uint64_t remaining(uint64_t ceiling,uint64_t used,
+                              uint64_t available,uint64_t future,uint64_t floor) {
+        if(used>ceiling || future>available || floor>available-future)return 0;
+        const uint64_t cap=ceiling-used, physical=available-future-floor;
+        return cap<physical?cap:physical;
+    }
+    bool fits_retained(uint64_t n) const {
+        constexpr uint64_t g=KIMI_HUGEPAGE_ALIGN;
+        static_assert(g && !(g&(g-1u)));
+        // HostNumaBuf tries to round to at least a huge page. If the
+        // actual VMM granularity is larger, allocate() checks it again.
+        return n && n<=(max_retained & ~(g-1u));
+    }
+#endif
+    uint64_t retained_bytes(uint32_t n, uint32_t ranks) const {
+        const uint64_t kept = n < router_prefix ? n : router_prefix;
+        return (uint64_t(n) * REP_SH_BLOB_BYTES + kept * REP_RT_BLOB_BYTES) * (ranks - 1u);
+    }
     uint64_t peer_bytes(uint32_t ranks, bool with_router) const;
 };
 

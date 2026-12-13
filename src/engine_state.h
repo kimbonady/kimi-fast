@@ -1880,7 +1880,11 @@ struct KimiEngine {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
+#if KIMI_AST_RATE_TABLE>=3
+    static constexpr uint32_t verify_caps[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16};
+#else
     static constexpr uint32_t verify_caps[] = {1, 4, 6, 8, 10, 12, 16};
+#endif
 #if KIMI_TREE_DEEP_CHAIN
     static_assert(verify_caps[std::size(verify_caps) - 2u] == KIMI_ROUTED_FUSE_MAX_ROWS,
                   "the last fused static bucket must match routed reduce/AR/norm dispatch");
@@ -1933,7 +1937,16 @@ struct KimiEngine {
     void check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
                                uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
 #endif
+#if KIMI_AST_ALTO
+#if !KIMI_AST_JET || KIMI_MOE_DOWN_PIPELINED
+#error "ALTO requires short JET and the non-pipelined C1 path"
+#endif
+    static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
+    static_assert(KIMI_L2_PF_BYTES==(8u<<20));
+    static constexpr unsigned l2_layouts = 2u;  // 0 is unchanged
+#else
     static constexpr unsigned l2_layouts = 1u + (KIMI_MOE_DOWN_PIPELINED != 0);
+#endif
     decode_l2::Windows attn_windows[l2_layouts][KIMI_NUM_LAYERS]{};
     bool init_attn_windows(decode_l2::Plan* device);
     const decode_l2::Windows* moe_lookahead(uint32_t l, uint32_t rows) const {
@@ -1962,12 +1975,12 @@ struct KimiEngine {
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
                              ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false),
                              bool in_graph = false,
-                             bool short_decode = false);
+                             bool short_decode = false, bool ast_static = false);
 #else
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
                              ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false),
-                             bool short_decode = false);  // short_decode: KIMI_C1_SHORT_UNFUSED
+                             bool short_decode = false, bool ast_static = false);  // short_decode: KIMI_C1_SHORT_UNFUSED
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     uint8_t* short_ref = nullptr;  // [12, 3584] quantized bytes followed by [12, 112] scales
@@ -1976,6 +1989,10 @@ struct KimiEngine {
     unsigned long long short_steps = 0;
     bool short_check_report(bool release, bool launched = true);
 #endif
+    cudaEvent_t record_embedding(cudaStream_t st, uint32_t max_m, ProfileAcc* prof);
+    void record_output_head(cudaStream_t st, uint32_t max_m, uint32_t bank_cnt,
+                            bool opt_tap_ov, bool fc_sharded, uint32_t fc_cnt,
+                            bool with_greedy_argmax, ProfileAcc* prof, cudaEvent_t e_cur);
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true, bool short_decode = false);

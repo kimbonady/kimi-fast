@@ -12,7 +12,11 @@ pub enum IncrementalTokenize {
     Check,
 }
 
+#[path = "parallel_tokenizer.rs"]
+mod parallel_prompt;
+
 pub struct KimiTokenizer {
+    block_safe: bool,
     inner: tokenizers::Tokenizer,
     reserved: ReservedMarkers,
     chat_cache: Option<ChatCache>,
@@ -34,11 +38,6 @@ impl KimiTokenizer {
             let compat = dir.join("tokenizer-compat").join("tokenizer.json");
             if compat.is_file() { compat } else { fast }
         };
-        if mode == IncrementalTokenize::Off {
-            return tokenizers::Tokenizer::from_file(&path)
-                .map(Self::from_tokenizer)
-                .map_err(|e| format!("failed to open {}: {e}", path.display()));
-        }
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         Self::from_bytes_with_mode(&bytes, mode)
@@ -56,6 +55,7 @@ impl KimiTokenizer {
         let inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|e| format!("failed to parse tokenizer json: {e}"))?;
         let mut tok = Self::from_tokenizer(inner);
+        tok.block_safe = parallel_prompt::enabled(&tok.inner, bytes);
         if mode != IncrementalTokenize::Off {
             if consistent_added_tokens(bytes) && tok.can_encode_frames() {
                 tok.chat_cache = Some(ChatCache::new(mode == IncrementalTokenize::Check));
@@ -100,6 +100,7 @@ impl KimiTokenizer {
             .collect();
         special_ids.sort_unstable();
         Self {
+            block_safe: false,
             reserved: ReservedMarkers::new(Self::marker_strings(&inner)),
             chat_cache: None,
             inner,
@@ -155,6 +156,11 @@ impl KimiTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        if self.block_safe
+            && let Some(ids) = parallel_prompt::encode(&self.inner, text)
+        {
+            return Ok(ids);
+        }
         let enc = self
             .inner
             .encode(text, false)

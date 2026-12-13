@@ -305,6 +305,45 @@ void release(SchedEngine* e, uint32_t sid) {
     sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
 }
 
+// A checkpoint can be retired while another batch is being prepared. Its private
+// KV page waits for the current epoch even when the KDA slot is already safe.
+void test_detached_checkpoint_pending() {
+    auto e = make_engine(0);
+    CHECK(e);
+    if (!e) return;
+    const auto prompt = make_prompt(kPage, 441);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const auto sid = run_prefill(e.get(), prompt);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        release(e.get(), sid);
+        // Keep the canonical radix page. The second publisher uses a different page.
+        if (!pass) CHECK(sched_v7_prefix_cache_reclaim_kda_slots(e.get(), 1) == 1);
+    }
+    const auto other = run_prefill(e.get(), make_prompt(1, 442));
+    CHECK(other != SCHED_INVALID_SEQ);
+    if (other == SCHED_INVALID_SEQ) return;
+    BatchedStepDescriptor batch{};
+    uint32_t rows[SCHED_MAX_SEQS]{};
+    rows[other] = 1;
+    CHECK(sched_v7_build_batch_active(e.get(), &other, 1, rows, nullptr, nullptr, 1, 0.7f, &batch, 0) == SCHED_OK);
+    CHECK(batch.step_epoch > e->completed_epoch);
+    SchedMemUsage usage{};
+    sched_v7_get_mem_usage(e.get(), &usage);
+    CHECK(!usage.kv_pages_retired_pending);
+    const auto used = usage.kv_pages_used;
+    CHECK(sched_v7_prefix_cache_reclaim_kda_slots(e.get(), 1) == 1);
+    sched_v7_reclaim_retired_slots(e.get(), batch.step_epoch - 1);
+    sched_v7_get_mem_usage(e.get(), &usage);
+    CHECK(!usage.kda_slots_retired_pending && !usage.seqs_retired_pending);
+    CHECK(usage.kv_pages_used == used);
+    CHECK(usage.kv_pages_retired_pending == 1);
+    sched_v7_reclaim_retired_slots(e.get(), batch.step_epoch);
+    sched_v7_get_mem_usage(e.get(), &usage);
+    CHECK(usage.kv_pages_used + 1 == used && !usage.kv_pages_retired_pending);
+    release(e.get(), other);
+}
+
 uint64_t evictions(const SchedEngine* e) {
     uint64_t n = 0;
     sched_v7_get_repl_head_stats(e, &n, nullptr, nullptr);
@@ -2051,6 +2090,7 @@ int main(int argc, char** argv) {
     CHECK(sched_v7_decision_policy_version(0u) == SCHED_V7_DECISION_POLICY_VERSION);
     CHECK(sched_v7_decision_policy_version(1u) ==
           SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP + 2u);
+    test_detached_checkpoint_pending();
     test_copy_stop_commit();
     test_copy_handoff_refusal();
     test_copy_handoff_ticket();

@@ -23,6 +23,9 @@ static __global__ void compare_projection(const uint8_t* actual, const uint8_t* 
 void KimiEngine::check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
                                        uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st) {
     if (!rows || rows > KIMI_MAX_VERIFY_ROWS) return;
+#if KIMI_AST_JET
+    AstJetScope ast_jet_stock_reference;
+#endif
     Fp8Seg ref[6];
     auto* out = l2_ref;
     for (uint32_t i = 0; i < n; ++i) {

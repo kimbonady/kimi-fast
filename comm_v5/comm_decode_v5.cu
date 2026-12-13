@@ -1193,7 +1193,11 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
     return sm_fok != 0u;
 }
 
+#if KIMI_AST_RIDES
+template <bool AddResidual = false, bool AstEarly = false>
+#else
 template <bool AddResidual = false>
+#endif
 __global__ __launch_bounds__(256, 2)
 void ar_bf16_fused_kernel(
     CommV5DevMem mem,
@@ -1363,6 +1367,9 @@ void ar_bf16_fused_kernel(
 
     const uint32_t parity   = static_cast<uint32_t>(wait_seq & 1ull);
 
+#if KIMI_AST_RIDES
+    if constexpr(AstEarly) kimi::pdl_launch_dependents();
+#endif
     if (!multi_cta_wait_peers(mem, gslot, wait_seq, tag, ar_rails, prefetch_ptr, prefetch_bytes,
                               &tr_first_rx, &tr_last_rx)) {
         return;
@@ -2064,6 +2071,32 @@ __device__ __forceinline__ void dr_fused_publish_work(
     }
 }
 
+#if (AST_SCHEDULE_PACK & 1)
+// The six local 16-candidate sets are ragged across ranks but fixed-width
+// inside one rank. Copy a dense row of vectors per 256 threads. Every record
+// contains exactly 12 uint4 words of candidates after its 72 or 76 data words.
+template<unsigned Pitch>
+__device__ __forceinline__ void ast_dr_copy(
+    uint8_t* dst, const __nv_bfloat16* down, const CommV5RouterCand* cands,
+    uint32_t rows, uint32_t tid) {
+    constexpr unsigned tail=12u;
+    static_assert(sizeof(CommV5RouterCand)*16u == sizeof(uint4)*tail);
+    static_assert(Pitch==72u || Pitch==76u);
+    const auto* x=reinterpret_cast<const uint4*>(down);
+    const auto* c=reinterpret_cast<const uint4*>(cands);
+    auto* out=reinterpret_cast<uint4*>(dst);
+#pragma unroll
+    for (unsigned j=0u;j<3u;++j) {
+        const auto i=tid+j*256u;
+        if (i<rows*(Pitch+tail)) {
+            const auto row=i/(Pitch+tail);
+            const auto col=i-row*(Pitch+tail);
+            out[i]=col<Pitch ? x[row*Pitch+col] : c[row*tail+col-Pitch];
+        }
+    }
+}
+#endif
+
 template <bool DrFast>
 __global__ __launch_bounds__(256, 2)
 void down_router_ag_fused_kernel(
@@ -2175,28 +2208,39 @@ void down_router_ag_fused_kernel(
             __syncthreads();
         }
     } else if (!single_stage || blockIdx.x == 0u) {
-        const uint32_t r0     = single_stage ? 0u : blockIdx.x;
-        const uint32_t r_step = single_stage ? 1u : gridDim.x;
-        for (uint32_t row = r0; row < rows; row += r_step) {
-            uint8_t* dst_row              = send_base + uint64_t(row) * my_row_b;
-            const __nv_bfloat16* src_down = local_down + uint64_t(row) * my_cols;
-            __nv_bfloat16* dst_down       = reinterpret_cast<__nv_bfloat16*>(dst_row);
-            if (my_cols > 0u) {
-                if (((reinterpret_cast<uintptr_t>(dst_down) | reinterpret_cast<uintptr_t>(src_down)) & 15u) == 0u &&
-                    (my_cols & 7u) == 0u) {
-                    const uint32_t n_v4 = my_cols >> 3u;
-                    for (uint32_t c = tid; c < n_v4; c += 256u) {
-                        reinterpret_cast<uint4*>(dst_down)[c] = reinterpret_cast<const uint4*>(src_down)[c];
-                    }
-                } else {
-                    for (uint32_t c = tid; c < my_cols; c += 256u) {
-                        dst_down[c] = src_down[c];
+#if (AST_SCHEDULE_PACK & 1)
+        if (single_stage && rows<=8u && top_k==16u && (my_cols==608u || my_cols==576u) &&
+            my_down_b==my_cols*2u && my_row_b==my_down_b+192u &&
+            ((reinterpret_cast<uintptr_t>(send_base) | reinterpret_cast<uintptr_t>(local_down) |
+              reinterpret_cast<uintptr_t>(local_cands)) & 15u)==0u) {
+            if (my_cols==608u) ast_dr_copy<76u>(send_base,local_down,local_cands,rows,tid);
+            else               ast_dr_copy<72u>(send_base,local_down,local_cands,rows,tid);
+        } else
+#endif
+        {
+            const uint32_t r0     = single_stage ? 0u : blockIdx.x;
+            const uint32_t r_step = single_stage ? 1u : gridDim.x;
+            for (uint32_t row = r0; row < rows; row += r_step) {
+                uint8_t* dst_row              = send_base + uint64_t(row) * my_row_b;
+                const __nv_bfloat16* src_down = local_down + uint64_t(row) * my_cols;
+                __nv_bfloat16* dst_down       = reinterpret_cast<__nv_bfloat16*>(dst_row);
+                if (my_cols > 0u) {
+                    if (((reinterpret_cast<uintptr_t>(dst_down) | reinterpret_cast<uintptr_t>(src_down)) & 15u) == 0u &&
+                        (my_cols & 7u) == 0u) {
+                        const uint32_t n_v4 = my_cols >> 3u;
+                        for (uint32_t c = tid; c < n_v4; c += 256u) {
+                            reinterpret_cast<uint4*>(dst_down)[c] = reinterpret_cast<const uint4*>(src_down)[c];
+                        }
+                    } else {
+                        for (uint32_t c = tid; c < my_cols; c += 256u) {
+                            dst_down[c] = src_down[c];
+                        }
                     }
                 }
-            }
-            if (tid < top_k) {
-                CommV5RouterCand* dst_c = reinterpret_cast<CommV5RouterCand*>(dst_row + my_down_b);
-                dst_c[tid] = local_cands[uint64_t(row) * top_k + tid];
+                if (tid < top_k) {
+                    CommV5RouterCand* dst_c = reinterpret_cast<CommV5RouterCand*>(dst_row + my_down_b);
+                    dst_c[tid] = local_cands[uint64_t(row) * top_k + tid];
+                }
             }
         }
         if (single_stage) __syncthreads();
@@ -2303,8 +2347,13 @@ void down_router_ag_fused_kernel(
 
         if (use_bitonic) {
             if constexpr (DrFast) {
+#if (AST_SCHEDULE_PACK & 4)
+                block_bitonic_merge_topk_fast<true>(sm_cands, sm_top_buf.top_key, total_cands, top_k, route_scale, row,
+                                              out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
+#else
                 block_bitonic_merge_topk_fast(sm_cands, sm_top_buf.top_key, total_cands, top_k, route_scale, row,
                                               out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
+#endif
             } else {
                 block_bitonic_merge_topk(sm_cands, sm_top_buf.top, total_cands, top_k, route_scale, row,
                                          out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
@@ -3277,6 +3326,34 @@ void kimi_comm_v5_ar_bf16_fused_add_residual(
         row_stride, d_active_rows);
     check_launch_cuda_err(mem, pre);
 }
+
+#if KIMI_AST_RIDES
+void kimi_ast_ar_bf16_fused_add_residual(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* local_in,
+    comm_v5_bf16_t* residual_inout,
+    uint32_t num_elems,
+    uint32_t row_stride,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    if (!residual_inout || num_elems == 0u || slot >= COMM_V5_DECODE_SLOTS) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    uint32_t grid = ar_bf16_fused_grid(mem, num_elems);
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::ar_bf16_fused_kernel<true,true><<<grid, 256, 0, stream>>>(
+        *mem, local_in, residual_inout, num_elems, slot,
+        static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes,
+        row_stride, d_active_rows);
+    check_launch_cuda_err(mem, pre);
+}
+#endif
 
 void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     const CommV5DevMem* mem,

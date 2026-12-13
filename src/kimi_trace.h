@@ -66,6 +66,7 @@ constexpr uint8_t kFlagFinished      = 1u << 2;  // KIMI_BATCH_RES_FINISHED
 constexpr uint8_t kFlagTurboEdv      = 1u << 3;  // horizon priced with the --turbo pair
 constexpr uint8_t kFlagDeepChain     = 1u << 4;  // the verified tree is a deep-chain continuation
 constexpr uint8_t kFlagStatusError   = 1u << 5;  // per-sequence status < 0
+constexpr uint8_t kFlagRateTable     = 1u << 6;  // chosen/default J use the short C1 row table
 
 struct StepRecord {
     uint16_t type;           // kTypeStep

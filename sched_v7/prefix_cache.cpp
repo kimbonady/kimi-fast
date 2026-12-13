@@ -486,6 +486,12 @@ struct CapacityQuote {
             const auto& n = *entry.second;
             state(n) = {uint32_t(n.children.size()), n.pin_count, UINT32_MAX};
         }
+        for (uint32_t j=0; j<pool.alt_size; ++j) {
+            const auto& b=pool.alt[j];
+            if (b.slot==SCHED_INVALID_SLOT) continue;
+            const auto i=pool.index(b.page);
+            cache.quote_nodes[i].alias_refs=pool.refcount[i];
+        }
 #if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
         refresh_tip_pins(e);
 #endif
@@ -507,6 +513,18 @@ struct CapacityQuote {
 
     void remove_leaf(const PrefixNode& n) {
         if (page_reusable(pool, n, eng.completed_epoch)) recycle(n.kv_phys_page);
+        // Match the real detaches. Bindings are contiguous per slot. Do not
+        // count a shared page while a second slot or an active reader holds it.
+        if (n.kda_ckpt_slot!=SCHED_INVALID_SLOT) {
+            for (auto k=pool.first_binding(n.kda_ckpt_slot); k<pool.alt_size; ++k) {
+                const auto& b=pool.alt[k];
+                if (b.slot!=n.kda_ckpt_slot) break;
+                const auto i=pool.index(b.page);
+                auto& left=cache.quote_nodes[i].alias_refs;
+                if (std::max(n.last_use_epoch,pool.alias_last_use[i])<=eng.completed_epoch &&
+                    left && !--left) recycle(b.page);
+            }
+        }
         state(n).children = SCHED_INVALID_SLOT;
         if (n.parent_id) --state(*cache.nodes.at(n.parent_id)).children;
     }
@@ -878,13 +896,20 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
     uint64_t cur_parent = 0ull;
     if (deepest_kda_idx >= 0) {
         const uint32_t n_pin = uint32_t(deepest_kda_idx) + 1u;
+        uint32_t bound_slot=matched_nodes[deepest_kda_idx]->kda_ckpt_slot;
+#if KIMI_PARTIAL_TIP_CACHE
+        // Partial tips are only published when every canonical page matched.
+        if(partial) bound_slot=SCHED_INVALID_SLOT;
+#endif
+        uint32_t ai=eng->kv_pool.first_binding(bound_slot);
         for (uint32_t b = 0u; b < n_pin; b++) {
             PrefixNode* node = matched_nodes[b];
             node->pin_count++;
             node->lru_tick = tick;
             if (eng->current_epoch > node->last_use_epoch) node->last_use_epoch = eng->current_epoch;
-            eng->kv_pool.retain(node->kv_phys_page, false);
-            seq.append_page(node->kv_phys_page);
+            const auto real=eng->kv_pool.page_for(bound_slot,b,node->kv_phys_page,ai);
+            eng->kv_pool.retain(real, false);
+            seq.append_page(real);
             seq.pinned_prefix_nodes.push_back(node->node_id);
             cur_parent = node->node_id;
         }
@@ -1147,6 +1172,7 @@ PrefixNode* pick_unpinned(const SchedEngine* eng, uint64_t safe_ep, uint32_t exc
 void detach_kda_ckpt(SchedEngine* eng, PrefixNode* u, bool thinned) {
     const uint32_t old_slot   = u->kda_ckpt_slot;
     const uint64_t eff_use_ep = std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
+    eng->kv_pool.detach_bindings(old_slot,std::max(eff_use_ep,eng->current_epoch));
     u->kda_ckpt_slot = SCHED_INVALID_SLOT;
 #if KIMI_PREFILL_SUPERCHUNK
     if (eng->prefix_cache.staged_seq != SCHED_INVALID_SEQ && eff_use_ep <= eng->completed_epoch && eng->kda_pool.retired.empty()) {
@@ -1260,6 +1286,7 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
         kv.release_safe(victim->kv_phys_page, victim->last_use_epoch, true, false);
     }
     if (victim->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+        kv.detach_bindings(victim->kda_ckpt_slot,victim->last_use_epoch);
         kda.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true, false);
     }
 #if KIMI_PREFILL_SUPERCHUNK
@@ -1394,6 +1421,41 @@ bool prefix_cache_reclaim_one_kda(
     return true;
 }
 
+// Compare every pinned ancestor, including previous registrations. Do not
+// mutate a node selected by an older reader. If metadata is full or the
+// owner differs for a head page, withhold this checkpoint only.
+static bool bind_publisher(SchedEngine* eng,const SequenceState& seq,
+                           uint32_t b,uint32_t canonical,uint32_t slot) {
+    auto& pool=eng->kv_pool;
+    auto reject=[&](){++pool.alt_refused;return false;};
+    if (slot>=eng->kda_pool.total_slots || eng->kda_pool.in_prefix_cache[slot] ||
+        b>=seq.kv_pages.size() || b!=seq.pinned_prefix_nodes.size() ||
+        pool.first_binding(slot)!=pool.alt_size) return reject();
+    uint32_t end=pool.alt_size;
+    for(uint32_t j=0;j<=b;++j) {
+        uint32_t page=canonical;
+        if(j!=b) {
+            const auto it=eng->prefix_cache.nodes.find(seq.pinned_prefix_nodes[j]);
+            if (it==eng->prefix_cache.nodes.end()) return reject();
+            page=it->second->kv_phys_page;
+        }
+        const uint32_t live=seq.kv_pages[j];
+        if(live==page) continue;
+        const uint32_t idx=pool.index(live);
+        if(idx>=pool.total_pages || !pool.refcount[idx] || pool.in_prefix_cache[idx] ||
+           end>=KIMI_AST_ALIAS_CAP) return reject();
+        if (j<kHeadPages && sched_page_owner(live,j,pool.world_size)!=
+                            sched_page_owner(page,j,pool.world_size)) return reject();
+        pool.alt[end++]={slot,j,live,0u};
+    }
+    if(end!=pool.alt_size) {
+        ++pool.alt_binds;
+        while(pool.alt_size<end) pool.retain(pool.alt[pool.alt_size++].page,false);
+        pool.alt_peak=std::max(pool.alt_peak,pool.alt_size);
+    }
+    return true;
+}
+
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end)
 {
@@ -1487,7 +1549,8 @@ void prefix_cache_register_completed_blocks(
             }
 #endif
             if (is_tip && ckpt_slot != SCHED_INVALID_SLOT &&
-                existing->kda_ckpt_slot == SCHED_INVALID_SLOT) {
+                existing->kda_ckpt_slot == SCHED_INVALID_SLOT &&
+                bind_publisher(eng,seq,b,existing->kv_phys_page,ckpt_slot)) {
                 existing->kda_ckpt_slot = ckpt_slot;
                 eng->kda_pool.retain(ckpt_slot, true);
             }
@@ -1528,13 +1591,14 @@ void prefix_cache_register_completed_blocks(
         node->tip_derived = seq.tip_derived;
 #endif
         node->kv_phys_page   = seq.kv_pages[b];
-        node->kda_ckpt_slot  = ckpt_slot;
+        node->kda_ckpt_slot  = ckpt_slot!=SCHED_INVALID_SLOT && bind_publisher(eng,seq,b,node->kv_phys_page,ckpt_slot)
+                                  ? ckpt_slot : SCHED_INVALID_SLOT;
         node->pin_count      = 1u;
         node->lru_tick       = tick;
         node->last_use_epoch = eng->current_epoch;
 
         eng->kv_pool.retain(node->kv_phys_page, true);
-        if (ckpt_slot != SCHED_INVALID_SLOT) eng->kda_pool.retain(ckpt_slot, true);
+        if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) eng->kda_pool.retain(node->kda_ckpt_slot, true);
         const uint64_t nid = node->node_id;
 #if KIMI_PREFILL_SUPERCHUNK
         if (owned)

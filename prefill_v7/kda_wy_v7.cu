@@ -17,6 +17,19 @@
 static_assert((KIMI_PREFILL_KDA_SMEM_OPT) == 0 || (KIMI_PREFILL_KDA_SMEM_OPT) == 1,
               "KIMI_PREFILL_KDA_SMEM_OPT must be 0 or 1");
 
+#ifndef KIMI_AST_KDA_REUSE
+#define KIMI_AST_KDA_REUSE 0
+#endif
+#if KIMI_AST_KDA_REUSE
+#if !KIMI_PREFILL_KDA_SMEM_OPT || !KIMI_PREFILL_KDA_L2
+#error "KIMI_AST_KDA_REUSE requires the optimized intra and the L2 schedule"
+#endif
+#ifndef KIMI_AST_KDA_ROWS
+#define KIMI_AST_KDA_ROWS 384
+#endif
+static_assert(KIMI_AST_KDA_ROWS == 384 || KIMI_AST_KDA_ROWS == 192, "expected 6 or 3 64-row chunks");
+#endif
+
 namespace kimi_v7 {
 
 size_t KdaWyScratch::total_bytes() {
@@ -187,7 +200,11 @@ void kda_wy_prep_kernel(
     float* __restrict__ g_log,
     float* __restrict__ rate_prep,
     uint32_t tok_off,
-    uint32_t M_sub)
+    uint32_t M_sub
+#if KIMI_AST_KDA_REUSE
+    , bool ast_reuse = false
+#endif
+    )
 {
     uint32_t h  = blockIdx.x;
     uint32_t r0 = blockIdx.y * 8u;
@@ -268,6 +285,10 @@ void kda_wy_prep_kernel(
         float fb = __bfloat162float(fb_raw_sub[idx]) + dtb;
         float dec_log = (1.0f / (1.0f + __expf(-(fb * exp_a)))) * KIMI_GATE_LB;
 
+#if KIMI_AST_KDA_REUSE
+        // Prep scratch only. Raw tensors, history and the rate vector are still row-major.
+        if (ast_reuse) idx = ((uint64_t(r >> 6u) * KIMI_HEADS_TP6 + h) * 64u + (r & 63u)) * 128u + tid;
+#endif
         q_prep[idx] = qv * q_inv * (1.0f / 128.0f);
         k_prep[idx] = kv * k_inv;
         v_prep[idx] = vv;
@@ -1730,6 +1751,10 @@ static bool ensure_smem_optin(const void* kernel, size_t bytes) {
 
 static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
 #if KIMI_PREFILL_KDA_SMEM_OPT
+#if KIMI_AST_KDA_REUSE
+    if (use_inter48 && !ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_reuse_kernel),
+                                         sizeof(WyIntraSmemOpt))) return false;
+#endif
     if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_opt_kernel), sizeof(WyIntraSmemOpt))) {
         return false;
     }
@@ -1897,8 +1922,22 @@ bool launch_kda_wy_prefill_v7(
     uint32_t next_ckpt = 0u;
 #if KIMI_PREFILL_KDA_L2
     const uint32_t stop = range.end ? range.end : M;
-    const uint32_t slab = use_inter48 ? range.slab : KDA_WY_MAX_SUB;
     if (!kda_wy_range_valid(range, M, use_inter48, ckpts)) return false;
+#if KIMI_AST_KDA_REUSE
+    // Keep explicit reference requests (384), recurrence-only and turbo on their original paths.
+    // Slabs only split full 64-row chunks between checkpoints. Each inter48 carry is FP32.
+    const bool ast_reuse = use_inter48 && turbo_fp16 == 0u && range.slab == 192u;
+    if (ast_reuse) {
+        sc.k_dec = sc.k_prep;
+        sc.q_dec = sc.q_prep;
+        sc.u_buf = sc.v_prep;
+        sc.w_buf = sc.g_log;
+        sc.y_tmp = storage.y_tmp;  // q_prep now lives through all three value slices
+    }
+    const uint32_t slab = ast_reuse ? KIMI_AST_KDA_ROWS : (use_inter48 ? range.slab : KDA_WY_MAX_SUB);
+#else
+    const uint32_t slab = use_inter48 ? range.slab : KDA_WY_MAX_SUB;
+#endif
     while (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] <= range.begin) ++next_ckpt;
     for (uint32_t off = range.begin, M_sub = 0; off < stop; off += M_sub) {
         uint32_t end = off + std::min(slab, stop - off);
@@ -1918,7 +1957,11 @@ bool launch_kda_wy_prefill_v7(
             fb_raw + row_off, b_raw + uint64_t(off) * KIMI_HEADS_TP6,
             conv_q, conv_k, conv_v, dt_bias, a_log,
             conv_hist_q, conv_hist_k, conv_hist_v,
-            sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep, off, M_sub);
+            sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep, off, M_sub
+#if KIMI_AST_KDA_REUSE
+            , ast_reuse
+#endif
+            );
         if (cudaGetLastError() != cudaSuccess) return false;
 
 #if KIMI_TURBO_KDA_FP16
@@ -1943,6 +1986,12 @@ bool launch_kda_wy_prefill_v7(
 #endif
         {
 #if KIMI_PREFILL_KDA_SMEM_OPT
+#if KIMI_AST_KDA_REUSE
+            if (ast_reuse) {
+                kda_wy_intra_reuse_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
+                    sc.rate_prep, sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+            } else
+#endif
             kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
                 sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
                 sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);

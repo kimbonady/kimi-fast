@@ -803,7 +803,22 @@ void test_dsa_dispatch_record() {
     CHECK(record.limits.two_stage == KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS &&
           record.limits.prune_keys == KIMI_PREFILL_DSA_PRUNE_MIN_KEYS &&
           record.limits.prune_slab == KIMI_PREFILL_DSA_SLAB_PRUNE_MIN &&
-          record.check == KIMI_PREFILL_DSA_THRESH_CHECK, "compiled thresholds differ from the wire");
+          record.check == (KIMI_PREFILL_DSA_THRESH_CHECK | (KIMI_AST_QPART << 1)),
+          "compiled thresholds differ from the wire");
+    for (unsigned qpart = 0u; qpart <= 2u; ++qpart) {
+        for (unsigned check = 0u; check <= 1u; ++check) {
+            auto other = record;
+            other.check = check | (qpart << 1);
+            Wire own;
+            handshake(&other, own, true);
+            auto first = base;
+            std::memcpy(&first, own.front().data(), sizeof(first));
+            CHECK(same_fingerprint_input(base, first), "query wire bits changed NVMe cache key");
+            CHECK(!handshake(&other, own, false), "self vote failed for query variant %u", other.check);
+            CHECK(bool(handshake(&record, own, false)) == (other.check != record.check),
+                  "wrong query dispatch vote local=%u peer=%u", record.check, other.check);
+        }
+    }
     constexpr DsaDispatch early{8192, 16384, 16384};
     CHECK(dsa_table_limit(early, 8192, 4096, 6, 16384, 16384, 48) == 8192, "eligible early stage");
     CHECK(dsa_table_limit(early, 8192, 4096, 6, 8192, 16384, 48) == 16384 &&
@@ -1711,6 +1726,12 @@ static void test_copy_model_digest() {
 }
 
 int main() {
+    {
+        StartupDigest old = turbo_build_digest(false), updated = old;
+        updated.dspark_loaded |= kimi::kStartupBindingReclaim;
+        CHECK(!kimi::startup_records_match(old, updated), "mixed binding reclaim policy agreed");
+        CHECK(same_fingerprint_input(old, updated), "binding reclaim changed the NVMe key");
+    }
     test_pipeline_wire_layout();
     test_pipeline_check_vote();
     test_down_two_pass();
