@@ -1944,6 +1944,10 @@ struct KimiEngine {
     unsigned long long l2_steps = 0;
     unsigned long long l2_last_bytes = 0;
     bool l2_check_report(bool release, bool launched = true);
+#if KIMI_L18_FINCH
+    void check_long_output(const uint8_t* x, const uint8_t* scales, const Fp8Seg& seg,
+                           uint32_t k, uint32_t rows, cudaStream_t st);
+#endif
     void check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
                                uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
 #endif

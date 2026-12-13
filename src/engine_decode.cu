@@ -54,6 +54,30 @@ void ast_rides_block(const AttnResPtrs& ap,
 
 namespace kimi {
 
+#if KIMI_L18_FINCH && KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+// Attention inputs already have a separate stock check. Compare the other
+// two eligible projection shapes before their outputs enter a collective.
+void KimiEngine::check_long_output(const uint8_t* x, const uint8_t* scales, const Fp8Seg& seg,
+                                   uint32_t k, uint32_t rows, cudaStream_t st) {
+    if (!ast_jet_tag().long_c1) return;
+    if (!rows || rows>8 || !seg.N || seg.N>decode_l2::max_projection_cols || !l2_ref || !l2_counts) {
+        latch_launch_error(cudaErrorInvalidValue);
+        return;
+    }
+    AstJetScope stock;
+    Fp8Seg ref=seg;
+    ref.out=l2_ref;
+    if (!launch_mxfp8_gemv_multi(x,scales,&ref,1u,k,d_state,rows,nullptr,st,weights_v7_repacked)) {
+        latch_launch_error(cudaErrorLaunchFailure);
+        return;
+    }
+    const uint32_t bytes=seg.N*sizeof(__nv_bfloat16);
+    compare_projection<<<dim3((bytes+255u)/256u,rows),256,0,st>>>(
+        reinterpret_cast<const uint8_t*>(seg.out),reinterpret_cast<const uint8_t*>(ref.out),bytes,d_state,l2_counts);
+    latch_launch_error(cudaPeekAtLastError());
+}
+#endif
+
 // Forward declaration for extended c_up launcher with L2 weight prefetch (defined in kimi_comm_v5_ext.cu)
 void launch_comm_v5_up_allgather_add_residual_f32_pf(
     const CommV5DevMem& mem, const __nv_bfloat16* local_up_bf16, uint32_t up_count,
@@ -406,6 +430,9 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         }
         Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
         launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
+#if KIMI_L18_FINCH && KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_long_output(routed_fp8, routed_sc, up_seg, KIMI_ROUTED_HIDDEN, rows, st);
+#endif
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
         // Join shared_col_reduce_f32 right before c_up (owner_fuse_mode=2 via split_shared=4)
         cudaStreamWaitEvent(st, ev_join, 0);
@@ -438,6 +465,9 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         if (tp6_sharded_moe_dense) {
             Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
             launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
+#if KIMI_L18_FINCH && KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_long_output(routed_fp8, routed_sc, up_seg, KIMI_ROUTED_HIDDEN, rows, st);
+#endif
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
             launch_comm_v5_up_allgather_add_residual_f32_pf(
                 comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, rows,

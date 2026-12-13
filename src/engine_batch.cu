@@ -4278,6 +4278,10 @@ struct C1ShardedPass {
             stages.cut(L.is_mla ? ProfileAcc::B_MLA_ATTN : ProfileAcc::B_KDA_CORE);
             Fp8Seg oseg = {L.w_o, L.s_o, e.proj_out, KIMI_HIDDEN};
             launch_mxfp8_gemv_multi(e.attn_fp8, e.attn_sc, &oseg, 1u, 2048u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+#if KIMI_L18_FINCH && KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            e.check_long_output(e.attn_fp8, e.attn_sc, oseg, 2048u, M, st);
+            if (finch && !l) std::fprintf(stderr, "[l18-check r%u] rows=%u\n", kv_rank, M);
+#endif
             stages.cut(ProfileAcc::B_O_PROJ);
             {
                 const void* pf_next = nullptr;
