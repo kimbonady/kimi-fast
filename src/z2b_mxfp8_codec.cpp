@@ -108,6 +108,7 @@ uint64_t count_group(const uint8_t* w, uint32_t escm, uint32_t P, uint32_t g) {
 }
 
 // Writes the panel records of half-group g and its escape words (zeroed first: they are OR-filled).
+template<bool Weft=false>
 void encode_group(const uint8_t* w, const uint8_t code[16], uint32_t P, uint32_t g, uint32_t* panels,
                   uint32_t* escg, uint32_t esc_words) {
     const uint32_t r8 = g / Z2B_GPR;
@@ -119,6 +120,13 @@ void encode_group(const uint8_t* w, const uint8_t code[16], uint32_t P, uint32_t
         uint32_t* rec = panels + (size_t(r8) * P + p) * Z2B_PANEL_WORDS;
         for (uint32_t lane = 0; lane < 32u; lane++) {
             const uint8_t* b = lane_bytes(w, P, r8, p, lane);
+            uint8_t swapped[16];
+            if constexpr(Weft) {
+                const uint8_t* pair=lane_bytes(w,P,r8,p,lane^2u);
+                std::memcpy(swapped,   (lane&2u)?pair+8:b,8);
+                std::memcpy(swapped+8, (lane&2u)?b+8:pair,8);
+                b=swapped;
+            }
             uint32_t x = 0u, y = 0u, c = 0u;
             for (uint32_t m = 0; m < 4u; m++) {
                 for (uint32_t i = 0; i < 4u; i++) {
@@ -306,6 +314,41 @@ void z2b_encode_groups(const Z2bEncodePlan& plan, const uint8_t* w_l1, uint8_t* 
         encode_group(w_l1, plan.code, P, g, panels, esc + plan.boff[g], plan.boff[g + 1u] - plan.boff[g]);
     }
 }
+
+#if KIMI_AST_WEFT
+// Only in the boot arena. Permute inside each panel while encoding. Every
+// panel retains exactly its original ESC count and every half-group boundary.
+// The result is validated in row-major form before interleaving its planes.
+void z2b_weft_groups(const Z2bEncodePlan& plan, const uint8_t* w_l1, uint8_t* dst, uint32_t g0, uint32_t g1) {
+    const Z2bLayout& L = plan.layout;
+    uint32_t* panels = reinterpret_cast<uint32_t*>(dst + L.off_panels);
+    uint32_t* esc = reinterpret_cast<uint32_t*>(dst + L.off_esc);
+    const uint32_t P = plan.hdr.K >> 6;
+    g1 = std::min(g1, L.ngroups);
+    for (uint32_t g = g0; g < g1; g++) {
+        encode_group<true>(w_l1, plan.code, P, g, panels, esc + plan.boff[g], plan.boff[g + 1u] - plan.boff[g]);
+    }
+}
+
+void z2b_weft_interleave(const Z2bHeader& h,uint8_t* dst) {
+    const auto L=z2b_layout(h);
+    const size_t count=size_t(h.N/8u)*(h.K/128u);
+    for(size_t p=0;p<count;p++) {
+        alignas(16) uint32_t tmp[192];
+        uint8_t* rec=dst+L.off_panels+p*768u;
+        uint32_t* words=reinterpret_cast<uint32_t*>(rec);
+        std::memcpy(tmp,rec,sizeof(tmp));
+        for(unsigned i=0;i<32u;i++) {
+            words[4*i   ]=tmp[2*i];
+            words[4*i+1u]=tmp[2*i+1u];
+            words[4*i+2u]=tmp[96u+2*i];
+            words[4*i+3u]=tmp[97u+2*i];
+            words[128u+2*i  ]=tmp[64u+i];
+            words[128u+2*i+1]=tmp[160u+i];
+        }
+    }
+}
+#endif
 
 bool z2b_encode(const uint8_t* w_l1, const uint8_t* scales, uint32_t N, uint32_t K, unsigned threads,
                 std::vector<uint8_t>& blob, Z2bStats* stats) {

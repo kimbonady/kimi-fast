@@ -13,14 +13,15 @@ CXXFLAGS  := -O3 -std=c++17 -Iinclude -Idspark_tree -Ispec_boost_v7 -Ikernels_v5
 LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
 # KIMI_VISION (default 1 since v1.6.0, include/kimi_vision_switch.h; needs prefill_v7 and links cuBLAS) builds image
-# input in. Images are served only when vision.kimi lies beside the rank-0 pack and the memory plan fits; otherwise
-# the engine is text-only and rejects images. The front's KIMI_VISION cargo feature is also default on (needs
+# input in. The tower uses the highest-memory rank with a matching vision.kimi beside its pack, ties to lowest rank.
+# Image serving requires the selected tower and its workspace to fit. The front's KIMI_VISION cargo feature is also default on (needs
 # libpng-dev / libpng-config); build it with --no-default-features, and the engine with -DKIMI_VISION=0, for text only.
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
 # Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
 # plain `make` builds the measured release configuration (v1.5.2 adds KIMI_L2_PF_WIDE, KIMI_WIDE_DECODE_FAST,
 # KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS, KIMI_PREFILL_KDA_L2 and the MLA mirror window 2304..16384; v1.6.0 the
-# compact two-tier mirror to 32768 and the kimi_switches.mk list from KIMI_REPL_HEAD_DEMOTE on); each one is turned
+# compact two-tier mirror to 32768 and the kimi_switches.mk list from KIMI_REPL_HEAD_DEMOTE on; v1.7.0
+# KIMI_PREFILL_COMM_OPT); each one is turned
 # off with -D<NAME>=0, all of them with make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration).
 # Their entries below give the =0 form.
 #   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=0 (default 1: exact decode lookahead in c_ms and c_up; no StartupDigest bit)
@@ -156,6 +157,11 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        Dispatch+Pre-WHT + factored Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for
 #        small-N segments, and decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe
 #        fingerprint, so the default build keys NVMe entries of its own; build/test_wide_decode_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_ROWEXACT=1 (default 0; measurement A/B: the sharded decode passes put a merged
+#        DSA row whose candidates all fit 2048 keys in position order, the order of steps without DSA, so a row
+#        within ~64 tokens below 2048 gets the same bits in wide and narrow steps; other arithmetic only there:
+#        StartupDigest use_prefill_v7 bit 29, kept by the NVMe fingerprint; src/dsa_allfit_order.cuh,
+#        build/test_wide_rowexact)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_Q1417=1     (decode MoE Down adds each pick into per-row Q14.17 accumulators, the
 #        prefill Down scatter's fixed point, instead of FP32 partials per top-k slot; the top-16 reduce and the routed
 #        c_ms read one value per column. Other arithmetic: StartupDigest config_flags bit 7 and the NVMe fingerprint;
@@ -217,6 +223,12 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        KIMI_PREFILL_DSA_SLAB_PRUNE_MIN=32768 are strict cutoffs (off: 16384/8192/8192). The local cutoff
 #        uses the smallest live shard. The stage cutoff applies to eligible full-prefix sharded passes.
 #        Add -DKIMI_PREFILL_DSA_THRESH_CHECK=1 to compare committed KV, ordered keys, and attention output against the original selector.
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_COMM_OPT=0 (default 1 since v1.7.0, comm_v5/prefill_comm_opt.h; bit-exact
+#        prefill wire: no replicated or current-chunk pages in the prefix KV gather, 8-byte winning router records with
+#        the H0 send overlapped, slot-aligned ping-pong split, split-half MoE Down reduce-scatter; the DSA 16 x 128
+#        wire trim runs only where the global seed path would with DSA pruning off. StartupDigest switch_flags bit 31,
+#        opt_flags bit 30 for the split reduce-scatter, outside the NVMe key; build/host/test_prefill_comm_opt and
+#        comm_v5/build/test_prefill_comm_opt.)
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=0 (default 1, acts only with --turbo)
 #        Per-sequence adaptive retained mass on draft rows in layers 9..84 (row 0 stays exact): levels 0..5 keep
 #        85/80/75/70/65/60 % of the post-EDV gate mass, start at 75 %, follow an EMA of accepted draft tokens, deeper
@@ -370,7 +382,25 @@ P151_HEUR_FLAGS := -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24 -DKIMI_B
                    -DKIMI_BATCH_DRAFT_TRIM=1 -DKIMI_HORIZON_CONF_FLOOR=1 -DKIMI_DSPARK_CTX_WITH_TIP=1 \
                    -DKIMI_LONE_DECODER_FAST_PATH=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
+# v1.7.0. Pass this complete set to every sub-build through SUB_EXTRA.
+# A plain top-level make selects the measured profile. Explicit EXTRA_CXXFLAGS
+# still selects an independent experiment, including a build with no extra flags.
+# To keep this profile with an additional flag, use
+# make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DNAME=1'.
+KIMI_170_DEFAULTS := \
+    -DKIMI_AST_QPART=2 -DKIMI_AST_CPAIR=1 -DKIMI_AST_CFOLD=1 \
+    -DKIMI_AST_DOWN_DZIP=1 -DKIMI_AST_ZPACK=1 -DKIMI_AST_KDA_REUSE=1 \
+    -DKIMI_AST_MXQUAD=1 -DKIMI_ROOT_MARKOV=1 -DKIMI_AST_RATE_TABLE=2 \
+    -DKIMI_AST_RIDES=4 -DKIMI_AST_DEC_SLAB=2 -DKIMI_AST_JET=6 \
+    -DKIMI_AST_JET_MASK=15 -DKIMI_AST_WEFT=15 -DKIMI_AST_SIFT=1 \
+    -DKIMI_AST_ALIAS_CAP=2048 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_STAGE_HEAD=1 \
+    -DKIMI_AST_FLUX=51 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
+    -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
+ifeq ($(KIMI_PREFILL_V7),0)
 EXTRA_CXXFLAGS ?=
+else
+EXTRA_CXXFLAGS ?= $(KIMI_170_DEFAULTS)
+endif
 # $(call kimi_switch_on,NAME) is 1 when switch NAME is on in this build, from EXTRA_CXXFLAGS and the switch's default
 # (KIMI_DEFAULT_ON_SWITCHES): kimi_switches.mk. Used only to add switch-specific test targets.
 include kimi_switches.mk
@@ -481,7 +511,7 @@ all: build/libkimi_fast.so build/kimi_pack_compact build/bench_layer1 build/test
 ifeq ($(call kimi_switch_on,KIMI_VISION),1)
 vision_v1/libkimi_vision.a: FORCE
 	$(MAKE) -C vision_v1 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CXX="$(CXX)" ARCH="$(ARCH)" CODE="$(CODE)" $(SUB_EXTRA) lib
-$(CU_SRCS:.cu=.o): src/vision_serving.h src/vision_memory.h vision_v1/kimi_vision.h
+$(CU_SRCS:.cu=.o): comm_v5/vision_upload.h comm_v5/vision_frame.h comm_v5/vision_socket.h src/vision_serving.h src/vision_memory.h src/vision_transport.h src/vision_broadcast.h src/vision_patch_plan.h vision_v1/kimi_vision.h
 endif
 
 build:
@@ -502,21 +532,27 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 ifeq ($(call kimi_switch_on,KIMI_WIDE_COPY_ADAPTIVE),1)
 $(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp
 endif
+src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
+src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h
+src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
+src/kernels_attnres_router.o: src/ast_rides.cuh
+src/kernels_kda_mla.o: src/ast_tide.cuh
 src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
 src/engine_batch.o: src/batch_plan_digest.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/profile_schedule.h src/remote_kv_cache.h src/uu_bitmap.h include/kimi_prefill_dynk.h src/c1_residual_fusion.h \
-	src/longctx_ctrl.h src/mla_local_mirror.h src/short_suffix.h sched_v7/sched_policy_version.h
+	src/longctx_ctrl.h src/mla_local_mirror.h src/short_suffix.h sched_v7/sched_policy_version.h \
+	include/kimi_policy_switch.h include/kimi_decode_dynk.h src/kimi_policy.h src/kimi_trace.h
 src/kimi_prefill_v7_bridge.o src/kimi_prefill_v7_replica.o: include/kimi_prefill_dynk.h
 src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
-$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h
+$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h comm_v5/prefill_comm_opt.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
 src/engine_api.o: src/batch_step_control.h sched_v7/restore_ancestors.h sched_v7/tip_retry.h
-src/engine_batch.o: src/engine_ctrl.h sched_v7/tip_retry.h sched_v7/page_restore.h src/uu_overlap_probe.h src/uu_union.cuh
+src/engine_batch.o: src/engine_ctrl.h sched_v7/tip_retry.h sched_v7/page_restore.h src/uu_overlap_probe.h src/uu_union.cuh src/dsa_allfit_order.cuh
 src/engine_batch.o src/kimi_comm_v5_ext.o: src/longctx_collectives.cuh src/longctx_ctrl.h
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
 
@@ -568,7 +604,7 @@ Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_
 
 src/engine_batch.o: dspark_tree/batch_draft_trim.h
 
-src/%.o: src/%.cu include/kimi_prefix_images.h include/kimi_wide_copy_switch.h include/kimi_vision_switch.h include/kimi_vision_inject.h src/edv_special.h include/kimi_turbo_tc.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/decode_l2_prefetch.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/dsa_dispatch.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
+src/%.o: src/%.cu include/kimi_prefix_images.h include/kimi_wide_copy_switch.h include/kimi_vision_switch.h include/kimi_vision_inject.h src/edv_special.h include/kimi_turbo_tc.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/decode_l2_prefetch.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_slots.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/dsa_dispatch.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -740,6 +776,9 @@ z2b-spill-check: build/z2b_ptxas.log
 build/test_wide_single_read: bench/test_wide_single_read.cu bench/test_decode_pipeline.cuh src/c1_residual_fusion.h $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_wide_rowexact: bench/test_wide_rowexact.cu src/dsa_allfit_order.cuh $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_wide_rowexact.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/test_wide_decode_ab: bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
@@ -778,7 +817,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 
 # build/test_v8_batch is built so its calls keep matching the engine's signatures; it runs (it needs model files) only
 # for the model-backed cold-prefix case of builds with KIMI_COALESCE_COLD_PREFIX.
-test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read build/test_turbo_nvfp4 \
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read \
+		build/test_wide_rowexact build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
 		build/test_startup_digest_host test-host-c1-fusion build/test_kda_decode_ab build/test_static_row_fusion_ab \
@@ -955,9 +995,13 @@ build/host/test_router_rows: comm_v5/test_router_rows_host.cpp comm_v5/router_ro
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 $(EXTRA_CXXFLAGS) $< -o $@
 
-build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h src/vision_memory.h | build
+build/host/test_prefill_comm_opt: bench/test_prefill_comm_opt_host.cpp comm_v5/prefill_comm_opt.h comm_v5/kimi_comm_v5.h prefill_v7/dsa_threshold.h | build
 	mkdir -p $(@D)
-	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_VISION=1 $(filter-out -DKIMI_VISION=%,$(EXTRA_CXXFLAGS)) $< -o $@
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_COMM_OPT=1 $(filter-out -DKIMI_PREFILL_COMM_OPT=%,$(EXTRA_CXXFLAGS)) $< -o $@
+
+build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h include/kimi_fast_batch.h include/kimi_prefix_images.h src/vision_memory.h src/vision_patch_plan.h comm_v5/vision_upload.h comm_v5/vision_frame.h comm_v5/vision_socket.h vision_v1/vision_loader.cpp vision_v1/kimi_vision.h pack_v6/kimi_pack_v6.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_VISION=1 $(filter-out -DKIMI_VISION=%,$(EXTRA_CXXFLAGS)) -DKIMI_VISION_HOST_ONLY $< vision_v1/vision_loader.cpp -pthread -o $@
 
 build/host/test_wide_copy: include/kimi_wide_copy_switch.h src/batch_plan_digest.h spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
@@ -998,6 +1042,32 @@ test-host-horizon-variant: | build
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
+# Run-time policy parameters (src/kimi_policy.h) and the rank-0 step trace (src/kimi_trace.h, scripts/step_trace_dump.py):
+# host tests built with their switch on in every configuration, the rest of EXTRA_CXXFLAGS as given.
+POLICY_HOST_FLAGS = $(filter-out -DKIMI_POLICY_FILE=% -DKIMI_STEP_TRACE=%,$(EXTRA_CXXFLAGS)) -DKIMI_POLICY_FILE=1
+build/host/test_policy: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) $< -o $@
+
+build/host/test_step_trace: bench/test_step_trace_host.cpp src/kimi_trace.h include/kimi_policy_switch.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_STEP_TRACE=1 $< -lpthread -o $@
+
+# The band-aware horizon (KIMI_HORIZON_CTX_BANDS) is tested in its own binary, whatever this build selects.
+build/host/test_policy_bands: bench/test_policy_host.cpp src/kimi_policy.h include/kimi_policy_switch.h include/kimi_decode_dynk.h spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_HORIZON_CTX_BANDS=%,$(POLICY_HOST_FLAGS)) -DKIMI_HORIZON_CTX_BANDS=1 $< -o $@
+
+.PHONY: test-host-policy
+test-host-policy: build/host/test_policy build/host/test_policy_bands build/host/test_step_trace
+	./build/host/test_policy
+	./build/host/test_policy_bands bench/data/horizon_recorded_trees.txt
+	./build/host/test_step_trace build/host/test_step_trace.ktrace 20000
+	python3 scripts/step_trace_dump.py --check build/host/test_step_trace.ktrace --expect-steps 20000
+	python3 scripts/step_trace_dump.py build/host/test_step_trace.ktrace --limit 8 > build/host/test_step_trace.txt
+	python3 scripts/step_trace_dump.py --self-test
+test-host: test-host-policy
+
 build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7/dsa_threshold.h
 	@mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -DKIMI_DSA_GLOBAL_THRESHOLD=1 $< -o $@
@@ -1006,7 +1076,7 @@ build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7
 test-host-dsa-threshold: build/host/test_dsa_threshold
 	./build/host/test_dsa_threshold
 
-test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_decode_dynk build/host/test_decode_dynk_fixed build/host/test_short_routed build/host/test_router_rows build/host/test_vision_inject build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/host/test_mla_mirror_compact
+test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_decode_dynk build/host/test_decode_dynk_fixed build/host/test_short_routed build/host/test_router_rows build/host/test_prefill_comm_opt build/host/test_vision_inject build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/host/test_mla_mirror_compact
 	./build/test_startup_digest_host
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
@@ -1021,6 +1091,7 @@ test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-f
 	./build/host/test_uu_bitmap_alloc
 	./build/host/test_wide_copy
 	./build/host/test_router_rows
+	./build/host/test_prefill_comm_opt
 	./build/host/test_vision_inject
 	./build/host/test_remote_kv_cache
 	./build/host/test_mla_mirror_compact

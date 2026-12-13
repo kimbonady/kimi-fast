@@ -52,7 +52,11 @@ extern "C" {
 #define KIMI_BATCH_ERR_PREFIX_WAIT  (-14)  // Retry acquire after producer progress or release
 #define KIMI_BATCH_ERR_KV_CAP       (-15)  // Lifetime KV budget refused at acquire (per-request overload);
                                            // equals SCHED_ERR_KV_CAP, which acquire passes through.
-#define KIMI_BATCH_ERR_VISION_WORKSPACE (-16)  // Retryable image setup failure before mesh admission.
+#define KIMI_BATCH_ERR_VISION_WORKSPACE (-16)  // Retryable image workspace reservation failure.
+#if KIMI_VISION
+#define KIMI_BATCH_ERR_VISION_PROJECTION (-18) // Projection rejected, CUDA stream successfully drained.
+#define KIMI_BATCH_ERR_VISION_TRANSFER  (-17)  // Request-local patch connection, plan or content mismatch.
+#endif
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
@@ -78,6 +82,14 @@ typedef struct KimiVisionImage {
     uint64_t num_floats;
     uint32_t gh, gw;
 } KimiVisionImage;
+// Rank zero may upload concurrently with serving. Keep the returned fd open through
+// projection, then close it (also on cancellation). A negative fd rejects only this request.
+int kimi_fast_upload_images(KimiFastHandle*, const KimiVisionImage*, uint32_t, uint64_t* ticket,
+                            int (*cancel)(const void*), const void* context);
+// Under exclusive handle ownership, select the prepared ticket for the next image call, then reset to zero.
+void kimi_fast_set_image_upload(KimiFastHandle*, uint64_t ticket);
+// Under exclusive handle ownership, borrow a cancellation probe for the synchronous image call.
+void kimi_fast_set_image_cancel(KimiFastHandle*, int (*cancel)(const void*), const void* context);
 // Single-stream callers install images under the generation lock and clear them with count=0.
 int32_t kimi_fast_single_images(KimiFastHandle*, const uint32_t*, uint32_t, const KimiVisionImage*, uint32_t);
 // A busy projection slab returns PREFIX_WAIT with its current owner in out_seq_id.

@@ -22,6 +22,10 @@
 
 #include <cstdio>
 #include <cstring>
+#if KIMI_AST_JET
+#include <type_traits>
+#include "ast_jet_scope.h"
+#endif
 
 namespace kimi {
 
@@ -197,16 +201,42 @@ __device__ __forceinline__ void z2b_decode_batch(Z2bEsc<REG>& es, uint32_t& cur,
 }
 
 // Coalesced plane loads of panels p .. p + KU - 1 (zero beyond pend).
+__device__ __forceinline__ bool boot_weft(const Z2bView& v) {
+#if KIMI_AST_WEFT
+    return v.weft!=0;
+#else
+    (void)v; return false;
+#endif
+}
+// Cold paths and the independently compiled reference restore the original
+// 16-byte lane after decoding. Entire warp owns one eight-row panel.
+__device__ __forceinline__ Z2bWords4 original_lane(Z2bWords4 w, unsigned lane) {
+    const bool hi=(lane&2u)!=0u;
+    const unsigned a=__shfl_xor_sync(Z2B_FULL_MASK,hi?w.x:w.z,2);
+    const unsigned b=__shfl_xor_sync(Z2B_FULL_MASK,hi?w.y:w.w,2);
+    if(hi) { w.x=a; w.y=b; }
+    else { w.z=a; w.w=b; }
+    return w;
+}
+__device__ __forceinline__ void boot_load(const uint32_t* pan,uint32_t p,uint32_t lane,
+                             uint64_t pol,uint2& x,uint32_t& c) {
+    const uint32_t* pair=pan+size_t(p&~1u)*Z2B_PW;
+    x=z2b_ld_v2(pair+4u*lane+2u*(p&1u),pol);
+    c=z2b_ld_u32(pair+128u+2u*lane+(p&1u),pol);
+}
 __device__ __forceinline__ void z2b_load_planes(const uint32_t* pan, uint32_t p, uint32_t pend, uint32_t lane,
-                                                uint64_t pol, uint2 (&x)[Z2B_KU], uint32_t (&cc)[Z2B_KU]) {
+                                                uint64_t pol, uint2 (&x)[Z2B_KU], uint32_t (&cc)[Z2B_KU],bool woven=false) {
 #pragma unroll
     for (uint32_t u = 0; u < Z2B_KU; u++) {
         x[u] = make_uint2(0u, 0u);
         cc[u] = 0u;
         if (p + u < pend) {
-            const uint32_t* rec = pan + size_t(p + u) * Z2B_PW;
-            x[u] = z2b_ld_v2(rec + 2u * lane, pol);
-            cc[u] = z2b_ld_u32(rec + kimi_z2b::Z2B_P1_WORD + lane, pol);
+            if(woven) boot_load(pan,p+u,lane,pol,x[u],cc[u]);
+            else {
+                const uint32_t* rec = pan + size_t(p + u) * Z2B_PW;
+                x[u] = z2b_ld_v2(rec + 2u * lane, pol);
+                cc[u] = z2b_ld_u32(rec + kimi_z2b::Z2B_P1_WORD + lane, pol);
+            }
         }
     }
 }
@@ -304,6 +334,7 @@ struct Z2bMma {
 // half-group g0 + 1 at panel pskip. STAGE: store decoded fragments to stage[(p - pa) * 32 + lane]
 // instead of running the MMAs.
 struct Z2bWalk {
+    bool woven;
     const uint32_t* pan;   // row tile's first panel record
     const uint32_t* esc;
     const uint32_t* boff;
@@ -322,8 +353,8 @@ struct Z2bWalk {
         uint32_t ca[Z2B_KU], cb[Z2B_KU];
         // Start-up: both plane batches, then the range offsets, then every escape window in flight.
         // All startup reads touch only immutable Z2B weights, so they overlap the predecessor before pdl_wait().
-        z2b_load_planes(pan, pa, pb, lane, pol, xa, ca);
-        z2b_load_planes(pan, pa + Z2B_KU, pb, lane, pol, xb, cb);
+        z2b_load_planes(pan, pa, pb, lane, pol, xa, ca,woven);
+        z2b_load_planes(pan, pa + Z2B_KU, pb, lane, pol, xb, cb,woven);
         const uint32_t b0 = __ldg(boff + g0), b1 = __ldg(boff + g1);
         const uint32_t skip_bits = (pskip != Z2B_NO_SKIP) ? 32u * (__ldg(boff + g0 + 1u) - b0) : 0u;
         Z2bEsc<REG> es;
@@ -333,6 +364,10 @@ struct Z2bWalk {
         auto batch = [&](const uint2 (&x)[Z2B_KU], const uint32_t (&cc)[Z2B_KU], uint32_t p) {
             Z2bWords4 w[Z2B_KU];
             z2b_decode_batch<REG>(es, cur, x, cc, p, pb, pskip, skip_bits, t0, lane, pol, w);
+            if(woven) {
+#pragma unroll
+                for(unsigned j=0;j<Z2B_KU;j++) if(p+j<pb) w[j]=original_lane(w[j],lane);
+            }
 #pragma unroll
             for (uint32_t u = 0; u < Z2B_KU; u++) {
                 if (p + u >= pb) break;
@@ -346,9 +381,9 @@ struct Z2bWalk {
         // Each buffer is reloaded right after it is consumed: KU..2KU panels stay in flight.
         for (uint32_t p = pa; p < pb; p += 2u * Z2B_KU) {
             batch(xa, ca, p);
-            if (p + 2u * Z2B_KU < pb) z2b_load_planes(pan, p + 2u * Z2B_KU, pb, lane, pol, xa, ca);
+            if (p + 2u * Z2B_KU < pb) z2b_load_planes(pan, p + 2u * Z2B_KU, pb, lane, pol, xa, ca,woven);
             if (p + Z2B_KU < pb) batch(xb, cb, p + Z2B_KU);
-            if (p + 3u * Z2B_KU < pb) z2b_load_planes(pan, p + 3u * Z2B_KU, pb, lane, pol, xb, cb);
+            if (p + 3u * Z2B_KU < pb) z2b_load_planes(pan, p + 3u * Z2B_KU, pb, lane, pol, xb, cb,woven);
         }
     }
 };
@@ -447,6 +482,7 @@ void kimi_z2b_mxfp8_gemv_kernel(
     mm.slive = odd ? mm.live1 : mm.live0;
 
     Z2bWalk wk;
+    wk.woven=boot_weft(segs.s[si].w);
     wk.pan = segs.s[si].w.panels + size_t(r8) * P * Z2B_PW;
     wk.esc = segs.s[si].w.esc;
     wk.boff = segs.s[si].w.b;
@@ -565,6 +601,7 @@ void kimi_z2b_mxfp8_gemv_tiles_kernel(
     mm.M = M;
 
     Z2bWalk wk;
+    wk.woven=boot_weft(segs.s[si].w);
     wk.pan = segs.s[si].w.panels + size_t(r8) * P * Z2B_PW;
     wk.esc = segs.s[si].w.esc;
     wk.boff = segs.s[si].w.b;
@@ -634,8 +671,12 @@ void kimi_z2b_mxfp8_decode_l1_kernel(Z2bView V, uint8_t* __restrict__ w_out, uin
             uint2 x[Z2B_KU];
             uint32_t cc[Z2B_KU];
             Z2bWords4 w[Z2B_KU];
-            z2b_load_planes(pan, p, pb, lane, pol, x, cc);
+            z2b_load_planes(pan, p, pb, lane, pol, x, cc, boot_weft(V));
             z2b_decode_batch<false>(es, cur, x, cc, p, pb, Z2B_NO_SKIP, 0u, V.t0, lane, pol, w);
+            if(boot_weft(V)) {
+#pragma unroll
+                for(unsigned j=0;j<Z2B_KU;j++) if(p+j<pb) w[j]=original_lane(w[j],lane);
+            }
 #pragma unroll
             for (uint32_t u = 0; u < Z2B_KU; u++) {
                 if (p + u >= pb) break;
@@ -683,8 +724,12 @@ void kimi_z2b_mxfp8_decode_v7_kernel(Z2bView V, uint2* __restrict__ w_v7, uint16
             uint2 x[Z2B_KU];
             uint32_t cc[Z2B_KU];
             Z2bWords4 w[Z2B_KU];
-            z2b_load_planes(pan, p, pb, lane, pol, x, cc);
+            z2b_load_planes(pan, p, pb, lane, pol, x, cc, boot_weft(V));
             z2b_decode_batch<false>(es, cur, x, cc, p, pb, Z2B_NO_SKIP, 0u, V.t0, lane, pol, w);
+            if(boot_weft(V)) {
+#pragma unroll
+                for(unsigned j=0;j<Z2B_KU;j++) if(p+j<pb) w[j]=original_lane(w[j],lane);
+            }
 #pragma unroll
             for (uint32_t u = 0; u < Z2B_KU; u++) {
                 if (p + u >= pb) break;  // warp-uniform
@@ -786,8 +831,11 @@ struct Z2bL1Prod {
 
     __device__ __forceinline__ void load(uint32_t p, Regs& r) const {
         const uint32_t* rec = pan + size_t(p) * Z2B_PW;
-        r.x = z2b_ld_v2(rec + 2u * lane, pol);
-        r.c = z2b_ld_u32(rec + kimi_z2b::Z2B_P1_WORD + lane, pol);
+        if(boot_weft(V)) boot_load(pan,p,lane,pol,r.x,r.c);
+        else {
+            r.x = z2b_ld_v2(rec + 2u * lane, pol);
+            r.c = z2b_ld_u32(rec + kimi_z2b::Z2B_P1_WORD + lane, pol);
+        }
         if (lane < 3u && p + Z2B_PG_PF < P) z2b_prefetch_l2(rec + size_t(Z2B_PG_PF) * Z2B_PW + 32u * lane);
     }
 
@@ -807,8 +855,9 @@ struct Z2bL1Prod {
     }
 
     __device__ __forceinline__ uint4 decode(const Regs& r, const Loc& l) const {
-        const Z2bWords4 w = kimi_z2b::z2b_lane_decode(r.x.x, r.x.y, r.c, kimi_z2b::z2b_funnel_r(l.e[0], l.e[1], l.sh),
+        Z2bWords4 w = kimi_z2b::z2b_lane_decode(r.x.x, r.x.y, r.c, kimi_z2b::z2b_funnel_r(l.e[0], l.e[1], l.sh),
                                                       kimi_z2b::z2b_funnel_r(l.e[1], l.e[2], l.sh), V.t0);
+        if(boot_weft(V)) w=original_lane(w,lane);
         return make_uint4(w.x, w.y, w.z, w.w);
     }
 
@@ -963,6 +1012,13 @@ bool z2b_view_ok(const Z2bView& w) {
 
 }  // namespace
 
+#if KIMI_AST_JET
+#include "ast_jet.cuh"
+#if KIMI_AST_WEFT
+#include "ast_weft_live.cuh"
+#endif
+#endif
+
 Z2bGemvPlan z2b_gemv_plan(const Z2bSeg* segs, uint32_t num_segs, uint32_t K) {
     uint32_t sum_n = 0u;
     for (uint32_t i = 0u; i < num_segs; i++) sum_n += segs[i].w.N;
@@ -1018,6 +1074,17 @@ bool launch_z2b_mxfp8_gemv_multi(
             return false;
         }
     }
+#if KIMI_AST_JET
+    if(ast_jet_match(segs,num_segs,K,d_state,explicit_m,stream,force)) {
+#if KIMI_AST_WEFT
+        const auto status=ast_weft_dispatch(xq,xs,segs,num_segs,K,d_state,explicit_m,stream);
+#else
+        const auto status=ast_jet_launch<KIMI_AST_JET>(xq,xs,segs,num_segs,K,d_state,explicit_m,stream);
+#endif
+        // No retry after an attempted launch. split_gemv_impl will latch failure.
+        return status==cudaSuccess;
+    }
+#endif
     for (uint32_t off = 0u; off < num_segs; off += Z2B_GEMV_MAX_SEGS) {
         const uint32_t n = min(num_segs - off, Z2B_GEMV_MAX_SEGS);
         const Z2bGemvPlan pl = force ? *force : z2b_gemv_plan(segs + off, n, K);

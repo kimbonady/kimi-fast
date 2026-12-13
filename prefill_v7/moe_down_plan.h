@@ -23,6 +23,10 @@ static constexpr DownBuild kDownBuild = !KIMI_PREFILL_DOWN_TWO_PASS ? DownBuild:
     (KIMI_PREFILL_DOWN_TWO_PASS_CHECK ? DownBuild::Checked : DownBuild::Split);
 DownBuild linked_down_build();
 
+constexpr bool prefill_split_moe_rs_enabled(bool comm_opt, bool superchunk_check) {
+    return comm_opt && !superchunk_check;
+}
+
 constexpr uint64_t kDownL2Budget = 16ull << 20;
 constexpr uint32_t kDownSinglePassRows = kDownL2Budget / (28u * 128u * sizeof(float));
 

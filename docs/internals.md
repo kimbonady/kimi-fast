@@ -389,6 +389,12 @@ tile.
 - The shared-expert column reduce stages all six owner slices, so one call takes 25 rows: `B=48` runs as `2 × 24`.
 - On the GPU-control path `c_ms` uses up to 16 CTAs and `c_attn` up to 12. Every output byte is independent of the
   piece split and the grid size.
+- One exception to row-for-row equality with narrow steps: a step runs DSA when committed + rows > 2048. A row whose
+  candidates all fit the 2048-key list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA step
+  and in position order in a step without DSA. Within about 64 tokens below 2048 such a row gets other bits in a
+  wide step than in narrow steps (and in narrow steps of 16 rows than of one row). `KIMI_WIDE_DECODE_ROWEXACT=1`
+  (default 0) puts those merged rows in position order in the sharded decode passes; `build/test_wide_rowexact`
+  compares the MLA layer ops of a wide step with 16-row and one-row steps, row by row.
 
 ### Who uses how many rows
 
@@ -558,12 +564,19 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 ## Default build switches
 
-**In short:** the switches in the table below (except `KIMI_IRLS_FIRST_REFIT`, a value) are listed in
-`KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) and default to `1` in their own headers, so a plain `make` builds the
-measured `v1.6.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
-`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last eight rows are new
-in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
-[v151-switches.md](v151-switches.md).
+The top-level Makefile combines two sets of build settings in `v1.7.0`.
+
+- The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
+  The final row covers `KIMI_PREFILL_COMM_OPT`. It is already present in the development baseline
+  used in the [paired comparison](benchmarks.md#v170-measurements).
+- For a standard prefill build, `KIMI_170_DEFAULTS` in the top-level Makefile supplies 24 additional
+  flags. They select the projection and KDA kernels, the routed expert layout, the draft proposal and
+  verification schedules, the RAM cache page bindings and the router memory plan.
+  Use [a clean build](running.md#release-build-settings) to switch profiles.
+  `KIMI_PREFILL_V7=0` omits these defaults. Passing `EXTRA_CXXFLAGS=` also omits them.
+  Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
+
+The [switch reference](v151-switches.md) covers the earlier startup and cache settings.
 
 | Switch | Default (`1`) | Same bytes as `0` | Agreed by |
 |---|---|---|---|
@@ -599,8 +612,9 @@ in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every swit
 | `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above `8,192` tokens and enables shard or slab pruning above `32,768` keys; exact selector `8,192` / `32,768` / `32,768` (`prefill_v7/dsa_dispatch.h`) | yes | `switch_flags` bits `27` / `28`, threshold record |
 | `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: draft rows on layers `9..84` keep the experts that hold a per-sequence adaptive `85..60 %` (start `75 %`) of their post-EDV gate mass (`include/kimi_decode_dynk.h`); rows at and after control tokens stay exact (`src/edv_special.h`) | default mode unchanged | `switch_flags` bit `16`, effective bits `17..26` (NVMe key with `--turbo`), control-token bitmap |
 | `KIMI_MLA_MIRROR_COMPACT`, `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` | two-tier mirror: Tier 0 (to `16,384` tokens) shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; Tier 1 (to `32,768`) borrows prefill storage or is allocated on demand after a vote of all ranks (`864 MiB`), and decode falls back to the row cache if the vote fails | yes | `switch_flags` bit `29` |
-| `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the rank-0 pack and rank 0's memory plan fits, otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMV7`, vision-bytes broadcast and tower vote at startup |
+| `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the pack of a rank whose memory plan fits the tower (since `v1.7.0` the agreed rank with the most free memory; rank 0 when only it has the file), otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMVA` (`v1.6.0`: `KIMICMV7`), pack and budget gather, tower election and vote at startup |
 | `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost_v7/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
+| `KIMI_PREFILL_COMM_OPT` | prefill wire: replicated and current-chunk pages leave the prefix KV gather, 8-byte winning router records with the first half's send overlapped, slot-aligned ping-pong split, split-half MoE Down reduce-scatter with the second half's routed all-gather overlapped (`comm_v5/prefill_comm_opt.h`); the DSA dispatch above keeps its paths ([v151-switches.md](v151-switches.md)) | yes | `switch_flags` bit `31`, `opt_flags` bit `30` |
 
 With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens (`432 MiB` per rank);
 `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` then extends it to `32,768` tokens for another `432 MiB` per rank (at `32K`
@@ -1049,9 +1063,10 @@ inside an image are not resumed.
 
 ### Agreement
 
-`KIMI_VISION` is `switch_flags` bit `30`. Builds with it send the transport hello `KIMICMV7` (`KIMICMV6` without), so
-a mixed mesh fails before the startup digest. At startup rank 0 broadcasts the size of its tower reservation, and the
-ranks vote on the tower before they serve ([v151-switches.md](v151-switches.md)).
+`KIMI_VISION` is `switch_flags` bit `30`. Builds with it send the transport hello `KIMICMVA` (`v1.6.0`: `KIMICMV7`;
+`KIMICMV6` without), so a mixed mesh fails before the startup digest. At startup every rank reports its verified
+pack and memory budget, all ranks elect the same tower rank (most free memory, ties to the lowest), and they vote on
+the loaded tower before they serve ([v151-switches.md](v151-switches.md)).
 
 ### Not yet
 

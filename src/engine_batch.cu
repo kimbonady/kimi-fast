@@ -11,6 +11,10 @@
 #if KIMI_BATCH_DRAFT_TRIM
 #include "../dspark_tree/batch_draft_trim.h"
 #endif
+#include "../include/kimi_policy_switch.h"
+#if KIMI_STEP_TRACE
+#include "kimi_trace.h"
+#endif
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -871,6 +875,7 @@ void batch_gather_sample_banks_kernel(
 
 }  // namespace kimi
 #include "uu_union.cuh"
+#include "dsa_allfit_order.cuh"
 namespace kimi {
 
 // Scatter U gathered unique BF16 vectors (plus STAGED_BIT entries) back to sequential order via uu_remap_slots
@@ -4074,6 +4079,11 @@ struct C1ShardedPass {
                 M, kv_world, KIMI_IDX_KEEP,
                 ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores, ba.dsa_glb_counts, st);
             if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_WIDE_DECODE_ROWEXACT
+            if (launch_dsa_allfit_position_order(ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores,
+                                                 ba.dsa_glb_counts, ba.dsa_rk_counts, kv_world, M, KIMI_IDX_KEEP,
+                                                 st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+#endif
 
 #if KIMI_MLA_RANK_PARTIAL_LSE
             if (!rank_partial || KIMI_REMOTE_KV_CACHE_CHECK)
@@ -6570,9 +6580,38 @@ struct BatchStep {
     }
 #endif
 
+#if KIMI_STEP_TRACE
+    // Rank-0 step trace (kimi_trace.h): each decoding sequence's verified tree, accepted drafts and SAM rows; the
+    // API layer writes them with the step's committed tokens.
+    void trace_batched_trees(const BatchCommit& result) {
+        auto& s = kimi::trace::state();
+        for (uint32_t si = 0u; si < S; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            if (sid >= kimi::trace::kMaxSeqs || batch.seqs[si].is_prefill != 0u || copy_count[sid] != 0u ||
+                seq_tree_idx[sid] < 0) {
+                continue;
+            }
+            const auto& tree = batch_trees[seq_tree_idx[sid]];
+            auto& c = s.batched[sid];
+            c = kimi::trace::Capture{};
+            c.valid = true;
+            c.seq = sid;
+            c.path = kimi::trace::kPathBatched;
+            c.rows = uint8_t(batch.seqs[si].row_count);
+            c.n_acc = uint8_t(result.seq_acc_draft[si]);
+            c.sam_mask = seq_sam_mask[sid];
+            kimi::trace::capture_tree(c, tree, tree.num_nodes);
+            s.batched_stamp[sid] = s.step + 1u;
+        }
+    }
+#endif
+
     int32_t publish_results(const BatchCommit& result) {
 #if KIMI_WIDE_COPY_ADAPTIVE
         observe_wide_policy(result);
+#endif
+#if KIMI_STEP_TRACE
+        if (kimi::trace::active()) trace_batched_trees(result);
 #endif
 #if KIMI_TURBO_DECODE_DYNK
         for (uint32_t si = 0; si < S; ++si) {
@@ -6989,6 +7028,20 @@ struct BatchStep::Recorder {
         return true;
     }
 
+    // KIMI_WIDE_DECODE_ROWEXACT: merged rows [r0, r0 + rw) whose candidates all fit go to position order.
+    bool order_allfit_rows(uint32_t r0, uint32_t rw, uint32_t l) {
+#if KIMI_WIDE_DECODE_ROWEXACT
+        const uint64_t o = uint64_t(r0) * KIMI_IDX_KEEP;
+        return launch_dsa_allfit_position_order(ba.dsa_glb_slots + o, ba.dsa_glb_pos + o, ba.dsa_glb_scores + o,
+                                                ba.dsa_glb_counts + r0, ba.dsa_rk_counts + uint64_t(r0) * step.kv_world,
+                                                engine.cfg.world_size, rw, KIMI_IDX_KEEP, st) == cudaSuccess ||
+               fail_body("dsa_allfit_position_order", l, int32_t(KIMI_BATCH_ERR_CUDA));
+#else
+        (void)r0; (void)rw; (void)l;
+        return true;
+#endif
+    }
+
     bool record_mla(const LoadedLayer& L, uint32_t l) {
         const bool layer_has_dsa = (step.any_seq_needs_dsa && L.w_idx_wq != nullptr && L.w_idx_w != nullptr && step.dsa_slab != nullptr);
         if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
@@ -7177,9 +7230,8 @@ struct BatchStep::Recorder {
                         ba.dsa_glb_scores + uint64_t(r0) * KIMI_IDX_KEEP,
                         ba.dsa_glb_counts + r0,
                         st);
-                    if (mrg_st != KIMI_FAST_OK) {
-                        return fail_body("dsa_merge_ranks_topk", l, int32_t(mrg_st));
-                    }
+                    if (mrg_st != KIMI_FAST_OK) return fail_body("dsa_merge_ranks_topk", l, int32_t(mrg_st));
+                    if (!order_allfit_rows(r0, rw, l)) return false;
                 }
             }
 

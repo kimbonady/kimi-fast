@@ -264,9 +264,10 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.6.0
+git checkout v1.7.0
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
+unset EXTRA_CXXFLAGS
 # Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
 make -j$(nproc)
 
@@ -293,12 +294,29 @@ done
 
 ### Release build settings
 
-- A plain `make` builds the `v1.6.0` default configuration. Nothing has to be passed to `make`.
-- Every switch in `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) can be turned off with `-D<NAME>=0`, for example
-  `make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0` for the `v1.5.1` wide verify kernels.
-  `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off for A/B runs
-  ([internals.md](internals.md#default-build-switches)).
-- All 6 ranks must use the same build.
+Build from a clean checkout. The top-level Makefile selects the `v1.7.0` profile with a plain `make`.
+It passes `KIMI_170_DEFAULTS` to the engine and its subprojects. An explicit `EXTRA_CXXFLAGS`, even an empty
+one, replaces this profile. Remove any inherited value when building the release.
+
+```bash
+unset EXTRA_CXXFLAGS
+make clean
+make -j"$(nproc)"
+(cd front && cargo build --release --locked)
+```
+
+Use the same library and front on all six ranks. For a build experiment, clean first and include
+`$(KIMI_170_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only
+build uses `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` with the matching Rust feature
+setting, `cargo build --release --locked --no-default-features` from `front/`.
+Older examples of standalone `EXTRA_CXXFLAGS=...` below select independent configurations.
+See [build settings](internals.md#default-build-switches) for the differences.
+
+Each rank accounts for the sharded draft head already in memory. In default mode the engine selects
+the largest prefix of router layers that fits on all six ranks. Turbo uses the full set or falls back
+to the shared weights when only those fit. Check the startup log for `router_layers` or
+the full and shared-only replica messages. Free memory at startup can affect prompt speed even with
+the same binaries. Check the actual layer count before comparing two machines.
 
 Since `v1.6.0` the three serving switches default to `1`. In `v1.5.2` they were opt-in because of the review
 findings below; five further review rounds fixed them for `v1.6.0`. With them on, the `28`-request follow-up workload
@@ -329,8 +347,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.6.0                    # next to the build checkout
-git clone --branch v1.6.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.7.0                    # next to the build checkout
+git clone --branch v1.7.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -433,7 +451,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.6.0 launch profile
+# Recommended v1.7.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -459,6 +477,15 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
+### Upgrading to `v1.7.0`
+
+Build both binaries from a clean checkout with the [release settings](#release-build-settings).
+Stop all six ranks before replacing the library and server together. Install the same pair on every
+node. Keep the existing `pack_v6` weights. If you use images, check which rank loaded the tower and
+verify that `/v1/models` reports vision support. Check the router replica plan in the startup log.
+The prefill measurements depend on how many layers fit. The [measured configuration](benchmarks.md#v170-measurements)
+used the in-memory prefix cache. The optional NVMe cache was outside that test.
+
 ### Upgrading to `v1.6.0`
 
 Upgrade all 6 ranks together. At startup every rank compares its startup digest (the build and launch settings
@@ -470,7 +497,7 @@ image input also uses a new transport hello, so it fails even earlier against an
 1. Stop all 6 ranks.
 2. Install `libpng-dev` on the build node and make sure libpng is present on every node (section 1).
 3. Put the same `v1.6.0` `libkimi_fast.so` and `kimi-serve` on every node.
-4. Optional: build `vision.kimi` and put it next to rank 0's pack for image input ([section 8](#image-input)).
+4. Optional: build `vision.kimi` and copy it beside each eligible rank’s pack for image input ([section 8](#image-input)).
    Existing `pack_v6` files keep working without repacking.
 5. Start them together.
 
@@ -480,7 +507,7 @@ These changes can affect an existing setup:
   policy and the special-token guard in `--turbo`). After the upgrade the disk cache starts cold; `v1.5.2` entries
   are not read ([section 7](#7-optional-nvme-prompt-cache)).
 - **Memory:** the local MLA mirror reserves `270 MiB` per rank at boot instead of `432 MiB`, and allocates up to
-  `864 MiB` more on demand above `16,384` tokens. With `vision.kimi`, rank 0 holds `853 MiB` of image-tower weights
+  `864 MiB` more on demand above `16,384` tokens. In the measured rank-0-only deployment, rank 0 held `853 MiB` of image-tower weights
   plus up to about `450 MiB` of working buffers while images are served; we measured `5,030 MiB` free on rank 0
   after boot ([section 8](#8-memory-rules-on-gb10)).
 - **Serving:** the partial-tip cache, replicated head-page reclaim and cold-prefix coalescing are on
@@ -743,18 +770,15 @@ when every rank has room.
 **Bigger KV pool.** A **`2.5M`** (`2,621,440`) token pool is available with `--kv-cache-tokens 2621440`. Larger
 settings are clamped by the engine's unified-RAM guard.
 
-**Image tower (rank 0).** With `vision.kimi` next to the rank-0 pack, rank 0 holds the image tower's weights
-(`853 MiB`). Its working buffers (about `450 MiB`) are allocated on the first image request and freed after `120 s`
-without one, and `kimi-serve` holds at most `512 MiB` of decoded images. We measured `5,030 MiB` free on rank 0
-after boot with the tower loaded (ranks 1–5: `6.7–7.1 GiB`); the free memory at boot varies by a few hundred MiB with
-the system state. If rank 0's
-memory plan cannot fit the tower and the KV floor, boot logs `[vision] refused` and the server stays text-only.
+**Image tower.** The elected rank loads about `853 MiB` of weights and allocates about `485 MiB` of workspace
+on the first uncached image. It frees that workspace after `120 s` idle. A remote tower also reserves `36.75 MiB`
+for receiving patches from rank 0. The HTTP front on rank 0 holds at most `512 MiB` of decoded images.
 
 ### Image input
 
-Since `v1.6.0` the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input by
-default. The engine serves images only when `vision.kimi` lies in the same directory as rank 0's `rank0.kimi` and
-rank 0's memory plan fits it.
+Since `v1.6.0` the engine and server build with `KIMI_VISION` by default. Among ranks with a verified pack,
+matching checksum and sufficient memory, the engine chooses the one with the most free memory at plan time.
+Ties go to the lowest rank. If no tower fits, the server starts in text-only mode.
 
 **Make `vision.kimi` once.** The script downloads only the two files of the upstream `moonshotai/Kimi-K3.1-Pro`
 checkpoint that hold the image tower (`853 MiB`, `168` BF16 tensors) at the pinned revision `80aff651`, checks their
@@ -767,9 +791,13 @@ python3 scripts/fetch_and_pack_vision.py --out <pack dir>/vision.kimi
 # --token <token>     a Hugging Face token (default: $HF_TOKEN)
 ```
 
-Only rank 0 needs the file. Restart the cluster. Rank 0's boot log and `/v1/models` then report `vision: true`;
-`vision_tower_rank` is the rank that loaded the tower (always `0` in this release) and `vision_preferred_rank` the
-rank with the most free memory at boot, for information.
+Copy the identical `vision.kimi` beside `rankN.kimi` on each node eligible to host the tower, then restart all
+ranks. To keep the tower on rank 0, install the file only beside `rank0.kimi`. Match `tower_rank=N` in the
+coordinator’s boot log with `[vision rN] loaded` on the owner and `vision_tower_rank` in `/v1/models`.
+`vision_preferred_rank` reports the rank with the most available memory at discovery.
+
+Compare `MemAvailable` in `/proc/meminfo` on every node at boot, after an uncached image, and after the
+idle workspace release. Use the same KV pool and prefill replica tier for the rank-0-only baseline.
 
 **Requests.** Put images in user messages as `image_url` parts with a base64 data URL:
 
@@ -798,7 +826,7 @@ second image request waits for it (in single-stream mode an image request runs a
 ([internals.md](internals.md#image-input)). Video clips are not accepted yet. The answers were checked on synthetic
 images only, not on real-world photographs ([benchmarks.md](benchmarks.md#v160-results)).
 
-**Text-only builds.** `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
+**Text-only builds.** `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` and
 `cargo build --release --locked --no-default-features`. The engine library then does not link cuBLAS, and
 `kimi-serve` does not need libpng. Without `vision.kimi`, a default build runs the same text-path device code as a
 text-only build.
@@ -991,6 +1019,8 @@ The defaults below apply when the variable is unset. Set engine configuration co
 | `KIMI_FAST_BATCH_DIGEST_INTERVAL` | 64 steps | Sets the interval between cross-rank batch plan checks. Zero disables them. |
 | `KIMI_FAST_PROFILE` | Off | Set to `1` for one rank-zero GPU stage budget on the fourth static one-stream decode step. |
 | `KIMI_FAST_PROFILE_EVERY` | Unset | With `KIMI_FAST_PROFILE=1`, sample decode steps N, 2N, … across one-stream, batched and wide paths. N is a decimal integer from 1 through 4294967295. Set both variables on every rank for periodic profiling. |
+| `KIMI_FAST_POLICY` | Unset (compiled values) | Builds with `-DKIMI_POLICY_FILE=1` only: path of the run-time decision-policy file ([policy-and-trace.md](policy-and-trace.md)). Set it on every rank (each loads its own copy; differing values refuse to boot). `kimi-serve --policy-file` sets it. |
+| `KIMI_FAST_TRACE` | Unset (off) | Builds with `-DKIMI_STEP_TRACE=1` only: rank 0 writes the binary per-step trace to this path ([policy-and-trace.md](policy-and-trace.md)). `kimi-serve --step-trace` sets it. |
 | `KIMI_FAST_TIMING` | Off | Prints engine configuration and step timing information. |
 | `KIMI_FAST_V8_PROFILE` | Off | Enables profiling for the batched forward pass. |
 | `KIMI_FAST_PREFILL_PROFILE` | Off | Prints rank-zero v7 prefill stage timings. Use `1` for the first chunk or `2` or `all` for every chunk. |

@@ -703,6 +703,11 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     out->kda_slots_used         = eng->kda_pool.used_slots;
     out->kda_slots_retired_pending = static_cast<uint32_t>(eng->kda_pool.retired.size());
     out->kv_pages_retired_pending  = static_cast<uint32_t>(eng->kv_pool.retired.size());
+    // detach_bindings queues a last-owner page in alt instead of retired.
+    // Count only detached entries so the lockstep caller also fences these pages.
+    for (uint32_t i = 0; i < eng->kv_pool.alt_size; ++i) {
+        if (eng->kv_pool.alt[i].slot == SCHED_INVALID_SLOT) ++out->kv_pages_retired_pending;
+    }
 
     uint64_t prefix_kv_bytes = 0u;
     for (uint32_t p = 0u; p < eng->kv_pool.total_pages; p++) {

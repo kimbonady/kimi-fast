@@ -13,6 +13,9 @@
 #include "kimi_comm_v5.h"
 #include "prefill_reservation.h"
 #include "../include/kimi_vision_switch.h"
+#if KIMI_VISION
+#include "vision_upload.h"
+#endif
 
 #include <arpa/inet.h>
 #include <cuda.h>
@@ -648,9 +651,9 @@ struct QpExchangeMsgV5 {
     uint32_t qpn[COMM_V5_RAILS][COMM_V5_MAX_RANKS];
 };
 
-// Vision exchanges the rank-zero memory reservation before the scheduler startup digest.
+// Vision exchanges verified pack offers before the scheduler startup digest.
 #if KIMI_VISION
-static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5637ull;  // "KIMICMV7"
+static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5641ull;  // "KIMICMVA"
 #else
 static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5636ull;  // "KIMICMV6"
 #endif
@@ -1326,6 +1329,10 @@ struct CommV5Handle {
     std::thread       threads[COMM_V5_RAILS];
     std::atomic<bool> running{false};
     std::vector<int>  ctrl_fds;
+#if KIMI_VISION
+    int vision_listener = -1;
+    sockaddr_in vision_local{}, vision_root{}, vision_peer[COMM_V5_MAX_RANKS]{};
+#endif
     uint32_t          max_send_wr                      = 64u;
     uint32_t          signal_interval                  = 1u;
     uint32_t          max_inline_data                  = 512u;
@@ -1611,6 +1618,9 @@ struct CommV5Handle {
             dump_trace_summary(dev.trace_buf, trace_count.load(std::memory_order_acquire), dev.rank);
         }
 
+#if KIMI_VISION
+        kimi_comm_v5_close_vision_listener(this);
+#endif
         // 4. Close TCP control sockets
         for (int fd : ctrl_fds) {
             if (fd >= 0) ::close(fd);
@@ -1809,7 +1819,11 @@ bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world,
                 break;
             }
         }
+#if KIMI_VISION
+        h->vision_listener = srv_fd;
+#else
         ::close(srv_fd);
+#endif
         srv_fd = -1;
         if (!all_ok) return false;
         h->ctrl_fds.reserve(world - 1u);
@@ -1817,6 +1831,11 @@ bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world,
             h->ctrl_fds.push_back(peer_fds[p]);
             peer_fds[p] = -1;
         }
+#if KIMI_VISION
+        socklen_t len = sizeof(sockaddr_in);
+        for (uint32_t r = 1; r < world; ++r)
+            if (::getpeername(h->ctrl_fds[r - 1], reinterpret_cast<sockaddr*>(&h->vision_peer[r]), &len)) return false;
+#endif
         return true;
     }
     uint8_t go = 0;
@@ -1826,6 +1845,12 @@ bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world,
     h->ctrl_fds.reserve(1u);
     h->ctrl_fds.push_back(peer_fds[0]);
     peer_fds[0] = -1;
+#if KIMI_VISION
+    socklen_t len = sizeof(sockaddr_in);
+    if (::getsockname(h->ctrl_fds[0], reinterpret_cast<sockaddr*>(&h->vision_local), &len) ||
+        ::getpeername(h->ctrl_fds[0], reinterpret_cast<sockaddr*>(&h->vision_root), &len)) return false;
+    h->vision_local.sin_port = 0;
+#endif
     return true;
 }
 
@@ -2104,6 +2129,9 @@ CommV5Status kimi_comm_v5_init_engine(const CommV5Config* cfg, CommV5Handle** ou
                 delete h;
                 return ctrl_ok ? COMM_V5_ERR_IBV_INIT : COMM_V5_ERR_CUDA;
             }
+#if KIMI_VISION
+            if (!plan_vote) kimi_comm_v5_close_vision_listener(h);
+#endif
         }
 
         if (is_loopback) {
@@ -2278,6 +2306,70 @@ int kimi_comm_v5_recv_ctrl(CommV5Handle* handle, void* data, size_t len) {
 int kimi_comm_v5_recv_ctrl_idle(CommV5Handle* handle, void* data, size_t len) {
     return recv_ctrl_impl(handle, data, len, /*wait_first_byte=*/true);
 }
+
+#if KIMI_VISION
+void kimi_comm_v5_close_vision_listener(CommV5Handle* h) {
+    if (h->vision_listener >= 0) ::close(h->vision_listener);
+    h->vision_listener = -1;
+}
+
+static int vision_control_failure(CommV5Handle* h) {
+    h->record_err(COMM_V5_ERR_TCP_BOOTSTRAP);
+    kimi_comm_v5_close_ctrl(h);
+    return KIMI_BATCH_ERR_RDMA;
+}
+
+int kimi_comm_v5_vision_startup_gather(CommV5Handle* h, void* records, size_t bytes) {
+    if (!h || !records || !bytes || bytes > SIZE_MAX / COMM_V5_MAX_RANKS || h->ctrl_fds.empty()) return 0;
+    using namespace kimi::vision;
+    bool ok = gather_records(h->dev.rank, h->dev.ranks, h->ctrl_fds.data(), static_cast<uint8_t*>(records), bytes,
+        [&](int fd, uint8_t* p, size_t n) { return tcp_recv_ctrl_msg(fd, p, n, 30000, true, h->dev.ctl); },
+        [&](int fd, const uint8_t* p, size_t n) {
+            return tcp_send_all(fd, p, n, SocketClock::now() + std::chrono::seconds(30), h->dev.ctl);
+        }, [] {});
+    if (!ok) vision_control_failure(h);
+    return ok;
+}
+
+static kimi::vision::CancelCheck vision_mesh_fault(CommV5Handle* h) {
+    return {[](const void* ctl) -> int { return ctl_has_fault(static_cast<const CommV5CtlBlock*>(ctl)); }, h->dev.ctl};
+}
+
+int kimi_comm_v5_vision_vote(CommV5Handle* h, int status, uint64_t digest,
+                             int (*cancel)(const void*), const void* context) {
+    using namespace kimi::vision;
+    ImageVote votes[COMM_V5_MAX_RANKS]{};
+    votes[h->dev.rank] = {status, digest};
+    // A slow projection is not a broken socket. Poll for mesh faults and EOF while waiting.
+    const auto deadline = SocketClock::time_point::max();
+    const int rc = request_vote(h->dev.rank, h->dev.ranks, h->ctrl_fds.data(), votes, deadline,
+                                vision_mesh_fault(h), {cancel, context});
+    return rc == KIMI_BATCH_ERR_RDMA ? vision_control_failure(h) : rc;
+}
+
+// Request setup never reads or writes a control socket.
+int kimi_comm_v5_open_upload(CommV5Handle* h, uint32_t tower, int (*cancel)(const void*), const void* context) {
+    using namespace kimi::vision;
+    const auto deadline = SocketClock::now() + std::chrono::seconds(30);
+    const CancelCheck stop{cancel, context};
+    if (h->dev.rank) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (fd < 0) return -1;
+        if (!stop() && !::bind(fd, reinterpret_cast<sockaddr*>(&h->vision_local), sizeof(sockaddr_in))) {
+            if (!::connect(fd, reinterpret_cast<sockaddr*>(&h->vision_root), sizeof(sockaddr_in))) return fd;
+            if (errno == EINPROGRESS && socket_ready(fd, POLLOUT, deadline, stop)) {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (!::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) && !err) return fd;
+            }
+        }
+        ::close(fd);
+    } else {
+        return accept_upload(h->vision_listener, h->vision_peer[tower].sin_addr.s_addr, deadline, stop);
+    }
+    return -1;
+}
+#endif
 
 int kimi_comm_v5_ctrl_ack(CommV5Handle* handle, uint32_t status_code) {
     if (!handle || handle->ctrl_fds.empty()) return 0;

@@ -29,6 +29,7 @@ struct PostWhtPackArgs {
     uint32_t        slice_cols;   // multiple of 128
     uint32_t        ranks;        // >= 1
     uint32_t        discard;      // 1: drop consumed accumulator lines from L2 (accum 128 B aligned)
+    uint32_t        split_rows;   // 0: flat [0..rows); >0: split-half [0..split_rows) + [split_rows..rows)
 };
 
 __device__ __forceinline__ void postwht_owner_of_row(uint32_t row, uint32_t rows, uint32_t ranks,
@@ -45,14 +46,49 @@ __device__ __forceinline__ void postwht_owner_of_row(uint32_t row, uint32_t rows
     }
 }
 
+__device__ __forceinline__ uint32_t postwht_owner_count(uint32_t owner, uint32_t rows, uint32_t ranks) {
+    const uint32_t base = rows / ranks;
+    const uint32_t rem  = rows - base * ranks;
+    return base + ((owner < rem) ? 1u : 0u);
+}
+
+__device__ __forceinline__ void postwht_owner_of_row_split(uint32_t row, uint32_t rows, uint32_t split_rows,
+                                                           uint32_t ranks, uint32_t& owner, uint32_t& local_row) {
+    if (split_rows == 0u || split_rows >= rows) {
+        postwht_owner_of_row(row, rows, ranks, owner, local_row);
+    } else if (row < split_rows) {
+        postwht_owner_of_row(row, split_rows, ranks, owner, local_row);
+    } else {
+        uint32_t lr_b = 0u;
+        postwht_owner_of_row(row - split_rows, rows - split_rows, ranks, owner, lr_b);
+        local_row = postwht_owner_count(owner, split_rows, ranks) + lr_b;
+    }
+}
+
+#if KIMI_AST_ZPACK
+__device__ __forceinline__ int ast_dzip_part(uint32_t p, uint32_t lane) {
+    const int lo = int((p & 65535u) ^ 32768u) - 32768;
+    const int hi = int(((p - uint32_t(lo)) >> 16u) ^ 32768u) - 32768;
+    return (lane & 2u) ? hi : lo;
+}
+#endif
+
 template <uint32_t ILP>
-__device__ __forceinline__ void postwht_pack_rows(const PostWhtPackArgs& a, uint32_t gwarp, uint32_t nwarps) {
+__device__ __forceinline__ void postwht_pack_rows(
+    const PostWhtPackArgs& a, uint32_t gwarp, uint32_t nwarps
+#if KIMI_AST_ZPACK
+    , const uint32_t* zip_sums = nullptr
+#endif
+) {
     const uint32_t lane  = threadIdx.x & 31u;
     const uint32_t obs   = a.slice_cols >> 7u;
     const uint32_t units = a.rows * obs;
     const uint32_t ob_lo = a.col_off >> 7u;
     for (uint32_t u0 = gwarp * ILP; u0 < units; u0 += nwarps * ILP) {
         int4 q[ILP];
+#if KIMI_AST_ZPACK
+        uint4 pairs[ILP];
+#endif
 #pragma unroll
         for (uint32_t k = 0u; k < ILP; k++) {
             const uint32_t u = u0 + k;
@@ -62,6 +98,12 @@ __device__ __forceinline__ void postwht_pack_rows(const PostWhtPackArgs& a, uint
                 const uint32_t obr = u - row * obs;
                 const int32_t* src = a.accum + uint64_t(row) * a.total_cols + a.col_off + (obr << 7u);
                 q[k] = reinterpret_cast<const int4*>(src)[lane];
+#if KIMI_AST_ZPACK
+                if (zip_sums) {
+                    const uint32_t vec = (lane >> 2u) * 2u + (lane & 1u);
+                    pairs[k] = reinterpret_cast<const uint4*>(zip_sums + u * 64u)[vec];
+                }
+#endif
             }
         }
 #pragma unroll
@@ -71,10 +113,18 @@ __device__ __forceinline__ void postwht_pack_rows(const PostWhtPackArgs& a, uint
                 const uint32_t row = u / obs;
                 const uint32_t obr = u - row * obs;
                 uint32_t owner = 0u, lr = 0u;
-                postwht_owner_of_row(row, a.rows, a.ranks, owner, lr);
+                postwht_owner_of_row_split(row, a.rows, a.split_rows, a.ranks, owner, lr);
                 float4* dst = reinterpret_cast<float4*>(
                     a.dst + uint64_t(owner) * a.peer_stride +
                     (uint64_t(lr) * a.slice_cols + (obr << 7u)) * 4ull);
+#if KIMI_AST_ZPACK
+                if (zip_sums) {
+                    q[k].x += ast_dzip_part(pairs[k].x, lane);
+                    q[k].y += ast_dzip_part(pairs[k].y, lane);
+                    q[k].z += ast_dzip_part(pairs[k].z, lane);
+                    q[k].w += ast_dzip_part(pairs[k].w, lane);
+                }
+#endif
                 dst[lane] = finalize_down_q14(q[k], a.sign_mask, ob_lo + obr);
             }
         }

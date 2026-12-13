@@ -84,11 +84,19 @@ async fn prepare_with_budget(
 }
 
 #[derive(Debug)]
+pub(crate) struct Upload {
+    pub ticket: u64,
+    pub _socket: std::fs::File,
+    pub _slot: OwnedSemaphorePermit,
+}
+
+#[derive(Debug)]
 pub struct Image {
     pub(crate) hash: [u64; 2],
     pub(crate) patches: Vec<f32>,
     pub(crate) gh: u32,
     pub(crate) gw: u32,
+    pub(crate) upload: Option<Upload>,
     memory: Option<OwnedSemaphorePermit>,
 }
 
@@ -517,6 +525,7 @@ fn patchify(src: &[[u8; 4]], w: usize, h: usize, gh: usize, gw: usize) -> Image 
     }
     Image {
         hash: image_hash(&patches, gh as u32, gw as u32),
+        upload: None,
         memory: None,
         patches,
         gh: gh as u32,
@@ -635,6 +644,7 @@ mod tests {
     #[test]
     fn encoded_media_spans_match_each_grid() {
         let images = [Image {
+            upload: None,
             memory: None,
             hash: [0; 2],
             patches: Vec::new(),

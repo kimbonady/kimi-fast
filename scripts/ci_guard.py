@@ -962,8 +962,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     base_vars: Optional[Dict[str, Set[str]]] = None
     if base_ref is not None:
         base_vars = collect_repo_env_vars(repo, base_ref)
-        # The periodic cadence is an explicit addition to the documented profiling interface.
-        allowance = {"KIMI_FAST_PROFILE_EVERY"} & (cur_vars.keys() - base_vars.keys())
+        # Explicit additions to documented interfaces: the periodic profiling cadence, and the run-time policy file
+        # and rank-0 step trace paths (src/kimi_policy.h, src/kimi_trace.h; kimi-serve --policy-file / --step-trace).
+        allowance = {"KIMI_FAST_PROFILE_EVERY", "KIMI_FAST_POLICY", "KIMI_FAST_TRACE"} & (cur_vars.keys() - base_vars.keys())
         if len(cur_vars) - len(allowance) > len(base_vars):
             added = sorted(cur_vars.keys() - base_vars.keys() - allowance)
             failures.append(

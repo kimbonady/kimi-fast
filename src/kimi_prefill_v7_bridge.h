@@ -21,6 +21,7 @@
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
+#include "../comm_v5/prefill_comm_opt.h"
 #include "../comm_v5/router_rows.h"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../prefill_v7/dense_mxfp8_v7.cuh"
@@ -144,7 +145,7 @@ struct PrefillReplicaSet {
     KimiFastStatus report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync = cudaSuccess) const;
 #endif
     bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
-    bool                router = false;  // ... and of the router (implies shared)
+    bool                router = false;  // at least one layer, validated per layer by rt_rep()
     uint32_t            ranks  = 0u;
     kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data
     PrefillReplicaLayer layers[KIMI_NUM_LAYERS] = {};
@@ -161,6 +162,33 @@ struct PrefillReplicaLayout {
     uint32_t indices[KIMI_NUM_LAYERS]{};
     uint32_t count = 0;
 
+    // Retain full shared shards everywhere and router shards only on an agreed prefix.
+    uint32_t router_prefix = KIMI_NUM_LAYERS;
+#if KIMI_AST_PAGE_VOTE
+#if !KIMI_AST_ROUTER_PREFIX
+#error "Page vote requires the unified router-prefix layout"
+#endif
+    // Only the engine vote supplies a limit. Direct callers retain their
+    // existing behavior unless they explicitly supply a budget.
+    uint64_t max_retained = ~uint64_t(0);
+    static uint64_t remaining(uint64_t ceiling,uint64_t used,
+                              uint64_t available,uint64_t future,uint64_t floor) {
+        if(used>ceiling || future>available || floor>available-future)return 0;
+        const uint64_t cap=ceiling-used, physical=available-future-floor;
+        return cap<physical?cap:physical;
+    }
+    bool fits_retained(uint64_t n) const {
+        constexpr uint64_t g=KIMI_HUGEPAGE_ALIGN;
+        static_assert(g && !(g&(g-1u)));
+        // HostNumaBuf tries to round to at least a huge page. If the
+        // actual VMM granularity is larger, allocate() checks it again.
+        return n && n<=(max_retained & ~(g-1u));
+    }
+#endif
+    uint64_t retained_bytes(uint32_t n, uint32_t ranks) const {
+        const uint64_t kept = n < router_prefix ? n : router_prefix;
+        return (uint64_t(n) * REP_SH_BLOB_BYTES + kept * REP_RT_BLOB_BYTES) * (ranks - 1u);
+    }
     uint64_t peer_bytes(uint32_t ranks, bool with_router) const;
 };
 
@@ -354,6 +382,11 @@ struct PrefillV7Workspace {
     __nv_bfloat16* sh_tmp_dsa           = nullptr;  // [sh_tmp_dsa_cap, 128] BF16 (20 MiB @ 80K; 24 MiB @ 96K)
     uint32_t*      d_sh_bulk_rank_lps   = nullptr;  // [COMM_V5_MAX_RANKS * 4096] owned logical pages per rank
     uint32_t*      d_sh_bulk_rank_cnts  = nullptr;  // [COMM_V5_MAX_RANKS] owned logical page count per rank
+#if KIMI_PREFILL_COMM_OPT
+    uint32_t*      d_sh_pf_sharded_lps  = nullptr;  // [COMM_V5_MAX_RANKS * 4096] non-replicated prefix pages
+    uint32_t*      d_sh_pf_sharded_cnts = nullptr;  // [COMM_V5_MAX_RANKS]
+    uint32_t*      d_sh_pf_repl_lps     = nullptr;  // [4096] replicated prefix pages (copied locally, 0 RDMA)
+#endif
     uint32_t       sh_tmp_cap           = 0u;       // MLA KV temp buffer capacity (tokens)
     uint32_t       sh_tmp_dsa_cap       = 0u;       // DSA K temp buffer capacity (tokens, decoupled from MLA)
 
@@ -417,6 +450,14 @@ struct ShardedBulkKvArgs {
     uint32_t               max_local_pages   = 0u;
 #if KIMI_DSA_GLOBAL_THRESHOLD
     uint32_t               min_own_pages     = 0u;
+#endif
+#if KIMI_PREFILL_COMM_OPT
+    const uint32_t*        pf_sharded_lps_dev   = nullptr;  // Non-replicated prefix pages (< prefix_lp)
+    const uint32_t*        pf_sharded_cnts_dev  = nullptr;
+    uint32_t               pf_sharded_stride    = 0u;
+    uint32_t               pf_sharded_max_pages = 0u;
+    const uint32_t*        pf_repl_lps_dev      = nullptr;  // Replicated prefix pages (SCHED_PAGE_REPL_BIT)
+    uint32_t               pf_repl_count        = 0u;
 #endif
 };
 
@@ -500,7 +541,7 @@ struct PrefillV7RunArgs {
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
 #if KIMI_VISION
-    // Optional rank-0 vision embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
+    // Optional tower embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
     // num_embeds == 0 (default): text-only path, zero extra kernels/collectives (bit-identical to KIMI_VISION=0).
     kimi::vision::InjectDesc     vision_inject{};
 #endif

@@ -1013,6 +1013,49 @@ void dspark_gqa_causal_quant_kernel(
 static constexpr uint32_t TOP256_CTAS = 64u;
 static constexpr uint32_t TOP256_PER_CTA = 16u;
 
+#if KIMI_ROOT_MARKOV
+// Same dot order as the single-CTA tree builder: 8 lanes, 8 chunks of
+// eight consecutive BF16 products per lane. One W2 row per local token.
+// Only row zero has an unambiguous parent before the tree is built.
+__global__ void root_markov_kernel(const DSparkGraphState* __restrict__ state,
+        const __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ w1,
+        const __nv_bfloat16* __restrict__ w2, uint32_t offset, uint32_t count,
+        float* __restrict__ scores) {
+    static_assert(DSPARK_MARKOV_RANK==512);
+    __shared__ float x[512];
+    const unsigned tid=threadIdx.x, sub=tid%8u;
+    const unsigned local=blockIdx.x*32u+tid/8u;
+    if (!state->tree_params.root_prebiased) {
+        if (local<count && sub==0) scores[local]=__bfloat162float(logits[local]);
+        return;
+    }
+    const auto* a=w1+uint64_t(state->tree_params.root_token)*512u;
+    x[tid]=__bfloat162float(a[tid]);
+    x[tid+256u]=__bfloat162float(a[tid+256u]);
+    __syncthreads();
+    float sum=0.f;
+    if (local<count) {
+        const auto* b=reinterpret_cast<const uint4*>(w2+uint64_t(offset+local)*512u);
+#pragma unroll
+        for (unsigned j=0;j<8u;++j) {
+            const uint4 v=__ldg(b+8u*j+sub);
+            const auto* y=reinterpret_cast<const __nv_bfloat16*>(&v);
+            const unsigned start=64u*j+8u*sub;
+#pragma unroll
+            for (unsigned k=0;k<8u;++k) sum=fmaf(x[start+k],__bfloat162float(y[k]),sum);
+        }
+    }
+    // Include all lanes even at the last, partial warp. Each group is eight lanes.
+    sum+=__shfl_xor_sync(0xffffffffu,sum,4);
+    sum+=__shfl_xor_sync(0xffffffffu,sum,2);
+    sum+=__shfl_xor_sync(0xffffffffu,sum,1);
+    if (local<count && sub==0) {
+        const float base=__bfloat162float(logits[local]);
+        scores[local]=(isfinite(base) && base>-1e30f && isfinite(base+sum)) ? base+sum : -1e38f;
+    }
+}
+#endif
+
 __global__ __launch_bounds__(256, 4)
 void dspark_vocab_top256_stage1_kernel(
     const __nv_bfloat16* __restrict__ logits,
@@ -1022,7 +1065,11 @@ void dspark_vocab_top256_stage1_kernel(
     uint32_t* __restrict__ st1_ids,
     float* __restrict__ st1_vals,
     float* __restrict__ st1_max,
-    float* __restrict__ st1_sum)
+    float* __restrict__ st1_sum
+#if KIMI_ROOT_MARKOV
+    , const float* __restrict__ root_scores
+#endif
+    )
 {
     uint32_t row = blockIdx.y;
     uint32_t cta = blockIdx.x;
@@ -1045,7 +1092,15 @@ void dspark_vocab_top256_stage1_kernel(
 
     uint32_t stride = TOP256_CTAS * 256u;
     for (uint32_t idx = cta * 256u + tid; idx < local_vocab; idx += stride) {
+#if KIMI_ROOT_MARKOV
+#if KIMI_AST_SIFT
+        float v = root_scores ? root_scores[uint64_t(row)*local_vocab+idx] : __bfloat162float(rp[idx]);
+#else
+        float v = (row==0 && root_scores) ? root_scores[idx] : __bfloat162float(rp[idx]);
+#endif
+#else
         float v = __bfloat162float(rp[idx]);
+#endif
         uint32_t gid = vocab_offset + idx;
         if (isnan(v)) continue;
         // Online LSE update
@@ -1745,7 +1800,12 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             float base_v = shortlist_base[s_off];
             bool valid = (cand_id < DSPARK_VOCAB && base_v > -1e30f && isfinite(base_v));
             float dot = 0.0f;
-            if (valid) {
+            // W1 still feeds confidence. Avoid adding W2 twice on the first row.
+            if (valid
+#if KIMI_ROOT_MARKOV
+                && !(step==0u && params.root_prebiased)
+#endif
+            ) {
                 const uint4* w2_v4 = reinterpret_cast<const uint4*>(
                     markov_w2 + uint64_t(cand_id) * DSPARK_MARKOV_RANK);
 #pragma unroll
@@ -2479,15 +2539,99 @@ void launch_dspark_gqa_causal_quant(
         num_branches, branch_len, q_heads, kv_heads, out_q, out_s);
 }
 
+#if KIMI_ROOT_MARKOV
+#if KIMI_AST_SIFT
+// The full-vocabulary prior is a deterministic function of frozen Markov weights.
+// Estimate the scale of positive logit corrections by a fixed strided sweep of W1.
+// It affects *nomination only* for non-root drafts and is removed after TP merge.
+__global__ void ast_sift_maximum(const __nv_bfloat16* __restrict__ a,
+                                  const __nv_bfloat16* __restrict__ b, float* __restrict__ prior) {
+    constexpr unsigned candidates = KIMI_AST_SIFT == 3 ? 4096u : 256u;
+    constexpr float scale = KIMI_AST_SIFT == 3 ? .3212764f : (KIMI_AST_SIFT == 2 ? .6720513f : .4200321f);
+    static_assert(DSPARK_VOCAB == 163840u && DSPARK_MARKOV_RANK == 512u);
+    const unsigned j = blockIdx.x;
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+    __shared__ float maxima[8];
+    float col[16];
+    #pragma unroll
+    for (unsigned k=0; k<16u; ++k)
+        col[k] = __bfloat162float(b[uint64_t(j)*512u+k*32u+lane]);
+    float best = -1.e30f;
+    for (unsigned i=warp; i<candidates; i+=8u) {
+        float s = 0.f;
+        const auto* row = a + uint64_t(i)*40u*512u;
+        #pragma unroll
+        for (unsigned k=0; k<16u; ++k)
+            s = fmaf(col[k], __bfloat162float(row[k*32u+lane]), s);
+        #pragma unroll
+        for (unsigned k=16u; k>0u; k>>=1u) s += __shfl_xor_sync(0xffffffffu, s, k);
+        best = fmaxf(best, s);
+    }
+    if (lane==0u) maxima[warp]=best;
+    __syncthreads();
+    if (threadIdx.x==0u) {
+        #pragma unroll
+        for (unsigned k=1u; k<8u; ++k) best = fmaxf(best, maxima[k]);
+        const float q = scale * __bfloat162float(__float2bfloat16_rn(best));
+        prior[j] = isfinite(q) ? fminf(32.f,fmaxf(-32.f,q)) : 0.f;
+    }
+}
+void ast_sift_init(const __nv_bfloat16* a,const __nv_bfloat16* b,float* prior,cudaStream_t stream) {
+    ast_sift_maximum<<<DSPARK_VOCAB,256,0,stream>>>(a,b,prior);
+}
+__global__ void ast_sift_extra(const DSparkGraphState* __restrict__ state,
+                                 const __nv_bfloat16* __restrict__ logits,
+                                 const float* __restrict__ prior, float* __restrict__ scores,
+                                 unsigned offset,unsigned count) {
+    const unsigned j = blockIdx.x*256u+threadIdx.x;
+    if (j>=count) return;
+    const uint64_t i = uint64_t(blockIdx.y+1u)*count+j;
+    const float x = __bfloat162float(logits[i]);
+    scores[i] = state->tree_params.root_prebiased ? x+prior[offset+j] : x;
+}
+void ast_sift_score(const DSparkGraphState* state, const __nv_bfloat16* logits,
+                    const float* prior,float* scores,unsigned offset,unsigned count,unsigned rows,cudaStream_t stream) {
+    if (rows>1u && count)
+        ast_sift_extra<<<dim3((count+255u)/256u,rows-1u),256,0,stream>>>(state,logits,prior,scores,offset,count);
+}
+__global__ void ast_sift_reset(const DSparkGraphState* __restrict__ state,
+                                 const uint32_t* __restrict__ ids,float* __restrict__ vals,
+                                 const float* __restrict__ prior) {
+    static_assert(DSPARK_SHORTLIST_K == 256);
+    if (!state->tree_params.root_prebiased) return;
+    const unsigned i=(1u+blockIdx.x)*256u+threadIdx.x;
+    if (ids[i]<DSPARK_VOCAB && vals[i]>-1.e30f)
+        vals[i]=__bfloat162float(__float2bfloat16_rn(vals[i]-prior[ids[i]]));
+}
+void ast_sift_undo(const DSparkGraphState* state,const uint32_t* ids,float* vals,
+                   const float* prior,unsigned rows,cudaStream_t stream) {
+    if (rows>1u) ast_sift_reset<<<rows-1u,256,0,stream>>>(state,ids,vals,prior);
+}
+#endif
+void launch_root_markov(const DSparkGraphState* state, const __nv_bfloat16* logits,
+                        const __nv_bfloat16* w1, const __nv_bfloat16* w2,
+                        uint32_t offset, uint32_t count, float* scores, cudaStream_t stream) {
+    if (count) root_markov_kernel<<<(count+31u)/32u,256,0,stream>>>(
+        state,logits,w1,w2,offset,count,scores);
+}
+#endif
 void launch_dspark_vocab_top256(
     const __nv_bfloat16* logits, uint32_t M, uint32_t vocab_offset, uint32_t local_vocab,
     uint32_t* stage1_ids, float* stage1_vals, float* stage1_max, float* stage1_sum,
-    uint32_t* out_ids, float* out_vals, float* out_lse, cudaStream_t stream)
+    uint32_t* out_ids, float* out_vals, float* out_lse, cudaStream_t stream
+#if KIMI_ROOT_MARKOV
+    , const float* root_scores
+#endif
+    )
 {
     if (M == 0u || local_vocab == 0u) return;
     dim3 g1(TOP256_CTAS, M);
     dspark_vocab_top256_stage1_kernel<<<g1, 256, 0, stream>>>(
-        logits, M, vocab_offset, local_vocab, stage1_ids, stage1_vals, stage1_max, stage1_sum);
+        logits, M, vocab_offset, local_vocab, stage1_ids, stage1_vals, stage1_max, stage1_sum
+#if KIMI_ROOT_MARKOV
+        , root_scores
+#endif
+        );
     dspark_vocab_top256_stage2_kernel<<<M, 256, 0, stream>>>(
         stage1_ids, stage1_vals, stage1_max, stage1_sum, M, out_ids, out_vals, out_lse);
 }

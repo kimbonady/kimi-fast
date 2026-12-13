@@ -142,7 +142,7 @@ struct ParsedVisionPack {
 };
 
 static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, std::string* err_out,
-                                 uint64_t max_file_bytes = UINT64_MAX) {
+                                 uint64_t max_file_bytes = UINT64_MAX, VisionPackIdentity* identity = nullptr) {
     if (!pack_path || !pack_path[0]) return fail(err_out, "empty pack_path");
     std::ifstream f(pack_path, std::ios::binary | std::ios::ate);
     if (!f) return fail(err_out, std::string("failed to open ") + pack_path);
@@ -151,7 +151,6 @@ static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, s
         return fail(err_out, "file smaller than 4 KiB PackV6 header");
     }
     const uint64_t fsize = static_cast<uint64_t>(fsize_off);
-    if (fsize > max_file_bytes) return fail(err_out, "vision pack exceeds available memory");
     f.seekg(0, std::ios::beg);
 
     kimi_v6::PackV6Header hdr{};
@@ -180,6 +179,9 @@ static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, s
         hdr.manifest_bytes > fsize - hdr.manifest_off) {
         return fail(err_out, "manifest_bytes geometry mismatch");
     }
+
+    if (identity) *identity = {hdr.header_xxh64, true};
+    if (fsize > max_file_bytes) return fail(err_out, "vision pack exceeds available memory");
 
     std::vector<uint8_t> man(static_cast<size_t>(hdr.manifest_bytes));
     f.seekg(static_cast<std::streamoff>(hdr.manifest_off), std::ios::beg);
@@ -275,9 +277,16 @@ void image_content_hash(const float* patches, size_t count, uint32_t gh, uint32_
     out[1] = xxh64_local(patches, count * sizeof(float), ~shape);
 }
 
-uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out) {
+uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out,
+                                    VisionPackIdentity& identity) {
     ParsedVisionPack parsed{};
-    return read_and_verify_pack(path, parsed, err_out, max_file_bytes) ? parsed.file_bytes : 0;
+    identity = {};
+    return read_and_verify_pack(path, parsed, err_out, max_file_bytes, &identity) ? parsed.file_bytes : 0;
+}
+
+uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out) {
+    VisionPackIdentity identity{};
+    return verified_vision_pack_bytes(path, max_file_bytes, err_out, identity);
 }
 
 bool verify_vision_pack_host(const char* pack_path, PackVisionSummary* out_summary, std::string* err_out) {

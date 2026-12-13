@@ -26,6 +26,7 @@
 #pragma once
 
 #include "../dspark_tree/kimi_dspark_tree.h"
+#include "../include/kimi_policy_switch.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -114,6 +115,13 @@ struct SpecHorizonPolicy {
     float    step_ms        = kHorizonStepMs;  // C=1 verify step at default_rows.
     float    row_ms         = kHorizonRowMs;   // Marginal verify cost per launched row.
     bool     static_buckets = true;   // True on static CUDA graph buckets {1,4,6,8,10,12,16}.
+#if KIMI_HORIZON_CTX_BANDS
+    // Context-band pricing (src/kimi_policy.h builds these from the policy file): measured step cost by launched rows
+    // 1..16 (launch_ms[r - 1]; 0 or a null table = the linear model above), and the J-only mode.
+    const float* launch_ms  = nullptr;
+    bool     j_only         = false;  // maximise tok(m) / T(m) directly, without the fixed gates
+    float    extend_margin  = 0.02f;  // j_only: rows above default_rows must beat the best J by this fraction
+#endif
 };
 
 // Actual GPU rows launched for `m` active verify rows. Static graphs round up to {1,4,6,8,10,12,16};
@@ -127,6 +135,10 @@ constexpr uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
 
 inline float spec_horizon_step_cost(uint32_t rows, const SpecHorizonPolicy& p) {
     const auto launched = spec_horizon_launch_rows(rows, p.static_buckets);
+#if KIMI_HORIZON_CTX_BANDS
+    if (p.launch_ms && launched >= 1u && launched <= 16u && p.launch_ms[launched - 1u] > 0.0f)
+        return p.launch_ms[launched - 1u];
+#endif
     const auto reference = spec_horizon_launch_rows(p.default_rows, p.static_buckets);
     return p.step_ms + (float(launched) - float(reference)) * p.row_ms;
 }
@@ -184,12 +196,63 @@ inline bool spec_horizon_weak_root(const DSparkDraftTree& t) {
 }
 #endif
 
+#if KIMI_HORIZON_CTX_BANDS
+// J-only horizon (survey AD-3 + AD-4): the row count m in [min_rows, min(known rows, max_rows, cap)] with the largest
+// modelled throughput J(m) = tok(m) / T(m), where tok(m) = 1 + sum of the verified rows' survival probabilities and
+// T the (band) step cost of m's launch shape. No confidence or survival gates; a count above default_rows must beat
+// the best J at or below default_rows by extend_margin (cost-table error). Ties keep the smaller count. Without a
+// confidence head (or with an invalid one) it verifies default_rows, as the gated horizon does.
+inline uint32_t spec_horizon_rows_j(const DSparkDraftTree& t, bool has_confidence, uint32_t row_cap,
+                                    const SpecHorizonPolicy& p) {
+    const uint32_t cap = std::max(1u, std::min(row_cap, DSPARK_MAX_TREE_NODES));
+    const auto clamp = [cap](uint32_t m) { return std::max(1u, std::min(m, cap)); };
+    if (!has_confidence || !spec_horizon_valid_prob(t.step_conf[0])) return clamp(p.default_rows);
+    const uint32_t nodes = std::min({t.num_nodes, p.max_rows, DSPARK_MAX_TREE_NODES, cap});
+    float tok[DSPARK_MAX_TREE_NODES + 1u] = {};
+    tok[1] = 1.0f;
+    uint32_t known = std::min(nodes, 1u);
+    while (known < nodes && spec_horizon_valid_prob(t.path_prob[known])) {
+        tok[known + 1u] = tok[known] + t.path_prob[known];
+        ++known;
+    }
+    if (known < 2u) return clamp(p.default_rows);
+    const auto j = [&](uint32_t m) { return tok[m] / spec_horizon_step_cost(m, p); };
+    const uint32_t lo = std::max(1u, std::min(p.min_rows, known));
+    const uint32_t base_hi = std::max(lo, std::min(known, p.default_rows));
+    uint32_t best_m = lo;
+    float best_j = j(lo);
+    for (uint32_t m = lo + 1u; m <= base_hi; ++m) {
+        const float jm = j(m);
+        if (jm > best_j) {
+            best_m = m;
+            best_j = jm;
+        }
+    }
+    // Above default_rows: the best extension, taken only when it beats the best J at or below default_rows by the
+    // margin.
+    uint32_t ext_m = 0u;
+    float ext_j = 0.0f;
+    for (uint32_t m = base_hi + 1u; m <= known; ++m) {
+        const float jm = j(m);
+        if (jm > ext_j) {
+            ext_m = m;
+            ext_j = jm;
+        }
+    }
+    if (ext_m && ext_j > (1.0f + p.extend_margin) * best_j) best_m = ext_m;
+    return clamp(best_m);
+}
+#endif
+
 // Number of verify rows (>= 1, <= row_cap) for draft tree t.
 #if KIMI_HORIZON_CONF_FLOOR
 template<bool use_conf_floor = true>
 #endif
 inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence, uint32_t row_cap,
                                   const SpecHorizonPolicy& p = SpecHorizonPolicy{}) {
+#if KIMI_HORIZON_CTX_BANDS
+    if (p.j_only) return spec_horizon_rows_j(t, has_confidence, row_cap, p);
+#endif
     const uint32_t cap = std::max(1u, std::min(row_cap, DSPARK_MAX_TREE_NODES));
     const auto clamp = [cap](uint32_t m) { return std::max(1u, std::min(m, cap)); };
     if (!has_confidence || !spec_horizon_valid_prob(t.step_conf[0])) return clamp(p.default_rows);

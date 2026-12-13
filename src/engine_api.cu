@@ -2,12 +2,26 @@
 #include "engine_state.h"
 #include "short_routed.cuh"
 #include "spec_horizon.hpp"
+#include "ast_rate.h"
+#if KIMI_AST_STAGE_CREDIT
+#include "ast_resident_head.h"
+#endif
+#include "../include/kimi_policy_switch.h"
+#if KIMI_POLICY_FILE
+#include "kimi_policy.h"
+#endif
+#if KIMI_STEP_TRACE
+#include "kimi_trace.h"
+#endif
 #include "d2_sibling.h"
 #include "dspark_passes.h"
 #include "../sched_v7/sched_internal.h"
 #include "../sched_v7/prefill_pick.h"
 #include "../sched_v7/restore_ancestors.h"
 #include "batch_step_control.h"
+#if KIMI_VISION
+#include "vision_transport.h"
+#endif
 #include "../sched_v7/prefill_plan.h"
 
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
@@ -75,6 +89,7 @@ static uint64_t scheduler_host_bytes(const SchedEngine& s) {
     const auto& scan = c.reclaim_scan;
     uint64_t bytes = sizeof(s) + Plan::buffer_bytes(s.seqs) + Plan::buffer_bytes(kv.refcount) +
                      Plan::buffer_bytes(kv.in_prefix_cache) + Plan::buffer_bytes(kv.repl_free) +
+                     Plan::buffer_bytes(kv.alias_last_use) +
                      Plan::buffer_bytes(kv.owner_free) + Plan::buffer_bytes(kda.refcount) +
                      Plan::buffer_bytes(kda.generation) + Plan::buffer_bytes(kda.last_gpu_use_epoch) +
                      Plan::buffer_bytes(kda.in_prefix_cache) + Plan::buffer_bytes(kda.free_list) +
@@ -223,6 +238,9 @@ bool KimiEngine::w6_check_report(bool release) {
 #endif
 
 KimiEngine::~KimiEngine() {
+#if KIMI_STEP_TRACE
+    trace::close(stderr, "[kimi_fast r0]");
+#endif
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
@@ -593,15 +611,164 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 }
 
 
+#if KIMI_STEP_TRACE
+// Modelled tokens per ms of verifying rows [0, m) under `p` (0 when a probability on the way is unknown).
+static float trace_horizon_j(const DSparkDraftTree& t, uint32_t m, const spec_boost::SpecHorizonPolicy& p) {
+    if (m == 0u || m > t.num_nodes || m > DSPARK_MAX_TREE_NODES) return 0.0f;
+    float tok = 1.0f;
+    for (uint32_t i = 1u; i < m; ++i) {
+        if (!spec_boost::spec_horizon_valid_prob(t.path_prob[i])) return 0.0f;
+        tok += t.path_prob[i];
+    }
+    const float cost = spec_boost::spec_horizon_step_cost(m, p);
+    return cost > 0.0f ? tok / cost : 0.0f;
+}
+
+// Rank 0 with a trace open: the candidate tree before the trim and the horizon's choice (kimi_trace.h, C=1).
+static void trace_note_horizon(const DSparkDraftTree& tree, bool has_confidence, bool turbo_edv,
+                               const spec_boost::SpecHorizonPolicy& policy, uint32_t rows, uint8_t band) {
+    auto& c = trace::state().c1;
+    c = trace::Capture{};
+    c.valid = true;
+    c.path = trace::kPathNarrow;
+    c.horizon_rows = uint8_t(rows);
+    c.band = band;
+    c.flags = uint8_t((policy.static_buckets ? trace::kFlagStaticBuckets : 0u) |
+                      (has_confidence ? trace::kFlagConfHead : 0u) | (turbo_edv ? trace::kFlagTurboEdv : 0u));
+    trace::capture_tree(c, tree, rows);
+    c.j_chosen = trace_horizon_j(tree, rows, policy);
+    c.j_default = trace_horizon_j(tree, policy.default_rows, policy);
+}
+#endif
+
 uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
-                                          uint32_t row_cap, bool static_buckets, bool turbo_edv) {
+                                          uint32_t row_cap, bool static_buckets, bool turbo_edv,
+                                          [[maybe_unused]] uint32_t kv_len) {
+#if KIMI_POLICY_FILE
+    // The run-time parameters (kimi_policy.h); without a policy file they equal the constant form below.
+    // With KIMI_HORIZON_CTX_BANDS and horizon.bands=1 the step's context band picks the cost table.
+    [[maybe_unused]] const uint8_t band = policy::horizon_band(turbo_edv, kv_len);
+    spec_boost::SpecHorizonPolicy policy = policy::horizon_policy(turbo_edv, band);
+#else
     spec_boost::SpecHorizonPolicy policy = turbo_edv ? spec_boost::spec_horizon_turbo_edv_policy()
                                                      : spec_boost::SpecHorizonPolicy{};
     policy.low_conf       = spec_dyn_m4_conf;
     policy.deep_conf      = spec_dyn_m8_conf;
+    [[maybe_unused]] constexpr uint8_t band = 0xFF;
+#endif
     policy.static_buckets = static_buckets;
+#if KIMI_STEP_TRACE
+    const uint32_t rows = spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
+    if (trace::active()) trace_note_horizon(tree, has_confidence, turbo_edv, policy, rows, band);
+    return rows;
+#else
     return spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
+#endif
 }
+
+#if KIMI_STEP_TRACE
+// ---- Rank-0 step trace (kimi_trace.h): one STEP record per sequence per kimi_fast_batch_step call. ----
+// Start of a step: what the records need from before the step (context, dynamic K level, the wide-copy proposal).
+// copy_rows() caches its answer per history length and broadcast_batch_step already asked it, so asking here changes
+// nothing the step decides (the P2WIDE trace relies on the same).
+static void trace_step_begin(KimiEngine* eng, const uint32_t* ids, uint32_t n) {
+    auto& s = trace::state();
+    s.c1 = trace::Capture{};
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t sid = ids[i];
+        if (sid >= trace::kMaxSeqs) continue;
+        auto& m = eng->batch_seqs[sid];
+        s.kv_before[sid] = m.committed_pos();
+#if KIMI_TURBO_DECODE_DYNK
+        s.dynk_before[sid] = eng->turbo ? m.dynk.level : uint8_t(0xFF);
+#else
+        s.dynk_before[sid] = 0xFF;
+#endif
+        const uint32_t rows = eng->wide_results ? eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS) : 0u;
+        const bool fresh = eng->wide_results && m.copy_history_len == m.all_tokens.size();
+        s.wide_rows[sid] = uint16_t(rows);
+        s.wide_src[sid] = fresh ? uint8_t(m.copy_bet.source) : 0u;
+        s.wide_held[sid] = fresh && m.copy_bet.held ? 1u : 0u;
+        s.wide_bet[sid] = fresh ? uint16_t(m.copy_bet.rows) : 0u;
+        s.wide_match[sid] = fresh ? uint16_t(m.copy_bet.match) : 0u;
+    }
+}
+
+static void trace_step_end(KimiEngine* eng, const uint32_t* ids, uint32_t n, const KimiBatchSeqResult* res,
+                           int32_t rc, uint64_t t0_us) {
+    auto& s = trace::state();
+    const auto a0 = std::chrono::steady_clock::now();
+    const uint64_t t_end = trace::now_us();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t sid = ids[i];
+        if (sid >= trace::kMaxSeqs) continue;
+        const KimiBatchSeqResult& r = res[i];
+        trace::StepRecord h{};
+        h.step = s.step;
+        h.t_us = t_end;
+        h.step_us = uint32_t(t_end - t0_us);
+        h.seq = sid;
+        h.kv = s.kv_before[sid];
+        h.n_seqs = uint8_t(n);
+        h.band = 0xFF;
+        h.dynk_level = s.dynk_before[sid];
+        h.step_conf[0] = h.step_conf[1] = h.step_conf[2] = 0xFFFF;
+        h.wide_src = s.wide_src[sid];
+        h.wide_held = s.wide_held[sid];
+        h.wide_bet = s.wide_bet[sid];
+        h.wide_match = s.wide_match[sid];
+        const bool ok = rc == KIMI_BATCH_OK && r.status >= 0;
+        uint8_t flags = uint8_t(((r.flags & KIMI_BATCH_RES_FINISHED) ? trace::kFlagFinished : 0u) |
+                                (ok ? 0u : trace::kFlagStatusError));
+        const trace::Capture* cap = nullptr;
+        if (r.flags & KIMI_BATCH_RES_PREFILLING) {
+            h.path = trace::kPathPrefill;
+        } else if (s.c1.valid && s.c1.seq == sid) {
+            cap = &s.c1;
+        } else if (s.wide_rows[sid]) {
+            h.path = trace::kPathWide;
+            h.rows = uint8_t(std::min<uint32_t>(s.wide_rows[sid], 255u));
+            h.n_acc = uint8_t(r.accepted_draft_tokens);
+        } else if (s.batched_stamp[sid] == s.step + 1u) {
+            cap = &s.batched[sid];
+        }
+        if (cap) {
+            h.path = cap->path;
+            h.rows = cap->rows;
+            h.n_acc = cap->n_acc;
+            h.horizon_rows = cap->horizon_rows;
+            h.band = cap->band;
+            flags |= cap->flags;
+            h.recycled = cap->recycled;
+            h.sam_nodes = cap->sam_nodes;
+            h.sam_mask = cap->sam_mask;
+            h.j_chosen = cap->j_chosen;
+            h.j_default = cap->j_default;
+            std::copy_n(cap->step_conf, 3, h.step_conf);
+        }
+        h.flags = flags;
+        uint32_t toks[trace::kMaxOut];
+        const uint32_t n_out = ok ? std::min<uint32_t>(r.num_tokens, trace::kMaxOut) : 0u;
+        const uint32_t head = std::min<uint32_t>(n_out, KIMI_BATCH_MAX_STEP_TOKENS);
+        std::copy_n(r.tokens, head, toks);
+        if (n_out > head) std::copy_n(eng->result_tail[sid], n_out - head, toks + head);
+        trace::write_step(h, cap ? cap->cand : nullptr, cap ? cap->n_cand : 0u, toks, n_out);
+    }
+    s.writer.commit();
+    ++s.step;
+    s.append_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - a0).count());
+}
+
+// REQ record: event 0 after a successful acquire, 1 before a release (the slot still holds the request).
+static void trace_request(const KimiEngine* eng, uint32_t sid, uint8_t event) {
+    if (sid >= SCHED_MAX_SEQS || !eng->batch_seqs[sid].active) return;
+    const auto& m = eng->batch_seqs[sid];
+    const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
+    trace::write_req(sid, event, n_prompt, m.prefix_hit_tokens, m.generated, m.max_tokens, m.temp,
+                     trace::token_hash(m.prompt_tokens.data(), n_prompt));
+}
+#endif
 
 #if defined(KIMI_HAS_PREFILL_V7) || KIMI_MLA_LOCAL_MIRROR
 // Prefer Linux MemAvailable on unified-memory hosts.
@@ -703,6 +870,20 @@ static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote | kDsaAdaptiveVote) & (kimi
 #endif
 #endif
 
+#ifndef KIMI_AST_STAGE_DRAFT
+#define KIMI_AST_STAGE_DRAFT 0
+#endif
+#if KIMI_AST_STAGE_DRAFT != 0 && KIMI_AST_STAGE_DRAFT != 1
+#error "KIMI_AST_STAGE_DRAFT is a boolean"
+#endif
+
+#ifndef KIMI_AST_STAGE_HEAD
+#define KIMI_AST_STAGE_HEAD 0
+#endif
+#if KIMI_AST_STAGE_HEAD != 0 && (KIMI_AST_STAGE_HEAD != 1 || KIMI_AST_STAGE_DRAFT != 1)
+#error "Staging the head requires the staged drafter"
+#endif
+
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
@@ -728,91 +909,131 @@ struct EngineInit {
 #if KIMI_VISION
     std::string vision_pack;
     uint64_t vision_bytes{};
-    uint64_t vision_available{};
+    kimi::vision::PackOffer offers[KIMI_TP_RANKS]{};
     kimi::mla_mirror::PrefillBudget vision_prefill{};
 
-    // Only rank zero sees the optional pack. Share its resident cost before any
-    // scheduler clips its pool; StartupDigest then verifies the actual capacity.
     bool discover_vision() {
-        if (kimi::host_mem_available_bytes(vision_available) != cudaSuccess) vision_available = 0;
-        if (!cfg->rank && eng->use_prefill_v7 && (cfg->world_size == 1 || eng->has_ctrl)) {
+        auto& tower = eng->vision;
+        if (!eng->has_ctrl && cfg->world_size != 1) return true;
+        auto& local = offers[cfg->rank];
+        if (kimi::host_mem_available_bytes(local.available) != cudaSuccess) local.available = 0;
+        if (eng->use_prefill_v7) {
             try {
                 vision_pack = vision_pack.empty() ? std::string(cfg->pack_path) + "/vision.kimi"
                     : vision_pack.substr(0, vision_pack.rfind('/') + 1) + "vision.kimi";
-                vision_bytes = eng->vision.reservation(vision_pack, vision_available);
-            } catch (const std::exception&) { vision_bytes = 0; }
+                tower.probe(vision_pack, local);
+            } catch (const std::exception&) { local.reservation = 0; }
         }
-        return !eng->has_ctrl || (cfg->rank
-            ? kimi_comm_v5_recv_ctrl_idle(eng->comm, &vision_bytes, sizeof(vision_bytes))
-            : kimi_comm_v5_bcast_ctrl(eng->comm, &vision_bytes, sizeof(vision_bytes)));
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, offers, sizeof(local))) return false;
+        uint64_t available[KIMI_TP_RANKS]{};
+        for (uint32_t r = 0; r < cfg->world_size; ++r) available[r] = offers[r].available;
+        tower.preferred_rank = kimi::vision::preferred_rank(available, cfg->world_size);
+        return true;
     }
 
-    // Charge weights and the full lazy workspace before sizing the KV pool.
-    void reserve_vision(kimi::mla_mirror::PrefillBudget prefill, uint64_t ceiling, uint64_t min_kv_bytes,
-                        uint64_t& total, uint64_t& fixed, uint64_t& transport) {
-        vision_prefill = prefill;
-        const auto requested = vision_bytes;
-        vision_bytes = kimi::vision::fit_reservation(vision_bytes, ceiling, total, fixed, min_kv_bytes,
-                                                    env_pool_toks == 0);
-        if (requested && !vision_bytes && !cfg->rank)
-            std::fprintf(stderr, "[vision] refused: rank 0 memory plan cannot fit the tower and KV floor\n");
-        fixed += vision_bytes;
-        total += vision_bytes;
-        transport += vision_bytes;
-        ram_plan_lazy += vision_bytes;
+    using TowerBudget = kimi::vision::TowerBudget;
+    TowerBudget budgets[KIMI_TP_RANKS]{};
+    uint32_t planned_pages{};
+    bool vision_plan_available{};
+
+    bool plan_vision(uint64_t ceiling, uint64_t floor, uint64_t total, uint64_t fixed, uint64_t page,
+                     const SchedConfig& sc) {
+        auto& tower = eng->vision;
+        const auto rank = cfg->rank;
+        auto& b = budgets[rank];
+        const bool automatic = !env_pool_toks;
+        auto pages = [&](uint64_t charge) {
+            if (total + charge > ceiling && (fixed + charge > ceiling || floor > ceiling - fixed - charge)) return 0u;
+            return kimi::vision::plan_pages(ceiling, total + charge, fixed + charge, page,
+                                            sc.world_size, sc.kv_phys_pages, automatic);
+        };
+        const auto cost = offers[rank].reservation + (rank ? tower.input_bytes : 0);
+        b = {kimi::vision::reservation_room(ceiling, total, fixed, floor, automatic),
+             offers[rank].available, pages(0), pages(cost), b.cache_tokens};
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, budgets, sizeof(b))) return false;
+        tower.rank = kimi::vision::tower_rank(offers, cfg->world_size, budgets, tower.input_bytes);
+        planned_pages = kimi::vision::shared_pages(budgets, cfg->world_size, tower.rank);
+        for (uint32_t r = 0; r < cfg->world_size; ++r)
+            cache_pool_tokens = std::min(cache_pool_tokens, budgets[r].cache_tokens);
+        vision_bytes = rank == tower.rank ? cost : 0;
+        if (tower.rank == UINT32_MAX && !rank) {
+            std::fprintf(stderr, "[vision] refused: memory plan cannot fit the tower and KV floor\n");
+        }
+        return true;
     }
 
-    // Gather the pre-planner samples after StartupDigest has checked the protocol version.
-    // The rank-0 pack and control transport are still required for actual image service.
-    bool agree_vision_rank() {
-        uint64_t available[KIMI_TP_RANKS];
-        std::fill_n(available, cfg->world_size, UINT64_MAX);
-        available[cfg->rank] = vision_available;
-        auto* bytes = reinterpret_cast<uint8_t*>(available);
-        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, bytes, bytes,
-                                                                    cfg->world_size * sizeof(uint64_t))) return false;
-        if (eng->has_ctrl || cfg->world_size == 1)
-            eng->vision.preferred_rank = kimi::vision::preferred_rank(available, cfg->world_size);
+    bool select_live_tower(uint64_t& available) {
+        auto& tower = eng->vision;
+        if (!vision_plan_available) return true;
+        const auto rank = cfg->rank;
+        const auto keep = (256ull << 20) +
+            vision_prefill.outstanding(eng->pf_v7_ws.initialized, legacy_prefill_ready());
+        auto& b = budgets[rank];
+        b.upload_room = kimi::host_mem_available_bytes(available) == cudaSuccess && available > keep
+                            ? available - keep : 0;
+        available = b.upload_room;
+        b.room = kimi::vision::final_tower_room(eng->ram_plan.ceiling, eng->ram_plan.total(), vision_bytes,
+                                                b.owner_pages, planned_pages);
+        if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, budgets, sizeof(b))) return false;
+        tower.rank = kimi::vision::tower_rank(offers, cfg->world_size, budgets, tower.input_bytes);
         return true;
     }
 
     KimiFastStatus init_vision() {
-        if (!agree_vision_rank()) return KIMI_FAST_ERR_RDMA;
         auto& tower = eng->vision;
-        uint8_t ready = vision_bytes && eng->graphs_captured && eng->use_prefill_v7 && eng->sched &&
-                        (cfg->world_size == 1 || (eng->has_ctrl && eng->rdma_enabled && !eng->comm_mem.loopback_mode));
-        if (!cfg->rank && ready) {
+        uint64_t available{};
+        if (!select_live_tower(available)) return KIMI_FAST_ERR_RDMA;
+        const bool serving = eng->graphs_captured && eng->use_prefill_v7 && eng->sched &&
+            (cfg->world_size == 1 || (eng->has_ctrl && eng->rdma_enabled && !eng->comm_mem.loopback_mode));
+        while (tower.rank != UINT32_MAX) {
+            tower.pack_checksum = offers[tower.rank].checksum;
+            bool ready = serving;
+            bool loaded = true;
             try {
-                uint64_t avail = 0;
-                constexpr uint64_t runtime_margin = 256ull << 20;
-                const uint64_t keep = runtime_margin +
-                    vision_prefill.outstanding(eng->pf_v7_ws.initialized, legacy_prefill_ready());
-                ready = ram_plan_ok && kimi::host_mem_available_bytes(avail) == cudaSuccess && avail > keep;
-                if (!ready) std::fprintf(stderr, "[vision] refused: insufficient rank 0 runtime headroom\n");
-                if (ready) ready = tower.load(vision_pack, vision_bytes, avail - keep, eng->stream_main);
-            } catch (const std::exception&) { ready = 0; }
+                tower.plan.dst_bank_rows.reserve(tower.max_rows);
+            } catch (const std::bad_alloc&) { ready = false; }
+            if (ready && cfg->rank == tower.rank) {
+                try {
+                    const auto staging = tower.rank ? tower.input_bytes : 0;
+                    if (staging) tower.received.reset(new float[staging / sizeof(float)]);
+                    loaded = tower.load(vision_pack, offers[tower.rank].reservation, available - staging,
+                                        eng->stream_main) && tower.encoder.weights().pack_checksum == tower.pack_checksum;
+                    if (loaded && tower.rank) loaded = tower.start_receiver(eng->comm);
+                } catch (const std::exception&) { loaded = false; }
+            }
+            struct Loaded { uint64_t checksum, cookie; uint32_t rank; uint16_t ready, loaded; };
+            Loaded votes[KIMI_TP_RANKS]{};
+            votes[cfg->rank] = {tower.pack_checksum, tower.upload_cookie, tower.rank, ready, loaded};
+            if (eng->has_ctrl && !kimi_comm_v5_vision_startup_gather(eng->comm, votes, sizeof(Loaded)))
+                return KIMI_FAST_ERR_RDMA;
+            if (!std::all_of(votes, votes + cfg->world_size, [&](const Loaded& peer) {
+                    return peer.ready && peer.rank == tower.rank && peer.checksum == tower.pack_checksum;
+                })) break;
+            if (votes[tower.rank].loaded) {
+                tower.upload_cookie = votes[tower.rank].cookie;
+                tower.enabled = true;
+                break;
+            }
+            if (cfg->rank == tower.rank) tower.release();
+            tower.rank = kimi::vision::retry_tower(offers, cfg->world_size, budgets, tower.input_bytes, tower.rank);
         }
-        if (ready) {
-            try { tower.plan.dst_bank_rows.reserve(tower.max_rows); }
-            catch (const std::bad_alloc&) { ready = 0; }
+        if (!tower.enabled) {
+            tower.release();
+            tower.rank = UINT32_MAX;
         }
-        // A cold read, verification and upload can outlast the readiness vote deadline.
-        uint8_t loaded = ready;
-        if (eng->has_ctrl && !(cfg->rank ? kimi_comm_v5_recv_ctrl_idle(eng->comm, &loaded, 1)
-                                         : kimi_comm_v5_bcast_ctrl(eng->comm, &loaded, 1)))
-            return KIMI_FAST_ERR_RDMA;
-        ready &= loaded;
-        uint8_t agreed = ready;
-        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &agreed, 1))
-            return KIMI_FAST_ERR_RDMA;
-        tower.enabled = agreed != 0;
-        if (!tower.enabled) tower.release();
+        const auto text_charge = eng->ram_plan.charged(Charge::startup) - vision_bytes;
+        vision_bytes = cfg->rank == tower.rank ? offers[tower.rank].reservation +
+                      (tower.rank ? tower.input_bytes : 0) : 0;
+        eng->ram_plan.set(Charge::startup, text_charge + vision_bytes);
+        if (eng->has_ctrl && (!tower.enabled || !tower.rank)) kimi_comm_v5_close_vision_listener(eng->comm);
         if (!cfg->rank)
-            std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%s (rank-0 patch input)\n",
+            std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%d (rank-0 patch input)\n",
                          tower.enabled ? "on" : "off", tower.preferred_rank == UINT32_MAX ? -1 : int(tower.preferred_rank),
-                         tower.enabled ? "0" : "none");
-        if (!cfg->rank && tower.enabled)
-            std::fprintf(stderr, "[vision] workspace is lazy (%.1f MiB)\n", double(tower.workspace_bytes()) / (1u << 20));
+                         tower.enabled ? int(tower.rank) : -1);
+        if (tower.enabled && cfg->rank == tower.rank)
+            std::fprintf(stderr, "[vision r%u] loaded checksum=%016llx weights=%.1f MiB lazy_workspace=%.1f MiB\n",
+                         cfg->rank, static_cast<unsigned long long>(tower.pack_checksum),
+                         double(tower.encoder.weights().slab_bytes) / (1u << 20), double(tower.workspace_bytes()) / (1u << 20));
         return KIMI_FAST_OK;
     }
 #endif
@@ -820,6 +1041,9 @@ struct EngineInit {
     using Charge = kimi::mla_mirror::RamPlan;
     uint64_t ram_plan_lazy{};     // planned bytes allocated after the replica vote (workspaces, graphs, draft head)
 
+#if KIMI_AST_STAGE_CREDIT
+    uint64_t planned_head{};
+#endif
     int mesh_plan_vote = KIMI_MLA_LOCAL_MIRROR && kimi::mla_mirror::custom_window;
 #if KIMI_MLA_LOCAL_MIRROR
     kimi::mla_mirror::PrefillBudget mirror_prefill_budget{};
@@ -870,6 +1094,71 @@ struct EngineInit {
         }
         return KIMI_FAST_OK;
     }
+
+#if KIMI_POLICY_FILE || KIMI_STEP_TRACE
+    // Run-time policy file (every rank) and the rank-0 step trace file, before any collective: a bad policy file or
+    // an unwritable trace path fails this rank's boot at once.
+    KimiFastStatus init_policy_and_trace() {
+#if KIMI_POLICY_FILE
+        kimi::policy::PolicyParams params{};
+        const char* path = std::getenv("KIMI_FAST_POLICY");
+        const bool from_file = path && path[0] != '\0';
+        if (from_file) {
+            std::string err;
+            if (!kimi::policy::load_file(path, params, &err)) {
+                std::fprintf(stderr, "[kimi_fast r%u] policy file %s: %s\n", cfg->rank, path, err.c_str());
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+        }
+        kimi::policy::apply(params, from_file);
+#if KIMI_TURBO_DECODE_DYNK
+        eng->single_dynk = {};  // constructed with the engine, before the tuning was installed
+#endif
+        if (cfg->rank == 0u) {
+            kimi::policy::echo(stderr, "[kimi_fast r0]", params, from_file ? path : "compiled defaults");
+        } else {
+            std::fprintf(stderr, "[kimi_fast r%u] policy hash=0x%016llx (%s)\n", cfg->rank,
+                         (unsigned long long)kimi::policy::hash(params), from_file ? path : "compiled defaults");
+        }
+#endif
+#if KIMI_STEP_TRACE
+        const char* trace_path = std::getenv("KIMI_FAST_TRACE");
+        if (cfg->rank == 0u && trace_path && trace_path[0] != '\0') {
+            if (!kimi::trace::open_file(trace_path)) {
+                std::fprintf(stderr, "[kimi_fast r0] step trace %s: cannot open: %s\n", trace_path, std::strerror(errno));
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+            std::fprintf(stderr, "[kimi_fast r0] step trace -> %s (KIMI_FAST_TRACE)\n", trace_path);
+        }
+#endif
+        return KIMI_FAST_OK;
+    }
+#endif
+
+#if KIMI_STEP_TRACE
+    // Rank 0 after the startup agreement: the trace header (policy hash, digest hash as the build id, drafter limits).
+    void start_step_trace() {
+        if (cfg->rank != 0u || !kimi::trace::state().writer.is_open()) return;
+        kimi::trace::FileHeader h{};
+#if KIMI_POLICY_FILE
+        h.policy_hash = kimi::policy::hash(kimi::policy::active().params);
+        h.switches |= kimi::trace::kSwPolicyFile | (kimi::policy::active().from_file ? kimi::trace::kSwPolicyFromFile : 0u);
+        if (KIMI_HORIZON_CTX_BANDS && kimi::policy::active().params.bands.enable) h.switches |= kimi::trace::kSwHorizonBands;
+#endif
+        const auto* b = reinterpret_cast<const unsigned char*>(&local_d);
+        uint64_t id = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < sizeof(local_d); ++i) id = (id ^ b[i]) * 0x100000001b3ull;
+        h.build_id = id;
+        h.start_unix_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        if (eng->turbo) h.switches |= kimi::trace::kSwTurbo;
+        h.world_size = cfg->world_size;
+        h.spec_budget_B = spec_B;
+        h.spec_width_W = spec_W;
+        h.spec_depth_D = spec_D;
+        kimi::trace::start(h);
+    }
+#endif
 
     KimiFastStatus init_profile() {
         const char* value = std::getenv("KIMI_FAST_PROFILE_EVERY");
@@ -1199,7 +1488,11 @@ struct EngineInit {
         if (cfg->rank == 0u) {
             std::fprintf(stderr, "[turbo r0] decode dynamic K %s, initial mass %u%%, layers 9..84\n",
                          kimi::decode_dynk::kFixedLevel < 0 ? "adaptive" : "fixed",
+#if KIMI_POLICY_FILE
+                         kimi::decode_dynk::percent(kimi::decode_dynk::Policy{}.level));
+#else
                          kimi::decode_dynk::percent(kimi::decode_dynk::kInitialLevel));
+#endif
             eng->report_dynk_steps("boot");
         }
 #if KIMI_TURBO_DECODE_DYNK_STATS
@@ -1428,8 +1721,59 @@ struct EngineInit {
         return bytes;
     }
 
-    KimiFastStatus init_scheduler() {
-        // Initialize SAM and sched_v7 before the mesh agrees on readiness.
+    // KIMI_PREFILL_COMM_OPT host page tables of the prefix bulk split (PrefillPrefixPageMaps). The RAM plan charges
+    // them like transport, so the NVMe pool key stays that of a build without them.
+    uint64_t prefill_prefix_map_reservation() const {
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+        if (eng->use_prefill_v7 && eng->sharded_kv) return kimi_comm_v5::PrefillPrefixPageMaps::bytes;
+#endif
+        return 0;
+    }
+
+    void set_pool_pages(SchedConfig& sc, uint32_t max_fit_pages) {
+        sc.kv_phys_pages    = max_fit_pages;
+        eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
+        if (eng->max_context_tokens > eng->kv_pool_tokens) {
+            eng->max_context_tokens = eng->kv_pool_tokens;
+        }
+        eng->max_seq_pages = std::max<uint32_t>(
+            (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, sc.kv_phys_pages);
+        sc.max_seq_pages   = eng->max_seq_pages;
+    }
+
+    SchedConfig scheduler_config() {
+        SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        sc.max_seqs               = std::max<uint32_t>(eng->max_concurrency * 2u, 16u);
+        sc.max_batch_rows         = SCHED_MAX_BATCH_ROWS;
+        sc.world_size             = (eng->sharded_kv && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u)
+                                        ? cfg->world_size : 1u;
+        sc.tree_log_decode        = 1u;
+        sc.repl_kv_pages           = sc.world_size > 1u ? 64u : 0u;
+        sc.rank                   = (sc.world_size > 1u) ? cfg->rank : 0u;
+        sc.num_kda_layers         = uint32_t(eng->kda_states.size());
+        sc.num_mla_layers         = uint32_t(eng->ctx_pools.size());
+        sc.kv_precision           = SCHED_KV_BF16_EXACT;
+        sc.kv_phys_pages          = std::max<uint32_t>((eng->kv_pool_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, 16u);
+        eng->max_seq_pages        = std::max<uint32_t>(eng->max_seq_pages, sc.kv_phys_pages);
+        sc.max_seq_pages          = eng->max_seq_pages;
+        if (eng->opt_kda_slots > 0u) {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->opt_kda_slots, 2u);
+        } else if (eng->num_layers >= 64u) {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
+        } else {
+            sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency * 2u + 16u, 32u);
+        }
+        sc.allocate_gpu_slabs     = 1u;
+        sc.gpu_kv_pages_cap       = 0u;
+        sc.resident_weights_bytes = 0ull;
+        sc.arena_bytes            = 0ull;
+        sc.reserve_bytes          = 0ull;
+        sc.usable_mem_bytes       = 128ull << 30;
+        sc.model_precision_id     = 0x4B33314B315035ull ^ uint64_t(eng->num_layers);
+        return sc;
+    }
+
+    void init_session_sam() {
         if (eng->sam_enabled && eng->has_dspark_loaded()) {
             SamGraceConfig scfg = sam_grace_default_config();
             scfg.enable_bypass = eng->sam_bypass_enabled ? 1u : 0u;
@@ -1450,35 +1794,12 @@ struct EngineInit {
                 (void)eng->seq_sams.start_worker(proxy_cores);
             }
         }
+    }
+
+    KimiFastStatus init_scheduler() {
+        init_session_sam();
         {
-            SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-            sc.max_seqs               = std::max<uint32_t>(eng->max_concurrency * 2u, 16u);
-            sc.max_batch_rows         = SCHED_MAX_BATCH_ROWS;
-            sc.world_size             = (eng->sharded_kv && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u)
-                                            ? cfg->world_size : 1u;
-            sc.tree_log_decode        = 1u;
-            sc.repl_kv_pages           = sc.world_size > 1u ? 64u : 0u;
-            sc.rank                   = (sc.world_size > 1u) ? cfg->rank : 0u;
-            sc.num_kda_layers         = uint32_t(eng->kda_states.size());
-            sc.num_mla_layers         = uint32_t(eng->ctx_pools.size());
-            sc.kv_precision           = SCHED_KV_BF16_EXACT;
-            sc.kv_phys_pages          = std::max<uint32_t>((eng->kv_pool_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, 16u);
-            eng->max_seq_pages        = std::max<uint32_t>(eng->max_seq_pages, sc.kv_phys_pages);
-            sc.max_seq_pages          = eng->max_seq_pages;
-            if (eng->opt_kda_slots > 0u) {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->opt_kda_slots, 2u);
-            } else if (eng->num_layers >= 64u) {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
-            } else {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency * 2u + 16u, 32u);
-            }
-            sc.allocate_gpu_slabs     = 1u;
-            sc.gpu_kv_pages_cap       = 0u;
-            sc.resident_weights_bytes = 0ull;
-            sc.arena_bytes            = 0ull;
-            sc.reserve_bytes          = 0ull;
-            sc.usable_mem_bytes       = 128ull << 30;
-            sc.model_precision_id     = 0x4B33314B315035ull ^ uint64_t(eng->num_layers);
+            SchedConfig sc = scheduler_config();
 
 #if KIMI_MLA_LOCAL_MIRROR
             const uint64_t mirror_bytes = eng->mirror_reservation_bytes();
@@ -1486,7 +1807,18 @@ struct EngineInit {
             // Node RAM OOM guard (default 116 GiB ceiling on 128 GB DGX Spark):
             // computes exact sched_v7 slab + weights + peak prefill/batch lazy workspaces!
             SchedPhysicalPlan plan{};
-            if (sched_v7_compute_physical_plan(&sc, &plan) == SCHED_OK) {
+            const bool have_plan = sched_v7_compute_physical_plan(&sc, &plan) == SCHED_OK;
+#if KIMI_VISION
+            if (kimi::vision::tower_rank(offers, cfg->world_size) != UINT32_MAX) {
+                uint8_t local = have_plan, all = local;
+                if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &all, 1)) {
+                    delete eng;
+                    return KIMI_FAST_ERR_RDMA;
+                }
+                vision_plan_available = all;
+            }
+#endif
+            if (have_plan) {
                 // Use the largest TP6 vocabulary shard for a rank-uniform admission decision.
                 const uint64_t draft_head_bytes = eng->has_dspark_loaded()
                     ? 27312ull * (DSPARK_HIDDEN / 32) * 18 +
@@ -1498,7 +1830,7 @@ struct EngineInit {
                     ? (1100ull << 20) : (128ull << 20);
                 const bool sh_bulk_tmp = eng->sharded_kv;
                 const uint64_t est_checks = prefill_check_reservation();
-                uint64_t est_pf_v7_extra = est_checks;
+                uint64_t est_pf_v7_extra = est_checks + prefill_prefix_map_reservation();
 #ifdef KIMI_HAS_PREFILL_V7
                 if (sh_bulk_tmp) {
                     const uint32_t eff_mla_cap = std::min<uint32_t>(
@@ -1607,7 +1939,7 @@ struct EngineInit {
 #else
                 constexpr uint64_t est_pipe = 0ull;
 #endif
-                uint64_t transport_bytes = est_rkv + est_pipe + resident_check;
+                uint64_t transport_bytes = est_rkv + est_pipe + resident_check + prefill_prefix_map_reservation();
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -1645,13 +1977,38 @@ struct EngineInit {
                     mirror_prefill_budget = {est_pf_v7, est_pf_ws};
 #endif
                 ram_plan_lazy = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
-#if KIMI_VISION
-                reserve_vision({est_pf_v7, est_pf_ws}, NODE_RAM_CEILING, min_local_pages * per_local_page, est_total,
-                               base_fixed, transport_bytes);
+#if KIMI_AST_STAGE_CREDIT
+                planned_head = draft_head_bytes;
 #endif
-                ram_plan_ok      = true;
+#if KIMI_VISION
+                vision_prefill = {est_pf_v7, est_pf_ws};
+                if (vision_plan_available) {
+                    const auto cache_transport = transport_bytes + est_checks
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                        + super_growth
+#endif
+                        ;
+                    budgets[cfg->rank].cache_tokens = est_total <= NODE_RAM_CEILING || !per_local_page ? cache_pool_tokens :
+                        kimi::startup_digest_cache_pool_tokens(cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed,
+                            draft_growth, cache_transport, per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
+                    if (!plan_vision(NODE_RAM_CEILING, min_local_pages * per_local_page, est_total, base_fixed,
+                                     per_local_page, sc)) { delete eng; return KIMI_FAST_ERR_RDMA; }
+                }
+#endif
                 eng->ram_plan.set(Charge::startup, std::min<uint64_t>(est_total, NODE_RAM_CEILING));
+                ram_plan_ok      = true;
                 eng->ram_plan.ceiling = NODE_RAM_CEILING;
+#if KIMI_VISION
+                if (vision_plan_available) {
+                    if (planned_pages < 16u) return agree_ram_plan(false);
+                    if (planned_pages < sc.kv_phys_pages) {
+                        set_pool_pages(sc, planned_pages);
+                        est_total = base_fixed + ((planned_pages + sc.world_size - 1) / sc.world_size) * per_local_page;
+                    }
+                    ram_plan_lazy += vision_bytes;
+                    eng->ram_plan.set(Charge::startup, est_total + vision_bytes);
+                } else
+#endif
                 if (est_total > NODE_RAM_CEILING) {
 #if KIMI_MLA_LOCAL_MIRROR
                     // Fixed reservations survive automatic KV pool sizing. Leave enough pages to enter the window.
@@ -1685,14 +2042,7 @@ struct EngineInit {
                         transport_bytes + est_checks,
 #endif
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
-                    sc.kv_phys_pages    = max_fit_pages;
-                    eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
-                    if (eng->max_context_tokens > eng->kv_pool_tokens) {
-                        eng->max_context_tokens = eng->kv_pool_tokens;
-                    }
-                    eng->max_seq_pages = std::max<uint32_t>(
-                        (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT, sc.kv_phys_pages);
-                    sc.max_seq_pages   = eng->max_seq_pages;
+                    set_pool_pages(sc, max_fit_pages);
                 }
             }
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
@@ -1744,30 +2094,72 @@ struct EngineInit {
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
             local_d.dspark_loaded         = (eng->has_dspark_loaded() ? 1u : 0u) |
+                                            (uint32_t(KIMI_AST_ALIAS_CAP)<<12u) | (1u<<24u) | (1u<<10u) |
                                             (eng->dspark.conf_w ? 2u : 0u) | (eng->dspark.conf_b ? 4u : 0u);
+            local_d.dspark_loaded |= kimi::kStartupBindingReclaim;
             local_d.max_context           = eng->kv_cap;
+            local_d.dspark_loaded |= (kimi::ast_rate::variant<<7u) | kimi::ast_rate::kernel_tag;
+#if KIMI_AST_SIFT
+            static_assert(KIMI_AST_SIFT>=1 && KIMI_AST_SIFT<=3);
+#if KIMI_AST_NET_GRID > 3
+#error "Grid digest bits cannot overlap SIFT"
+#endif
+            local_d.dspark_loaded |= uint32_t(KIMI_AST_SIFT)<<5u;
+#endif
             local_d.spec_budget_B         = spec_B;
             local_d.spec_width_W          = spec_W;
             local_d.spec_depth_D          = spec_D;
             // Draft pass count and pass-2 root band as compiled into the linked drafter (dspark_tree_build_config),
             // every legal combination distinct.
             local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(lib_passes, lib_band_lo, lib_band_hi);
+#if KIMI_AST_STAGE_DRAFT
+            // The one-pass and two-pass fields stop at bit 28. Agree on the boot order
+            // before any rank issues a draft or replica vote. Cache canonicalization removes it.
+            static_assert(kimi::startup_digest_spec_passes(255u,1023u,1023u) == ((1u << 29u) - 1u));
+            local_d.spec_beam_passes |= 1u << 29u;
+#endif
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.mla_mirror_window     = 0u;
+#if KIMI_ROOT_MARKOV
+            // Same target arithmetic. Distinguish proposal algorithms at startup only.
+            local_d.dspark_loaded |= 1u << 11;  // short greedy root v2, no overlap with rate or binding
+#endif
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
             local_d.sam_bypass            = kimi::kStartupCopyStopLimit | uint32_t(eng->sam_bypass_enabled);
 #if KIMI_WIDE_COPY_ADAPTIVE
             local_d.sam_bypass |= kimi::startup_copy_policy_bits(KIMI_WIDE_COPY_FIXED_CAP);
 #endif
             local_d.sam_ready             = (eng->sam_ctx != nullptr) ? 1u : 0u;
+#if KIMI_AST_FLUX
+#if KIMI_AST_FLUX > 255 || KIMI_AST_FLUX < 1 || KIMI_AST_BROOK || KIMI_AST_ELM || KIMI_AST_BANYAN
+#error "FLUX tag requires an isolated layout"
+#endif
+            local_d.sam_ready |= uint32_t(KIMI_AST_FLUX)<<8u;
+#endif
+#if KIMI_AST_WEFT
+            local_d.sam_ready |= uint32_t(KIMI_AST_WEFT)<<20u;
+#if KIMI_AST_ALTO
+            static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
+            local_d.sam_ready |= uint32_t(KIMI_AST_ALTO)<<26u;
+#endif
+#endif
             local_d.temp_bits             = temp_bits;
             local_d.seed_lo               = uint32_t(eng->sampling_seed & 0xFFFFFFFFull);
             local_d.seed_hi               = uint32_t(eng->sampling_seed >> 32);
+#if KIMI_AST_STAGE_HEAD
+            // Agree on head vote before replicas.
+            local_d.sam_ready |= 1u << 6u;
+#endif
             // These fixed fields retain the existing wire layout and the KIMIV807 cache key.
             // Pack actual allocated prefill_peer_bytes MiB (matches comm_proxy_v5.cpp even on bad env strings!)
             const uint32_t pf_peer_mb       = eng->rdma_enabled
                 ? (eng->comm_mem.prefill_peer_bytes >> 20u)
                 : (COMM_V5_DEFAULT_PREFILL_PEER >> 20u);
+#if KIMI_AST_TIDE
+            // sam_ready bit 0 remains the runtime state, 1..4 select this MLA graph.
+            static_assert(KIMI_AST_TIDE >= 10 && KIMI_AST_TIDE <= 12);
+            local_d.sam_ready |= uint32_t(KIMI_AST_TIDE) << 1u;
+#endif
             local_d.use_prefill_v7 =
 #ifdef KIMI_HAS_PREFILL_V7
                 (eng->use_prefill_v7 ? 1u : 0u) |
@@ -1844,11 +2236,12 @@ struct EngineInit {
                 sched_v7_get_mem_usage(eng->sched, &su);
                 kda_slots_cfg = su.kda_slots_total;
             }
-            // Preserve all baked option bits, including the reserved zero at 30. Bit 10: per-sequence SAM copy
+            // Preserve all baked option bits. Bit 10: per-sequence SAM copy
             // drafting (kBatchSamDraft): other draft trees and verify rows, so ranks must agree; draft-only, so the
             // NVMe fingerprint masks it.
             constexpr uint32_t fixed_opt_flags = 0x3FFu | (0x3FFu << 11) |
                                                  (0xFu << 22) | (7u << 27) | (1u << 31);
+            static_assert((fixed_opt_flags & kimi::kStartupOptPrefillSplitMoeRs) == 0u);
             local_d.opt_flags = fixed_opt_flags | (eng->opt_batch_spec ? (1u << 21) : 0u) |
                                 (nvme_dir_set ? (1u << 26) : 0u) | (kimi::kBatchSamDraft ? (1u << 10) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
@@ -1940,6 +2333,9 @@ struct EngineInit {
 #if KIMI_VISION
         local_d.switch_flags |= kimi::kStartupSwitchVision;
 #endif
+#ifdef KIMI_HAS_PREFILL_V7
+        kimi::startup_digest_prefill_comm(local_d, KIMI_PREFILL_COMM_OPT, KIMI_PREFILL_SUPERCHUNK_CHECK);
+#endif
 #if KIMI_MOE_DOWN_PIPELINED
         local_d.switch_flags |= kimi::kStartupSwitchDecodePipeline;
         if (KIMI_MOE_DOWN_PIPELINED_CHECK) local_d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck;
@@ -1968,6 +2364,11 @@ struct EngineInit {
         // Wide decode forms (KIMI_WIDE_DECODE_FAST): other arithmetic for 17..64-row steps, so ranks must agree and
         // the NVMe fingerprint keeps the bit.
         local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
+#endif
+#if KIMI_WIDE_DECODE_ROWEXACT
+        // Position-ordered all-fit DSA rows in the sharded decode passes: other arithmetic just below 2048 tokens, so
+        // ranks must agree and the NVMe fingerprint keeps the bit.
+        local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeRowExact;
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
         local_d.switch_flags |= kimi::kStartupSwitchShortUnfusedCheck;
@@ -2069,10 +2470,19 @@ struct EngineInit {
             // A startup record after the digest (switch_flags is full): reject mixed tuning sweeps before
             // consuming committed history locally.
             constexpr unsigned header = 5;
+#if KIMI_POLICY_FILE
+            // The values in force (the policy file's, else the compiled ones); the policy record follows anyway.
+            const Tuning& t = kimi::decode_dynk::tuning();
+            uint32_t tuning[header + kLevels + std::size(kBreaks)] = {
+                t.initial_level, uint32_t(t.initial_ema), kScale, uint32_t(tuned_weight()), uint32_t(t.hysteresis)};
+            for (unsigned i = 0; i < kLevels; ++i) tuning[header + i] = percent(i);
+            std::copy(std::begin(t.breaks), std::end(t.breaks), tuning + header + kLevels);
+#else
             uint32_t tuning[header + kLevels + std::size(kBreaks)] = {
                 kInitialLevel, kInitialEma, kScale, uint32_t(ema_weight()), kHysteresis};
             for (unsigned i = 0; i < kLevels; ++i) tuning[header + i] = percent(i);
             std::copy(std::begin(kBreaks), std::end(kBreaks), tuning + header + kLevels);
+#endif
             st = exchange_startup_record("dynamic K policy", tuning, [](FILE* f, const char* prefix,
                                                                         const auto&, const auto&) {
                 std::fprintf(f, "%s dynamic K policy parameters differ\n", prefix);
@@ -2123,6 +2533,24 @@ struct EngineInit {
                                          const DeepConfig& a, const DeepConfig& b) {
                 for (unsigned i = 0; i < 7; ++i) if (a.words[i] != b.words[i])
                     std::fprintf(f, "%s deep chain word %u local=%x root=%x\n", prefix, i, a.words[i], b.words[i]);
+            });
+        }
+#endif
+        // The KIMIPL01 policy record (kimi_policy.h), last of the post-digest records (startup_digest.h lists the
+        // order), follows exactly when the digest just agreed carries the policy-file revision (sched_policy_version.h).
+        // An engine whose KIMI_POLICY_FILE differs from the linked scheduler's refuses here rather than skip or send it.
+        if (st == KIMI_FAST_OK && kimi::startup_policy_record_follows(local_d) != (KIMI_POLICY_FILE != 0)) {
+            std::fprintf(stderr, "[kimi_fast r%u] KIMI_POLICY_FILE=%d engine linked with a scheduler whose decision-policy "
+                         "version 0x%08x says otherwise\n", cfg->rank, int(KIMI_POLICY_FILE), local_d.sched_policy_version);
+            st = KIMI_FAST_ERR_INVALID_ARG;
+        }
+#if KIMI_POLICY_FILE
+        if (st == KIMI_FAST_OK) {
+            const kimi::policy::PolicyRecord record = kimi::policy::make_record(kimi::policy::active().params);
+            st = exchange_startup_record("policy", record, [](FILE* f, const char* prefix,
+                                                              const kimi::policy::PolicyRecord& a,
+                                                              const kimi::policy::PolicyRecord& b) {
+                kimi::policy::print_diff(f, prefix, a, b);
             });
         }
 #endif
@@ -2178,30 +2606,69 @@ struct EngineInit {
             delete eng;
             return layout_rc;
         }
-        const uint64_t need[2] = {layout.peer_bytes(rk, true), layout.peer_bytes(rk, false)};
+        uint64_t need[2] = {layout.peer_bytes(rk, true), layout.peer_bytes(rk, false)};
+#if KIMI_AST_STAGE_CREDIT
+        // The global RAM plan still charges the entire head. This is only
+        // the additional memory yet to be allocated after MemAvailable.
+        const uint64_t packed = kimi::dspark::resident_head_bytes(eng->dspark_ctx,eng->vocab_count);
+        const uint64_t lazy_before = ram_plan_lazy;
+        const uint64_t vote_lazy = ram_plan_ok ? kimi::dspark::remaining_at_vote(lazy_before,planned_head,packed) : lazy_before;
+#else
+        const uint64_t vote_lazy = ram_plan_lazy;
+#endif
         uint64_t avail = 0;
         const cudaError_t headroom_rc = kimi::host_mem_available_bytes(avail);
         constexpr uint64_t margin = 2ull << 30;
+#if KIMI_AST_STAGE_CREDIT && KIMI_AST_CREDIT_CHECK
+        std::fprintf(stderr,
+            "[ast-credit r%u] vocab=%u reserved=%llu packed=%llu original=%llu remaining=%llu available=%llu "
+            "full=%llu shared=%llu total=%llu ceiling=%llu floor=%llu\n",
+            unsigned(cfg->rank),unsigned(eng->vocab_count),(unsigned long long)planned_head,
+            (unsigned long long)packed,(unsigned long long)lazy_before,(unsigned long long)vote_lazy,
+            (unsigned long long)avail,(unsigned long long)need[0],(unsigned long long)need[1],
+            (unsigned long long)eng->ram_plan.total(),(unsigned long long)eng->ram_plan.ceiling,
+            (unsigned long long)margin);
+#endif
+#if KIMI_AST_PAGE_VOTE
+        layout.max_retained=ram_plan_ok && headroom_rc==cudaSuccess ?
+            layout.remaining(eng->ram_plan.ceiling,eng->ram_plan.total(),avail,vote_lazy,margin):0ull;
+#endif
         // Vote on query success alongside both tiers so every rank sees a query fault.
         uint8_t fits[3] = {0u, 0u, uint8_t(headroom_rc == cudaSuccess)};
         uint8_t all_fit[3] = {};
+#if KIMI_AST_ROUTER_PREFIX
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+#error "Prefix and owner-Down are separate replica layouts"
+#endif
+#ifndef KIMI_AST_ROUTER_CAP
+#define KIMI_AST_ROUTER_CAP KIMI_NUM_LAYERS
+#endif
+        static_assert(KIMI_AST_ROUTER_PREFIX==1);
+        static_assert(KIMI_AST_ROUTER_CAP >= 0 && KIMI_AST_ROUTER_CAP <= KIMI_NUM_LAYERS);
+        // Bit 0 keeps the existing query result. Bit 1 requires unanimous support.
+        if (fits[2] && !eng->turbo) fits[2] |= 2u;
+#endif
         for (int t = 0; t < 2; t++) {
+#if KIMI_AST_PAGE_VOTE
+            fits[t] = layout.fits_retained(need[t]) ? 1u : 0u;
+#else
             fits[t] = (need[t] > 0ull && ram_plan_ok && eng->ram_plan.total() + need[t] <= eng->ram_plan.ceiling &&
-                       avail >= need[t] + ram_plan_lazy + margin) ? 1u : 0u;
+                       avail >= need[t] + vote_lazy + margin) ? 1u : 0u;
+#endif
         }
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
         layout.down = true;
         layout.weights_v7 = eng->weights_v7_repacked;
         const uint64_t down_need = layout.peer_bytes(rk, true);
         const bool down_fits = !eng->turbo && eng->ram_plan.total() + down_need <= eng->ram_plan.ceiling &&
-                               avail >= down_need + ram_plan_lazy + margin;
+                               avail >= down_need + vote_lazy + margin;
         fits[0] = kimi_prefill_v7::owner_down::router_vote(fits[0], down_fits);
 #endif
         if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, fits, all_fit, sizeof(fits)) == 0) {
             delete eng;
             return KIMI_FAST_ERR_RDMA;
         }
-        if (!all_fit[2]) {
+        if (!(all_fit[2] & 1u)) {
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }
@@ -2220,6 +2687,31 @@ struct EngineInit {
                          eng->pf_replicas.down ? double(down_need - need[0]) / double(1ull << 30) : 0.0);
         }
 #endif
+#if KIMI_AST_ROUTER_PREFIX
+        const unsigned full_fits = all_fit[0];
+        if ((all_fit[2] & 2u) && all_fit[1]) {
+            // Fixed-size bitwise AND over feasible prefix lengths. Preserve both RAM limits.
+            uint8_t local[KIMI_NUM_LAYERS] = {}, agreed[KIMI_NUM_LAYERS] = {};
+            for (uint32_t n = 1u; n <= layout.count && n <= uint32_t(KIMI_AST_ROUTER_CAP); ++n) {
+                const uint64_t bytes = need[1] + uint64_t(n) * (rk - 1u) * kimi_prefill_v7::REP_RT_BLOB_BYTES;
+#if KIMI_AST_PAGE_VOTE
+                local[n-1u] = layout.fits_retained(bytes) ? 1u : 0u;
+#else
+                local[n-1u] = ram_plan_ok && eng->ram_plan.total() + bytes <= eng->ram_plan.ceiling &&
+                              avail >= bytes + vote_lazy + margin;
+#endif
+            }
+            if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local, agreed, sizeof(local))) {
+                delete eng;
+                return KIMI_FAST_ERR_RDMA;
+            }
+            layout.router_prefix = 0;
+            while (layout.router_prefix < layout.count && agreed[layout.router_prefix]) ++layout.router_prefix;
+            all_fit[0] = layout.router_prefix != 0u;
+            // Keep the post-vote allocation and accounting on exactly the same geometry.
+            if(all_fit[0])need[0] = layout.peer_bytes(rk,true);
+        }
+#endif
         for (int t = 0; t < 2 && !eng->pf_replicas.shared; t++) {
             if (all_fit[t] == 0u) continue;
             const KimiFastStatus rc = kimi_prefill_v7::build_prefill_replicas(
@@ -2232,7 +2724,37 @@ struct EngineInit {
             }
         }
         eng->ram_plan.set(Charge::replicas, eng->pf_replicas.buf.alloc_bytes);
+#if KIMI_AST_ROUTER_PREFIX
+        if(!eng->turbo) {
+            unsigned actual=0;
+            for(unsigned i=0;i<layout.count;i++){
+                const auto& R=eng->pf_replicas.layers[layout.indices[i]];
+                unsigned complete=0;
+                for(uint32_t r=0;r<rk;r++)
+                    complete+=R.router_w[r] && R.router_bias[r] && R.router_cnt[r]!=0;
+                actual+=complete==rk;
+            }
+            std::fprintf(stderr,
+                "[ast-prefix r%u] agreed=%u full=%u shared=%u elected=%u count=%u actual=%u payload=%llu alloc=%llu\n",
+                unsigned(cfg->rank),unsigned((all_fit[2]&2u)!=0u),full_fits,unsigned(all_fit[1]),
+                all_fit[0]?unsigned(std::min(layout.router_prefix,layout.count)):0u,unsigned(layout.count),actual,
+                (unsigned long long)(!eng->pf_replicas.shared?0ull:need[eng->pf_replicas.router?0:1]),
+                (unsigned long long)eng->pf_replicas.buf.alloc_bytes);
+        }
+#endif
+#if KIMI_AST_ROUTER_PREFIX
+        all_fit[0] = uint8_t(full_fits);  // preserve historical printed fit, not the experimental cap
+#endif
         if (cfg->rank == 0u) {
+#if KIMI_AST_ROUTER_PREFIX
+            if (eng->pf_replicas.router && layout.router_prefix<layout.count) {
+                std::fprintf(stderr,"[kimi_fast r0] partial prefill replicas: shared_k2=1 router_layers=%u/%u "
+                    "(+%.2f GiB/rank; MemAvailable %.2f GiB; fit all/shared=%u/%u)\n",
+                    layout.router_prefix,layout.count,double(need[0])/double(1ull<<30),
+                    double(avail)/double(1ull<<30),full_fits,unsigned(all_fit[1]));
+                return KIMI_FAST_OK;
+            }
+#endif
             const int t = eng->pf_replicas.router ? 0 : 1;
             std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
                          "MemAvailable %.2f GiB; fit all/shared=%u/%u)\n",
@@ -2381,7 +2903,7 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
-    KimiFastStatus init_draft_and_capture_graphs() {
+    KimiFastStatus init_draft() {
         // 5. Initialize the TP6 DSpark SpecTree runtime (draft-only W6A8 layers)
         if (eng->dspark.loaded) {
             const KimiFastStatus head_status = eng->dspark_fc_tp6_sharded() ? compact_dspark_head() : KIMI_FAST_OK;
@@ -2463,7 +2985,20 @@ struct EngineInit {
             eng->dspark_cfg.adaptive    = 1u;
         }
 
+#if KIMI_AST_STAGE_HEAD
+        // Every rank has finished packing its DSpark draft head from the raw
+        // vocabulary shard. Reclaim SEC_VOCAB before measuring free host memory.
+        // Keep the entire RAM reservation and the fallback if Z2B cannot fit.
+        return enable_z2b_lm_head();
+#else
+        return KIMI_FAST_OK;
+#endif
+    }
+
+    KimiFastStatus capture_after_replicas() {
+#if !KIMI_AST_STAGE_HEAD
         if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
+#endif
         int32_t captured = eng->capture_graphs() ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
 #if KIMI_TREE_DEEP_CHAIN || KIMI_TURBO_CONTROL_VETO
         // All ranks must finish capturing the additional buckets before serving.
@@ -2516,7 +3051,7 @@ struct EngineInit {
         eng->pf_super_sr.reserve(kimi_v7::MOE_V7_SUPER_M);
         eng->pf_super_pg.reserve(kimi_v7::MOE_V7_SUPER_M);
         eng->pf_super_off.reserve(kimi_v7::MOE_V7_SUPER_M);
-        eng->pf_super_lps.reserve(COMM_V5_MAX_RANKS * 4096u);
+        eng->pf_super_lps.reserve(kimi_comm_v5::PrefillPrefixPageMaps::sharded_capacity);
         eng->batch_arena.tmp_pages_buf.reserve(size_t(eng->max_seq_pages) + 2u);
         return sched_v7_reserve_prefill_prefix(eng->sched) == SCHED_OK &&
                eng->ensure_pf_v7_ws() && eng->pf_v7_ws.cfg.superchunk;
@@ -2667,6 +3202,9 @@ struct EngineInit {
                 session_cap = std::max<size_t>(session_cap, size_t(eng->seq_token_bound(0u)) + KIMI_MAX_DECODE_M);
             }
             if (host_ok) eng->session.reserve(session_cap);
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_COMM_OPT
+            if (host_ok && reserve_arena && eng->use_prefill_v7 && eng->sharded_kv) eng->pf_prefix_maps.reserve();
+#endif
 #if KIMI_MLA_LOCAL_MIRROR
             if (eng->mirror_reservation_bytes() && !reserve_arena) host_ok = false;
             if (host_ok && reserve_arena && eng->sharded_kv) eng->reserve_mirror_host_state();
@@ -2888,6 +3426,10 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
         std::unique_ptr<KimiFastHandle> h(new (std::nothrow) KimiFastHandle{eng});
         auto rc = init.init_profile();
         if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+#if KIMI_POLICY_FILE || KIMI_STEP_TRACE
+        rc = init.init_policy_and_trace();
+        if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+#endif
         rc = init.init_streams_and_buffers();
         if (rc != KIMI_FAST_OK) return rc;
 
@@ -2905,11 +3447,25 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.agree_startup_digest();
             if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_STEP_TRACE
+            init.start_step_trace();
+#endif
+#if KIMI_AST_STAGE_DRAFT
+            // The ready draft owns the compact head and W6 layers. The original, temporary
+            // MXFP8 slabs have been released. Only now measure actual MemAvailable on each
+            // rank. Keep the RAM ceiling, all future allocations and 2 GiB floor.
+            rc = init.init_draft();
+            if (rc != KIMI_FAST_OK) return rc;
+#endif
             rc = init.init_prefill_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.open_nvme_cache();
             if (rc != KIMI_FAST_OK) return rc;
-            rc = init.init_draft_and_capture_graphs();
+#if !KIMI_AST_STAGE_DRAFT
+            rc = init.init_draft();
+            if (rc != KIMI_FAST_OK) return rc;
+#endif
+            rc = init.capture_after_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.reserve_copy_arena(h != nullptr);
             if (rc != KIMI_FAST_OK) return rc;
@@ -3522,7 +4078,10 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
                                           host_state->kv_len >= KIMI_IDX_KEEP);
             const auto budget = eng->choose_verify_budget(draft_tree, true, sam_cap, static_buckets,
-                                                          eng->edv_max_u > 0u);
+                                                          eng->edv_max_u > 0u, host_state->kv_len);
+#if KIMI_STEP_TRACE
+            if (kimi::trace::active()) kimi::trace::state().c1.path = kimi::trace::kPathSam;
+#endif
             if (trim_draft_tree(draft_tree, budget)) {
                 if (spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state) != KIMI_FAST_OK) {
                     sam_bypassed = 0u;
@@ -3601,12 +4160,30 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
 // into the freed rows, SAM / Skeleton fusion, then the hard spec_cap trim.
 static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t* h_tail, uint32_t h_len,
                                            uint32_t spec_cap, uint32_t greedy_flag, bool static_buckets,
-                                           KimiStepState& eff_state, DSparkDraftTree& draft_tree,
+                                           uint32_t kv_len, KimiStepState& eff_state, DSparkDraftTree& draft_tree,
                                            SamFuseStats& sam_stats, bool& out_changed) {
     const uint32_t orig_nodes = draft_tree.num_nodes;
     const bool confidence_head = eng->dspark.conf_w && eng->dspark.conf_b;
-    const auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets,
-                                                      eng->edv_max_u > 0u);
+    auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets,
+                                                      eng->edv_max_u > 0u, kv_len);
+#if KIMI_AST_RATE_TABLE && !KIMI_POLICY_FILE && !KIMI_HORIZON_CTX_BANDS
+    if (!eng->turbo && !eng->edv_max_u && greedy_flag && static_buckets && confidence_head &&
+        spec_cap>=2u && spec_cap<=12u && draft_tree.root_kv_len<=KIMI_IDX_KEEP-spec_cap) {
+        bool used=false;
+        eff_budget=kimi::ast_rate::width(draft_tree,spec_cap,eff_budget,&used);
+#if KIMI_STEP_TRACE
+        if (used && kimi::trace::active()) {
+            kimi::spec_boost::SpecHorizonPolicy policy{};
+            policy.static_buckets=static_buckets;
+            kimi::trace_note_horizon(draft_tree,true,false,policy,eff_budget,0xffu);
+            auto& capture=kimi::trace::state().c1;
+            capture.flags|=kimi::trace::kFlagRateTable;
+            capture.j_chosen=kimi::ast_rate::trace_rate(draft_tree,eff_budget);
+            capture.j_default=kimi::ast_rate::trace_rate(draft_tree,policy.default_rows);
+        }
+#endif
+    }
+#endif
     const bool dyn_trimmed = trim_draft_tree(draft_tree, eff_budget);
     uint32_t recycled = 0u;
     if (eng->has_prev_draft_tree && draft_tree.num_nodes < eff_budget) {
@@ -3618,6 +4195,13 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
                             &draft_tree, nullptr, &sam_stats);
     }
     const bool trimmed = trim_draft_tree(draft_tree, spec_cap);
+#if KIMI_STEP_TRACE
+    if (kimi::trace::active()) {
+        auto& c = kimi::trace::state().c1;
+        c.recycled = uint8_t(recycled);
+        c.sam_nodes = uint8_t(sam_stats.sam_nodes_added);
+    }
+#endif
     out_changed = trimmed || dyn_trimmed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
                   sam_stats.stitched_nodes > 0u || draft_tree.num_nodes != orig_nodes;
     kimi::spec_boost::clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
@@ -3717,7 +4301,7 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
                                           host_state->kv_len >= KIMI_IDX_KEEP);
             KimiFastStatus rrc = c1_refine_draft_tree(eng, h_tail, h_len, spec_cap, greedy_flag, static_buckets,
-                                                      eff_state, draft_tree, sam_stats, changed);
+                                                      host_state->kv_len, eff_state, draft_tree, sam_stats, changed);
             if (rrc != KIMI_FAST_OK) return rrc;
             if (!use_local_sam && eng->has_ctrl) {
                 uint8_t tree_ov = (eng->debug_bcast_tree || changed) ? 1u : 0u;
@@ -3852,6 +4436,23 @@ static int32_t fail_c1_post_verify(kimi::KimiEngine* eng, int32_t rc) {
     return abort_step(*eng, rc == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : rc);
 }
 
+#if KIMI_STEP_TRACE
+// Rank 0 with a trace open: what the C=1 speculative step whose horizon choice was captured committed.
+static void trace_note_c1_commit([[maybe_unused]] const kimi::KimiEngine* eng, const KimiStepState* host_state,
+                                 const DSparkDraftTree& tree, uint32_t n_draft, uint32_t sam_bypassed,
+                                 const SamFuseStats& sam_stats) {
+    auto& c = kimi::trace::state().c1;
+    if (!kimi::trace::active() || !c.valid) return;
+    c.seq = host_state->seq_id;
+    c.rows = uint8_t(tree.num_nodes);
+    c.n_acc = uint8_t(n_draft);
+    c.sam_mask = sam_bypassed ? kimi::spec_boost::sam_tree_rows_mask(tree.num_nodes) : sam_stats.sam_node_mask;
+#if KIMI_TREE_DEEP_CHAIN
+    if (eng->deep_verify) c.flags |= kimi::trace::kFlagDeepChain;
+#endif
+}
+#endif
+
 // Post-verify bookkeeping kept identical on all ranks: session history, SAM ingest/feedback and
 // the TTT hook. IRLS updates are staged and flushed only after commit/finalization succeeds.
 // SAM feedback counts only committed nodes that SAM itself introduced (sam_node_mask); rows
@@ -3880,6 +4481,9 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
         if (n_draft < KIMI_MAX_DECODE_M) ttt_toks[n_draft] = bonus;
         dspark_tree_ttt_update_async(eng->dspark_ctx, ttt_toks, total_out, eng->stream_side);
     }
+#if KIMI_STEP_TRACE
+    trace_note_c1_commit(eng, host_state, draft_tree, n_draft, sam_bypassed, sam_stats);
+#endif
 }
 
 // exec_verify_local drafts exactly when this holds; the drafted tree's rows (kv_len + depth, below pos_cap by
@@ -5015,7 +5619,7 @@ int32_t exec_batch_acquire_local(
     auto& m = reset_batch_seq(eng, sid, n_prompt);
     m.cache_images = acquire.images;
 #if KIMI_VISION
-    if (image_rows) eng->vision.lease.acquire(sid, eng->vision.descriptor(image_rows), pm.matched_tokens);
+    if (image_rows) eng->vision.begin_batch_image(sid, image_rows, pm.matched_tokens);
 #endif
     m.active            = true;
     m.seq_id            = sid;
@@ -7868,7 +8472,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     for (auto& m : eng->batch_seqs) m.cold_producers &= ~(uint64_t{1} << seq_id);
 #endif
 #if KIMI_VISION
-    if (!eng->cfg.rank && eng->batch_seqs[seq_id].cache_images)
+    if (eng->batch_seqs[seq_id].cache_images)
         eng->vision.finish_batch_image(seq_id);
     else
         eng->vision.lease.release(seq_id);
@@ -7986,9 +8590,6 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     for (uint32_t i = 0u; i < host_state->active_rows && !verify_drafts(eng, host_state, true, ss_spec_cap); i++) {
         if (eng->graphs_captured && host_state->positions[i] >= eng->kv_cap) return KIMI_FAST_ERR_INVALID_ARG;
     }
-#if KIMI_VISION
-    auto workspace_lock = eng->vision.lock_for_forward();
-#endif
     auto t0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_VERIFY, host_state->seq_id, host_state->active_rows, host_state->kv_len};
@@ -8066,9 +8667,6 @@ KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq
         (eng->graphs_captured && uint64_t(start_pos) + uint64_t(num_tokens) > uint64_t(eng->kv_cap))) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
-#if KIMI_VISION
-    auto workspace_lock = eng->vision.lock_for_forward();
-#endif
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_PREFILL, seq_id, num_tokens, start_pos};
 #if KIMI_TURBO_PREFILL_DYNK
@@ -8213,16 +8811,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             break;
         }
 #if KIMI_VISION
-        if (cmd.op == CTRL_SINGLE_VISION) {
-            auto& v = eng->vision;
-            if (!v.enabled || cmd.count > v.max_rows) return KIMI_FAST_ERR_INVALID_ARG;
-            eng->clear_prefill_vision_inject();
-            v.single_active = cmd.count != 0;
-            if (cmd.count) {
-                if (!kimi_comm_v5_recv_ctrl(eng->comm, v.positions, size_t(cmd.count) * sizeof(uint32_t)))
-                    return KIMI_FAST_ERR_RDMA;
-                eng->pending_vision_inject = {nullptr, v.positions, cmd.count, kimi::vision::kPlaceholderTokenId, &v.plan};
-            }
+        if (cmd.op == CTRL_SINGLE_VISION || cmd.op == CTRL_VISION_PLAN) {
+            const int rc = kimi::vision::receive_vision(*eng, cmd);
+            if (rc && !kimi::vision::projection_needs_release(rc))
+                return KIMI_FAST_ERR_RDMA;
             continue;
         }
 #endif
@@ -8330,15 +8922,23 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_RDMA;
             }
 #if KIMI_VISION
-            if (cmd.start_pos && !kimi_comm_v5_recv_ctrl(eng->comm, &eng->vision.cache_images,
-                                                          sizeof(eng->vision.cache_images))) return KIMI_FAST_ERR_RDMA;
-            if (cmd.start_pos && eng->vision.cache_images.count > kimi::prefix::Images::capacity)
+            uint32_t image_sid{}, image_hit{};
+            if (cmd.start_pos && (cmd.start_pos != eng->vision.patch_plan.rows ||
+                !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos) || !eng->vision.bind_cache_images()))
                 return KIMI_FAST_ERR_INVALID_ARG;
-            if (cmd.start_pos && !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos)) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
+#if KIMI_VISION
+                                                   &image_sid, &image_hit, cmd.start_pos);
+            if (!arc && cmd.start_pos) {
+                arc = kimi::vision::project_batch(*eng, image_sid, image_hit, nullptr);
+                // Rank zero releases the admitted sequence on a projection failure.
+                if (kimi::vision::projection_needs_release(arc)) continue;
+            }
+#else
                                                    nullptr, nullptr, cmd.start_pos);
+#endif
 #if KIMI_COALESCE_COLD_PREFIX
             if (arc == KIMI_BATCH_ERR_PREFIX_WAIT) continue;
 #endif
@@ -8434,7 +9034,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
 #if KIMI_VISION
     out_caps->reserved[0] = eng->vision.enabled;
     if (eng->vision.preferred_rank != UINT32_MAX) out_caps->reserved[1] = eng->vision.preferred_rank + 1u;
-    out_caps->reserved[2] = eng->vision.enabled ? 1u : 0u; // actual rank 0, plus one
+    out_caps->reserved[2] = eng->vision.enabled ? eng->vision.rank + 1u : 0u;
 #endif
     out_caps->supports_logprobs     = 1u;
     out_caps->kv_pool_tokens        = eng->sched ? uint64_t(eng->kv_pool_tokens) : uint64_t(eng->kv_cap);
@@ -8492,13 +9092,16 @@ static int32_t acquire_batch(
             kimi_comm_v5_bcast_ctrl(eng->comm, prompt_tokens, uint64_t(n_prompt) * sizeof(uint32_t)) == 0) {
             return KIMI_BATCH_ERR_RDMA;
         }
-#if KIMI_VISION
-        if (cmd.start_pos && !kimi_comm_v5_bcast_ctrl(eng->comm, &eng->vision.cache_images,
-                                                     sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
-#endif
     }
+#if KIMI_STEP_TRACE
+    const int32_t arc = exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
+                                                 out_seq_id, out_prefix_hit_tokens, image_rows);
+    if (arc == KIMI_BATCH_OK && kimi::trace::active()) kimi::trace_request(eng, *out_seq_id, 0u);
+    return arc;
+#else
     return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
                                     out_seq_id, out_prefix_hit_tokens, image_rows);
+#endif
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
         return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
@@ -8512,34 +9115,41 @@ static int32_t acquire_batch(
 }
 
 #if KIMI_VISION
+int kimi_fast_upload_images(KimiFastHandle* h, const KimiVisionImage* images, uint32_t count,
+                            uint64_t* ticket, int (*cancel)(const void*), const void* context) {
+    if (!h || !h->eng || !ticket) return -1;
+    auto& e = *h->eng;
+    if (e.cfg.rank || !e.vision.enabled || !e.vision.rank || !e.vision.validate(images, count)) return -1;
+    return kimi::vision::upload(e, images, count, *ticket, {cancel, context});
+}
+
+void kimi_fast_set_image_upload(KimiFastHandle* h, uint64_t ticket) {
+    h->eng->vision.upload_ticket = ticket;
+}
+
+void kimi_fast_set_image_cancel(KimiFastHandle* h, int (*cancel)(const void*), const void* context) {
+    h->eng->vision.cancel = cancel;
+    h->eng->vision.cancel_context = context;
+}
+
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n,
                                 const KimiVisionImage* images, uint32_t count) {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto& e = *h->eng;
     auto& v = e.vision;
     if (e.cfg.rank || !v.enabled || e.active_seq_count() || n > e.kv_cap) return KIMI_BATCH_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lock(v.workspace_mutex);
     const auto rows = v.validate(images, count);
+    kimi::vision::LocalUpload lease;
     if (count) {
         if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
-        if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
-        e.pending_vision_inject = v.descriptor(rows);
-        bool ok = false;
-        try { ok = v.project(images, count, e.stream_main); }
-        catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
-        if (!ok) {
-            e.clear_prefill_vision_inject();
-            return KIMI_BATCH_ERR_CUDA;
-        }
-    } else {
-        e.clear_prefill_vision_inject();
+        const int rc = kimi::vision::send_plan(e, images, count, rows, nullptr, lease);
+        if (rc) return rc;
     }
-    v.set_single_active(rows != 0);
     CtrlCmd cmd{CTRL_SINGLE_VISION, 0, rows, 0};
     if (e.has_ctrl && (!kimi_comm_v5_bcast_ctrl(e.comm, &cmd, sizeof(cmd)) ||
         (rows && !kimi_comm_v5_bcast_ctrl(e.comm, v.positions, size_t(rows) * sizeof(uint32_t)))))
         return acquire_exception_status(h, KIMI_BATCH_ERR_RDMA);
-    return KIMI_BATCH_OK;
+    return kimi::vision::install_single(e, rows, images);
 }
 
 int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n, uint64_t seed,
@@ -8556,25 +9166,22 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* t
     auto& e = *h->eng;
     auto& v = e.vision;
     if (e.cfg.rank || !v.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
-    std::unique_lock<std::mutex> lock(v.workspace_mutex);
     if (v.lease.owner != UINT32_MAX) {
         *sid = v.lease.owner;
         return KIMI_BATCH_ERR_PREFIX_WAIT;  // front retries on this sequence's next progress or release
     }
     const auto rows = v.validate(images, count);
-    if (!v.bind(tokens, n, rows) || !v.bind_cache_images(images, count, hashes))
-        return KIMI_BATCH_ERR_INVALID_ARG;
-    if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
-    int32_t rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
-    if (rc != KIMI_BATCH_OK) return rc;
-    ++v.active_images;
-    if (v.lease.owner != *sid) return KIMI_BATCH_OK;
-    try {
-        if (v.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
-    } catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
-    lock.unlock();
-    rc = kimi_fast_seq_release(h, *sid);
-    return rc == KIMI_BATCH_OK ? KIMI_BATCH_ERR_CUDA : rc;
+    if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
+    kimi::vision::LocalUpload lease;
+    int32_t rc = kimi::vision::send_plan(e, images, count, rows, hashes, lease);
+    if (rc) return rc;
+    if (!v.bind_cache_images()) return KIMI_BATCH_ERR_INVALID_ARG;
+    rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
+    if (rc) return rc;
+    rc = kimi::vision::project_batch(e, *sid, *hit, images);
+    if (!kimi::vision::projection_needs_release(rc)) return rc;
+    const int release = kimi_fast_seq_release(h, *sid);
+    return release ? (release == KIMI_BATCH_ERR_RDMA ? release : KIMI_BATCH_ERR_CUDA) : rc;
 }
 #endif
 
@@ -8604,6 +9211,9 @@ int32_t kimi_fast_batch_step_wide_stops(
     try {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto* eng = h->eng;
+#if KIMI_STEP_TRACE
+    const uint64_t trace_t0 = kimi::trace::active() ? kimi::trace::now_us() : 0u;
+#endif
     if (eng->profile) eng->profile->start_wall();
     if (!active_seqs || !out_results || !eng->sched || n_active == 0u ||
         n_active > KIMI_BATCH_MAX_CONCURRENCY || n_active > eng->max_concurrency) return KIMI_BATCH_ERR_INVALID_ARG;
@@ -8622,9 +9232,6 @@ int32_t kimi_fast_batch_step_wide_stops(
         }
         seen_seq[sid] = 1u;
     }
-#if KIMI_VISION
-    auto workspace_lock = eng->vision.lock_for_forward();
-#endif
     // Wide copies (B=17..64) run only at C=1. C=2..8 then stay at B <= 16 on the graphed
     // decode path (a C=4 copy step spilled past 16 rows onto the slower ungraphed path).
     eng->wide_results = tail && n_active == 1u &&
@@ -8652,6 +9259,10 @@ int32_t kimi_fast_batch_step_wide_stops(
     }
     if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active, plan))
         return abort_step(*eng, KIMI_BATCH_ERR_RDMA);
+#if KIMI_STEP_TRACE
+    const bool tracing = kimi::trace::active();
+    if (tracing) kimi::trace_step_begin(eng, active_seqs, n_active);
+#endif
     int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
     if (rc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) rc = abort_step(*eng, KIMI_BATCH_ERR_CUDA);
@@ -8667,6 +9278,9 @@ int32_t kimi_fast_batch_step_wide_stops(
                 std::copy_n(eng->result_tail[active_seqs[i]], count - KIMI_BATCH_MAX_STEP_TOKENS, tail[i]);
         }
     }
+#if KIMI_STEP_TRACE
+    if (tracing) kimi::trace_step_end(eng, active_seqs, n_active, out_results, rc, trace_t0);
+#endif
     if (rc == KIMI_BATCH_OK) {
         for (uint32_t i = 0; i < n_active; ++i) {
             uint64_t* gs = out_results[i].graph_stats;
@@ -8725,6 +9339,9 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
     // After a fatal failure (a release that failed late included) a retry must not read as an accepted release.
     if (eng->has_ctrl && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+#if KIMI_STEP_TRACE
+    if (kimi::trace::active()) kimi::trace_request(eng, seq_id, 1u);
+#endif
     if (eng->cfg.rank == 0u && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_BATCH_RELEASE, seq_id, 0u, 0u};
         if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0) {

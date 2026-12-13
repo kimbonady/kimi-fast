@@ -1,5 +1,6 @@
 #pragma once
 #include "kimi_prefill_dynk.h"
+#include "kimi_policy_switch.h"
 
 #include <cstdint>
 #include <cmath>
@@ -65,6 +66,43 @@ inline int ema_weight() {
     return weight;
 }
 
+#if KIMI_POLICY_FILE
+// Host-only run-time copy of the adaptive constants above (start level and EMA, EMA weight, breakpoints, hysteresis).
+// src/kimi_policy.h sets it once at boot from the policy file, before any sequence exists; without a file it keeps
+// the compiled values, so Policy below behaves exactly as the constant form. The level percentages (percent()) stay
+// compiled: the device reads them.
+struct Tuning {
+    int initial_ema = kInitialEma;
+    uint32_t initial_level = kInitialLevel;
+    int weight = 0;  // EMA weight in kScale units; 0 = ema_weight() of kHalfLifeSteps
+    int breaks[kLevels - 1] = {kBreaks[0], kBreaks[1], kBreaks[2], kBreaks[3], kBreaks[4]};
+    int hysteresis = kHysteresis;
+};
+static_assert(sizeof(kBreaks) / sizeof(kBreaks[0]) == 5, "Tuning lists the five compiled breakpoints");
+inline Tuning& tuning() {
+    static Tuning t;
+    return t;
+}
+inline int tuned_weight() {
+    const int w = tuning().weight;
+    return w ? w : ema_weight();
+}
+
+struct Policy {
+    int ema = tuning().initial_ema;
+    uint8_t level = uint8_t(tuning().initial_level);
+
+    void commit(uint32_t accepted_drafts) {
+        if constexpr (kFixedLevel < 0) {
+            const Tuning& t = tuning();
+            const int w = tuned_weight();
+            ema = int(((kScale - w) * int64_t(ema) + w * int64_t(accepted_drafts) * kScale + kScale / 2) / kScale);
+            while (level + 1u < kLevels && ema >= (t.breaks[level] + t.hysteresis) * (kScale / 100)) ++level;
+            while (level && ema <= (t.breaks[level - 1] - t.hysteresis) * (kScale / 100)) --level;
+        }
+    }
+};
+#else
 struct Policy {
     int ema = kInitialEma;
     uint8_t level = kInitialLevel;
@@ -78,6 +116,7 @@ struct Policy {
         }
     }
 };
+#endif
 
 // Three runtime bits in the existing device-resident step argument survive graph replay.
 constexpr uint32_t kLevelShift = 3, kLevelMask = 7u << kLevelShift;

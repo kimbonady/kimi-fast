@@ -117,6 +117,10 @@ struct RepGather {
         }
         if (!wave_rows || uint64_t(rk) * rows_per_rank > 0xFFFFull) return KIMI_FAST_ERR_RDMA;
         cudaError_t rc = out.buf.alloc_cuda(layout.peer_bytes(rk, with_router));
+#if KIMI_AST_PAGE_VOTE
+        if(rc==cudaSuccess && out.buf.alloc_bytes>layout.max_retained)
+            return KIMI_FAST_ERR_OOM; // Existing unanimous cleanup before the first transfer.
+#endif
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_src, blob);
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_dst, size_t(rk) * blob);
 #if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
@@ -135,8 +139,15 @@ struct RepGather {
         return agree_status(comm, local_ok && rc == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA);
     }
 
+    // Gather and check all headers exactly as in the full tier. Only host storage changes.
+    size_t kept_blob(uint32_t i) const {
+        return with_router && i >= layout.router_prefix ? REP_SH_BLOB_BYTES : blob;
+    }
+
     uint8_t* peer_slot(uint32_t i, uint32_t r) const {
         const uint32_t pi = (r < me) ? r : (r - 1u);
+        if (with_router && i >= layout.router_prefix)
+            return static_cast<uint8_t*>(out.buf.ptr) + layout.retained_bytes(i, rk) + pi * kept_blob(i);
         return static_cast<uint8_t*>(out.buf.ptr) + (size_t(i) * (rk - 1u) + pi) * blob;
     }
 
@@ -193,7 +204,7 @@ struct RepGather {
                                             sizeof(RepRouterHdr), cudaMemcpyDeviceToHost, st) == cudaSuccess;
             }
             if (r != me) {
-                local_ok &= cudaMemcpyAsync(peer_slot(i, r), src, blob, cudaMemcpyDefault, st) == cudaSuccess;
+                local_ok &= cudaMemcpyAsync(peer_slot(i, r), src, kept_blob(i), cudaMemcpyDefault, st) == cudaSuccess;
             }
         }
     }
@@ -244,7 +255,8 @@ struct RepGather {
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
                 if (layout.down && r != me) R.down_peer[r] = b + rep_blob_bytes(true);
 #endif
-                if (!with_router) continue;
+                // The whole layer, including the local shard, must take the same fallback on every rank.
+                if (!with_router || i >= layout.router_prefix) continue;
                 const RepRouterHdr& h = hdr_recv[i * rk + r];
                 const uint8_t* rt = (r == me) ? nullptr : b + REP_SH_BLOB_BYTES + REP_RT_HDR_BYTES;
                 R.router_w[r]    = (r == me) ? L.w_router : reinterpret_cast<const __nv_bfloat16*>(rt);
@@ -308,7 +320,8 @@ uint64_t PrefillReplicaLayout::peer_bytes(uint32_t ranks, bool with_router) cons
         return payload;
     }
 #endif
-    return uint64_t(count) * (ranks - 1u) * rep_blob_bytes(with_router);
+    if (with_router) return retained_bytes(count, ranks);
+    return uint64_t(count) * (ranks - 1u) * rep_blob_bytes(false);
 }
 
 KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* mem,
@@ -321,8 +334,9 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
         return KIMI_FAST_ERR_INVALID_ARG;
     }
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
-    if (layout.down && (!with_router || mem->ranks != KIMI_TP_RANKS)) return KIMI_FAST_ERR_INVALID_ARG;
+    if (layout.down && (!with_router || layout.router_prefix < layout.count || mem->ranks != KIMI_TP_RANKS)) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
+    if (with_router && !layout.router_prefix) return KIMI_FAST_ERR_INVALID_ARG;
     RepGather g(comm, mem, layers, with_router, st, out, layout);
 
     KimiFastStatus rc = agree_status(comm, g.allocate());

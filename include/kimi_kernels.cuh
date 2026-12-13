@@ -500,6 +500,15 @@ void launch_rms_norm_quant(
     __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
     uint32_t D, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
 
+#if KIMI_AST_TIDE
+bool launch_ast_tide(
+    const __nv_bfloat16* qb, const __nv_bfloat16* wuk, unsigned stride,
+    __nv_bfloat16* qnope, __nv_bfloat16* qrope, const __nv_bfloat16* kv,
+    const __nv_bfloat16* tree, unsigned kvcap, float* pac, float* pml, __nv_bfloat16* lat,
+    const __nv_bfloat162* wuv, const __nv_bfloat16* gate, __nv_bfloat16* out,
+    uint8_t* xq, uint8_t* xs, const KimiStepState* state, unsigned m, cudaStream_t st);
+#endif
+
 void launch_mla_absorb_q(
     const __nv_bfloat16* q_b_out, const __nv_bfloat16* kv_b_w,
     __nv_bfloat16* out_q_abs, __nv_bfloat16* out_q_pe,
@@ -697,6 +706,21 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 #endif
 #if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"
+#endif
+
+// Row-exact sharded DSA key order (compile time, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_ROWEXACT=1).
+// A step runs DSA when committed + rows > 2048, so the switch depends on the step's row count. A row whose
+// candidates all fit the top-2048 list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA
+// step and in position order in a step without DSA. Within about 64 tokens below 2048 the same row thus gets other
+// bits in a wide step than in narrow steps, and in narrow steps of different sizes. With the switch, the sharded
+// decode passes (C=1 and batched) put such rows' merged lists in position order (src/dsa_allfit_order.cuh), the
+// order of the no-DSA kernels. Other arithmetic only in that band: StartupDigest use_prefill_v7 bit 29, kept by the
+// NVMe fingerprint (src/startup_digest.h).
+#ifndef KIMI_WIDE_DECODE_ROWEXACT
+#define KIMI_WIDE_DECODE_ROWEXACT 0
+#endif
+#if !(KIMI_WIDE_DECODE_ROWEXACT == 0 || KIMI_WIDE_DECODE_ROWEXACT == 1)
+#error "KIMI_WIDE_DECODE_ROWEXACT must be 0 or 1"
 #endif
 
 // Wide verification (17..64 rows): one expert grouping for all rows, so an expert's

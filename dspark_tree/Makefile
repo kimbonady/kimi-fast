@@ -67,7 +67,7 @@ dspark_step_kernels.o: dspark_step_kernels.cu dspark_kernels.cuh kimi_dspark_tre
                       ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_turbo_w6a8.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp d2_sibling.h deep_chain.hpp tip_window.hpp tip_window_copy.hpp ../include/kimi_dspark_tip.h kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
+dspark_tree_builder.o: dspark_tree_builder.cpp ast_resident_head.h d2_sibling.h deep_chain.hpp tip_window.hpp tip_window_copy.hpp ../include/kimi_dspark_tip.h kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_fast.h $(FLAGS_STAMP)
@@ -94,6 +94,7 @@ $(TRIM_SCHED): FORCE $(wildcard ../sched_v7/*.cpp ../sched_v7/*.h ../sched_v7/ba
 trim_attnres.o: ../src/kernels_attnres_router.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+trim_z2b_kernels.o: ../src/ast_jet_scope.h ../src/ast_jet.cuh ../src/ast_weft_live.cuh
 trim_z2b_kernels.o: ../src/kernels_z2b_mxfp8.cu ../include/kimi_z2b_mxfp8*.h ../include/kimi_l1_gemm_fused.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 

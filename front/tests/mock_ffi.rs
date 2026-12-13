@@ -682,6 +682,7 @@ typedef struct {
 typedef struct {
     uint32_t  rank;
     char      stats_path[512];
+    uint64_t  upload_ticket;
     BatchSlot slots[KIMI_BATCH_MAX_CONCURRENCY];
     uint32_t  cached_prefix_len;
     uint32_t  cached_prefix[512];
@@ -790,7 +791,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
 #if KIMI_VISION
     out_caps->reserved[0] = 1;
     out_caps->reserved[1] = 4;
-    out_caps->reserved[2] = 1;
+    out_caps->reserved[2] = MOCK_SINGLE_IMAGE ? 1 : 4;
     if (MOCK_SINGLE_IMAGE) out_caps->supports_batching = 0;
 #endif
     out_caps->supports_logprobs     = 1u;
@@ -858,6 +859,31 @@ int32_t kimi_fast_seq_acquire(
 }
 
 #if KIMI_VISION
+#include <fcntl.h>
+#include <unistd.h>
+static void stall_upload(KimiFastHandle* h, int (*cancel)(const void*), const void* ctx) {
+    char hold[600], entered[600];
+    snprintf(hold, sizeof(hold), "%s.hold", ((MockBatchHandle*)h)->stats_path);
+    snprintf(entered, sizeof(entered), "%s.uploading", ((MockBatchHandle*)h)->stats_path);
+    if (access(hold, F_OK)) return;
+    FILE* marker = fopen(entered, "w");
+    if (marker) fclose(marker);
+    struct timespec tick = {0, 10000000};
+    for (int i = 0; i < 500 && !access(hold, F_OK) && !(cancel && cancel(ctx)); ++i)
+        nanosleep(&tick, NULL);
+    if (cancel && cancel(ctx)) unlink(entered);
+}
+int kimi_fast_upload_images(KimiFastHandle* h, const KimiVisionImage* images, uint32_t count,
+                            uint64_t* ticket, int (*cancel)(const void*), const void* ctx) {
+    (void)images; (void)count;
+    stall_upload(h, cancel, ctx);
+    *ticket = 1;
+    return cancel(ctx) ? -1 : open("/dev/null", O_RDONLY);
+}
+void kimi_fast_set_image_upload(KimiFastHandle* h, uint64_t ticket) {
+    ((MockBatchHandle*)h)->upload_ticket = ticket;
+}
+
 static int valid_images(const uint32_t* ids, uint32_t n, const KimiVisionImage* images, uint32_t count) {
     if (count != 2 || !images) return -1;
     unsigned pos = 0;
@@ -880,6 +906,10 @@ static int valid_images(const uint32_t* ids, uint32_t n, const KimiVisionImage* 
 int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
                                      float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
                                      const KimiVisionImage* images, uint32_t count) {
+    if (!((MockBatchHandle*)h)->upload_ticket) {
+        stall_upload(h, NULL, NULL);
+        return KIMI_BATCH_ERR_VISION_TRANSFER;
+    }
     if (valid_images(ids, n, images, count)) return -1;
     int32_t rc = kimi_fast_seq_acquire(h, ids, n, seed, temp, top_p, max, sid, hit);
     ((MockBatchHandle*)h)->cached_prefix_len = 0;
@@ -889,6 +919,7 @@ int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* ids, uin
 int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
                                             float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
                                             const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
+    if (count == 1) return images[0].gw == 58 ? KIMI_BATCH_ERR_VISION_PROJECTION : KIMI_BATCH_ERR_VISION_TRANSFER;
     if (!hashes || count != 2 || !hashes[0][0] || hashes[0][0] == hashes[1][0]) return -1;
     return kimi_fast_seq_acquire_images(h, ids, n, seed, temp, top_p, max, sid, hit, images, count);
 }
@@ -896,6 +927,7 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* i
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n,
                                 const KimiVisionImage* images, uint32_t count) {
     BatchSlot* slot = &((MockBatchHandle*)h)->slots[0];
+    if (count == 1) return images[0].gw == 58 ? KIMI_BATCH_ERR_VISION_PROJECTION : KIMI_BATCH_ERR_VISION_TRANSFER;
     if (count && (slot->active || valid_images(ids, n, images, count))) return -1;
     slot->active = count != 0;
     return 0;
@@ -2548,7 +2580,60 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             accepts_images.then_some(true)
         );
         assert_eq!(model["data"][0]["vision_preferred_rank"].as_u64(), accepts_images.then_some(3));
-        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(0));
+        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(if single { 0 } else { 3 }));
+        if accepts_images && !single {
+            let hold = dir.join("batch_stats.txt.hold");
+            std::fs::write(&hold, "").unwrap();
+            let req = serde_json::to_vec(&json!({
+                "messages": [{"role":"user","content":images}], "temperature":0, "max_tokens":1
+            })).unwrap();
+            let start_image = || {
+                let st = state.clone();
+                let req = req.clone();
+                tokio::spawn(async move {
+                    read_body(dispatch(Method::POST, "/v1/chat/completions", &req, st).await).await
+                })
+            };
+            let image = start_image();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !dir.join("batch_stats.txt.uploading").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("upload started");
+            let text = br#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0,"max_tokens":1}"#;
+            let response = tokio::time::timeout(std::time::Duration::from_secs(1),
+                dispatch(Method::POST, "/v1/chat/completions", text, state.clone())).await;
+            assert_eq!(response.expect("text completed during upload").status(), StatusCode::OK);
+            image.abort();
+            assert!(image.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while dir.join("batch_stats.txt.uploading").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("disconnect cancelled upload setup");
+            std::fs::remove_file(hold).unwrap();
+            assert_eq!(start_image().await.unwrap().0, StatusCode::OK);
+        }
+        // A rejected upload is request-local, including before the first SSE event.
+        // The two-image requests below reuse the same engine after both refusals.
+        if accepts_images {
+            for stream in [false, true] {
+                let req = json!({
+                    "messages": [{"role":"user","content":[images[0].clone()]}],
+                    "stream": stream, "temperature": 0, "max_tokens": cap
+                });
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(body.contains("image patch transfer"), "{body}");
+                let mut projection = req;
+                projection["messages"][0]["content"][0] = images[2].clone();
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&projection).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(body.contains("projection"), "{body}");
+            }
+        }
         for stream in [false, true] {
             let req = json!({
                 "messages": [{"role":"user","content":images}], "enable_thinking": false,
