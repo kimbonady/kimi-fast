@@ -12,42 +12,38 @@ void t18_project(const uint8_t* xq, const uint8_t* xs, Fp8Seg dp,
                  float* logits, uint32_t nr, const KimiStepState* state) {
     constexpr unsigned K = 7168, KB = 224;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const unsigned blocks = (nr + 3u) / 4u;
+    const unsigned blocks = (nr + 1u) / 2u;
     const uint64_t pol = l2_evict_first_policy();
     if (blockIdx.x < blocks) {
         const unsigned e = t18::expert(blockIdx.x, warp);
         if (e >= nr) { pdl_wait(); return; }
-        uint4 w[14];
+        // A single router split per warp bounds the live weights to 28
+        // registers. Keep the activation row loop rolled across the bucket.
+        const unsigned sk = t18::split(warp);
+        uint4 w[7];
 #pragma unroll
-        for (unsigned j = 0; j < 14; ++j)
-            w[j] = ld_evict_v4(wr + e*K + t18::router_k(t18::split(warp, 0), j, lane), pol);
+        for (unsigned j = 0; j < 7; ++j)
+            w[j] = ld_evict_v4(wr + e*K + t18::router_k(sk, j, lane), pol);
         pdl_wait();
         const unsigned m = state->active_rows;
         if (!m || m > CAP) return;
-#pragma unroll
-        for (unsigned i = 0; i < 2; ++i) {
-            const unsigned sk = t18::split(warp, i);
-            float acc[CAP] = {};
+#pragma unroll 1
+        for (unsigned r = 0; r < m; ++r) {
+            float acc = 0.0f;
 #pragma unroll
             for (unsigned j = 0; j < 7; ++j) {
-                const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&w[7*i+j]);
+                const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&w[j]);
+                const unsigned k = t18::router_k(sk, j, lane);
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + r*K + k);
+                const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
-                for (unsigned r = 0; r < CAP; ++r) {
-                    const unsigned k = t18::router_k(sk, j, lane);
-                    const uint4 xv = *reinterpret_cast<const uint4*>(x + (r < m ? r : 0u)*K + k);
-                    const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        acc[r] = fmaf(__bfloat162float(xp[q].x), __bfloat162float(wp[q].x), acc[r]);
-                        acc[r] = fmaf(__bfloat162float(xp[q].y), __bfloat162float(wp[q].y), acc[r]);
-                    }
+                for (int q = 0; q < 4; ++q) {
+                    acc = fmaf(__bfloat162float(xp[q].x), __bfloat162float(wp[q].x), acc);
+                    acc = fmaf(__bfloat162float(xp[q].y), __bfloat162float(wp[q].y), acc);
                 }
             }
-#pragma unroll
-            for (unsigned r = 0; r < CAP; ++r) {
-                const float v = warp_sum_f32(acc[r]);
-                if (!lane && r < m) logits[r*KIMI_EXPERTS + sk*224u + e] = v;
-            }
+            const float v = warp_sum_f32(acc);
+            if (!lane) logits[r*KIMI_EXPERTS + sk*224u + e] = v;
         }
         return;
     }

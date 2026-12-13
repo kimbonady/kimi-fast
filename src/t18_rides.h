@@ -33,8 +33,8 @@ T18_HD constexpr uint32_t tile_offset(unsigned col_tile, unsigned warp, unsigned
 T18_HD constexpr uint32_t a_offset(unsigned lane) {
     return 16u * (lane & 1u) + 8u * ((lane >> 1u) & 1u);
 }
-T18_HD constexpr uint32_t expert(unsigned block, unsigned warp) { return 4u * block + (warp & 3u); }
-T18_HD constexpr uint32_t split(unsigned warp, unsigned i) { return (warp >> 2u) * 2u + i; }
+T18_HD constexpr uint32_t expert(unsigned block, unsigned warp) { return 2u * block + (warp & 1u); }
+T18_HD constexpr uint32_t split(unsigned warp) { return warp >> 1u; }
 T18_HD constexpr uint32_t router_k(unsigned sk, unsigned i, unsigned lane) {
     return (sk * 7u + i) * 256u + 8u * lane;
 }

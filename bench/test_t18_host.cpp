@@ -94,7 +94,7 @@ void trial(unsigned n, unsigned nr, unsigned m, const std::vector<float>& ref) {
     Fp8Seg dp{weights.data(), scales.data(), y.data(), n};
     KimiStepState state{m};
     live = m;
-    const unsigned rb = (nr+3)/4;
+    const unsigned rb = (nr+1)/2;
     for (unsigned b = 0; b < rb + n/8; ++b) {
         tile = b-rb;
         blockIdx.x = b;

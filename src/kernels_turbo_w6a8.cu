@@ -467,7 +467,7 @@ cudaError_t project(const uint8_t* xq, const uint8_t* xs, Fp8Seg dp, const __nv_
                     const __nv_bfloat16* wr, float* logits, uint32_t nr, const KimiStepState* state,
                     uint32_t cap, cudaStream_t st) {
     auto fn = cap == 4 ? t18_project<4> : (cap == 6 ? t18_project<6> : t18_project<8>);
-    return launch_pdl(dim3(dp.N/8u + (nr+3u)/4u), dim3(256), 0u, st,
+    return launch_pdl(dim3(dp.N/8u + (nr+1u)/2u), dim3(256), 0u, st,
                       fn, xq, xs, dp, x, wr, logits, nr, state);
 }
 }  // namespace t18
