@@ -1725,6 +1725,7 @@ static void test_glp_startup_modes() {
             auto glp = reference, capture = reference;
             glp.magic = kimi::startup_glp_magic(true, false);
             capture.magic = kimi::startup_glp_magic(false, true);
+            CHECK(capture.magic != (reference.magic ^ (1ull << 62)), "legacy GLP collector can join");
             CHECK(!kimi::startup_records_match(glp, reference) && !kimi::startup_records_match(capture, reference)
                   && !kimi::startup_records_match(glp, capture), "GLP mode mismatch passed startup");
             CHECK(kimi::startup_policy_record_follows(glp) == bool(policy), "GLP changed policy exchange");

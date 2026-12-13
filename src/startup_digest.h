@@ -504,9 +504,10 @@ static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383139ull;  // "KI
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 static constexpr uint64_t KIMI_SHORT_PRIOR_DIGEST_MAGIC = 0x4B494D4953503031ull;  // "KIMISP01"
 
+// Collector v2 uses opcode 14. Reject v1 collectors (opcode 13 was taken by Vision).
 // Only GLP serving adds the 64-byte record. A capture engine has no steering vector.
 constexpr uint64_t startup_glp_magic(bool serving, bool collector) {
-    return KIMI_V8_DIGEST_MAGIC ^ (serving ? (1ull << 63) : collector ? (1ull << 62) : 0ull);
+    return KIMI_V8_DIGEST_MAGIC ^ (serving ? (1ull << 63) : collector ? (3ull << 61) : 0ull);
 }
 
 // spec_beam_passes: the one-pass default (pass-2 band fixed to [0, 1000]) keeps its historical value 1. Every other
