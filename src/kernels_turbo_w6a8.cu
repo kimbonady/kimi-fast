@@ -7,6 +7,7 @@
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#include "t18_rides.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -454,7 +455,23 @@ int default_cfg(uint64_t total_n, uint32_t K, uint32_t m) {
     return 0;
 }
 
+#if KIMI_T18_RIDES
+#include "t18_rides.cuh"
+#endif
+
 }  // namespace
+
+#if KIMI_T18_RIDES
+namespace t18 {
+cudaError_t project(const uint8_t* xq, const uint8_t* xs, Fp8Seg dp, const __nv_bfloat16* x,
+                    const __nv_bfloat16* wr, float* logits, uint32_t nr, const KimiStepState* state,
+                    uint32_t cap, cudaStream_t st) {
+    auto fn = cap == 4 ? t18_project<4> : (cap == 6 ? t18_project<6> : t18_project<8>);
+    return launch_pdl(dim3(dp.N/8u + (nr+3u)/4u), dim3(256), 0u, st,
+                      fn, xq, xs, dp, x, wr, logits, nr, state);
+}
+}  // namespace t18
+#endif
 
 // ============================================================================
 // Public API

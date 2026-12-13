@@ -1,6 +1,7 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
 #include "l18_finch.h"
+#include "t18_rides.h"
 #include "slab18.h"
 #include "b18_batch.h"
 #include "short_routed.cuh"
@@ -2322,6 +2323,9 @@ struct EngineInit {
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
 #if KIMI_L18_FINCH
             if (!eng->turbo) local_d.pf_v7_chunk_m |= kimi::l18::vote;
+#endif
+#if KIMI_T18_RIDES
+            if (eng->turbo) local_d.pf_v7_chunk_m |= kimi::t18::vote(KIMI_T18_RIDES);
 #endif
 #ifdef KIMI_HAS_PREFILL_V7
             // The archive owns the selected implementation. Keep separate disk

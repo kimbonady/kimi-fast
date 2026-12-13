@@ -1,5 +1,9 @@
 // engine_decode.cu — Decode forward pass, CUDA graph capture, Gumbel/logprobs & dynamic ctx_v6 pass
 #include "engine_state.h"
+#include "t18_rides.h"
+#if KIMI_T18_RIDES
+#include "kimi_turbo_w6a8.cuh"
+#endif
 #if KIMI_S18_SHARED
 static_assert(KIMI_C1_SHORT_UNFUSED && !KIMI_MOE_DOWN_PIPELINED);
 static_assert(8ull * KIMI_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
@@ -162,6 +166,12 @@ bool KimiEngine::short_check_report(bool release, bool launched) {
     auto& local = vote.counts[cfg.rank];
     vote.ok = launched && cudaStreamSynchronize(stream_main) == cudaSuccess &&
               cudaMemcpy(local, short_counts, sizeof(local), cudaMemcpyDeviceToHost) == cudaSuccess;
+#if KIMI_T18_RIDES == 2
+    if (turbo && vote.ok && local[1] != 0u) {
+        std::fprintf(stderr, "[t18-check] rank=%u bytes=%llu mismatches=%llu\n", cfg.rank, local[0], local[1]);
+        vote.ok = 0;
+    }
+#endif
     vote.compared = vote.ok && local[0] > short_last_bytes;
     auto* bytes = reinterpret_cast<uint8_t*>(&vote);
     if ((has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(comm, bytes, bytes, sizeof(vote))) || !vote.ok) {
@@ -617,6 +627,48 @@ static bool record_mla_projection(KimiEngine& e, const LoadedLayer& L, uint32_t 
     return true;
 }
 
+#if KIMI_T18_RIDES == 2
+#include "t18_check.cuh"
+#endif
+#if KIMI_T18_RIDES
+#include "t18_launch.cuh"
+#endif
+
+#if KIMI_AST_RIDES
+struct StaticRides {
+    bool combine = false;
+    bool trigger = false;
+#if KIMI_T18_RIDES
+    bool w6 = false;
+    Fp8Seg resolved{};
+#endif
+};
+
+static inline StaticRides static_rides(KimiEngine& e, const LoadedLayer& l, uint32_t cap,
+                                       bool greedy, bool short_decode) {
+    StaticRides plan{};
+    if (!greedy || e.weights_v7_repacked || !e.d_state || !e.tp6_sharded_moe_dense ||
+        !e.rdma_enabled || e.cfg.world_size != 6u || l.is_dense_ffn ||
+        (cap != 4u && cap != 6u && cap != 8u) || (l.down_count != 608u && l.down_count != 576u) ||
+        (l.router_count != 150u && l.router_count != 148u) || !l.w_router || !l.router_bias ||
+        !l.w_down_proj || !l.s_down_proj || !e.router_local_cands || !e.router_scr || !e.down_lat_local)
+        return plan;
+    if (e.turbo) {
+#if KIMI_T18_RIDES
+        plan.w6 = t18::resolve(e, l, cap, plan.resolved);
+        plan.combine = plan.trigger = plan.w6;
+#endif
+    } else if (short_decode) {
+        kimi_z2b::Z2bView raw{};
+        if (z2b_resolve(l.w_down_proj,l.s_down_proj,l.down_count,KIMI_HIDDEN,&raw) == 0) {
+            plan.combine = KIMI_AST_RIDES >= 2;
+            plan.trigger = KIMI_AST_RIDES == 1 || KIMI_AST_RIDES >= 4;
+        }
+    }
+    return plan;
+}
+#endif
+
 // Record exact 93-layer forward pass into a static CUDA Graph (kv_len + M <= 2048)!
 // Uses comm_v5 split-phase 0-SM decode RDMA + coalesced W_uv MLA (331x faster) + DSA key staging!
 void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
@@ -788,19 +840,12 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             mla_idx++;
         }
 
-        // A private short, greedy verify graph. Raw Down is mandatory.
-        bool ast_combine=false;
 #if KIMI_AST_RIDES
-        kimi_z2b::Z2bView ast_raw_check{};
-        const bool ast_can=short_decode && with_head && with_greedy_argmax && !prof &&
-            !inplace_kda && !turbo && !weights_v7_repacked && d_state &&
-            tp6_sharded_moe_dense && rdma_enabled && cfg.world_size==6u && !L.is_dense_ffn &&
-            (max_m==4u || max_m==6u || max_m==8u) && (L.down_count==608u || L.down_count==576u) &&
-            (L.router_count==150u || L.router_count==148u) && L.w_router && L.router_bias &&
-            L.w_down_proj && L.s_down_proj && router_local_cands && router_scr && down_lat_local &&
-            z2b_resolve(L.w_down_proj,L.s_down_proj,L.down_count,KIMI_HIDDEN,&ast_raw_check)==0;
-        ast_combine=ast_can && KIMI_AST_RIDES>=2;
-        const bool ast_trigger=ast_can && (KIMI_AST_RIDES==1 || KIMI_AST_RIDES>=4);
+        const auto rides = static_rides(*this, L, max_m,
+            with_head && with_greedy_argmax && !prof && !inplace_kda, short_decode);
+        const bool ast_combine = rides.combine;
+#else
+        constexpr bool ast_combine = false;
 #endif
         // o_proj [7168, 2048] + fused 1-kernel comm_v5 AllReduce + interruptible L2 weight prefetch
         Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
@@ -811,7 +856,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             uint32_t    pf_b    = 0u;
             post_attn_prefetch(L, pf_cap, pf_next, pf_b);
 #if KIMI_AST_RIDES
-            if(ast_trigger) {
+            if (rides.trigger) {
                 if(KIMI_AST_RIDES==4 || KIMI_AST_RIDES==5) { pf_next=nullptr; pf_b=0u; }
                 kimi_ast_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, max_m * KIMI_HIDDEN,
                                                         KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
@@ -833,6 +878,11 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         AttnResPtrs ap_mlp{};
         ap_mlp.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = attn_bank[b];
+#if KIMI_T18_RIDES
+        if (rides.w6) {
+            t18::run(*this, L, ap_mlp, max_m, st, rides.resolved);
+        } else
+#endif
 #if KIMI_AST_RIDES
         if(ast_combine) {
             Fp8Seg dp={L.w_down_proj,L.s_down_proj,down_lat_local,L.down_count};

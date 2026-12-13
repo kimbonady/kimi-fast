@@ -1,6 +1,7 @@
 // kernels_attnres_router.cu — Fused Block AttnRes + RmsNorm (+ optional MXFP8 quant)
 // and Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum.
 #include "kimi_kernels.cuh"
+#include "t18_rides.h"
 #include "kimi_ptx.cuh"
 #include <cooperative_groups.h>
 #include <cuda.h>
@@ -1078,6 +1079,23 @@ void kimi_router_local_topk16_kernel(
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m);
 #include "ast_rides.cuh"
+
+#if KIMI_T18_RIDES
+namespace t18 {
+cudaError_t norm(const AttnResPtrs& ap, const __nv_bfloat16* rn, const __nv_bfloat16* rp,
+                 const __nv_bfloat16* on, __nv_bfloat16* x, uint8_t* q, uint8_t* s,
+                 const KimiStepState* state, uint32_t cap, cudaStream_t st) {
+    return ar_latch(ar_launch<true>(ap, rn, rp, on, x, q, s, state, cap, st,
+                                    AttnResImpl::Auto, nullptr, 0u));
+}
+
+void top(const float* logits, const float* bias, uint32_t offset, uint32_t count,
+         RouterCand* dst, const KimiStepState* state, uint32_t cap, cudaStream_t st) {
+    kimi_router_local_topk16_kernel<<<cap,256,0,st>>>(logits, bias, offset, count, dst, state, cap);
+    (void)ar_latch(cudaPeekAtLastError());
+}
+}  // namespace t18
+#endif
 
 void ast_rides_block(const AttnResPtrs& ap,
     const __nv_bfloat16* rn, const __nv_bfloat16* rp, const __nv_bfloat16* on,

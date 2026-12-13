@@ -542,6 +542,9 @@ src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
 src/kernels_z2b_mxfp8.o: src/b18_finch.cuh
 src/kernels_attnres_router.o: src/ast_rides.cuh
+src/kernels_attnres_router.o src/kernels_turbo_w6a8.o src/engine_decode.o src/engine_api.o: src/t18_rides.h
+src/kernels_turbo_w6a8.o: src/t18_rides.cuh
+src/engine_decode.o: src/t18_check.cuh src/t18_launch.cuh include/kimi_turbo_w6a8.cuh
 src/kernels_kda_mla.o: src/ast_tide.cuh
 src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
 src/engine_batch.o: src/batch_plan_digest.h
@@ -754,6 +757,11 @@ build/test_prefill_down_owner_host: bench/test_prefill_down_owner_host.cpp src/p
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
 build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/slab18.h src/s18_shared.h spec_boost_v7/wide_copy_model.hpp include/kimi_prefix_images.h include/kimi_retained_memory.h src/startup_digest.h prefill_v7/dsa_dispatch.h src/edv_special.h include/kimi_fast.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h include/kimi_decode_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Isched_v7 -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
+
+.PHONY: test-host-t18
+test-host-t18: bench/test_t18_host.cpp src/t18_rides.h src/t18_rides.cuh src/startup_digest.h | build
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Wno-unknown-pragmas -fno-strict-aliasing -Isrc $< -o build/test_t18_host
+	./build/test_t18_host
 
 .PHONY: test-host-s18
 test-host-s18: bench/test_s18_shared.cpp src/s18_shared.h src/startup_digest.h | build
