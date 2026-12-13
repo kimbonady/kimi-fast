@@ -1,6 +1,10 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
 #include "b18_batch.h"
+#include "l18_finch.h"
+#if KIMI_L18_FINCH
+#include "ast_jet_scope.h"
+#endif
 #include "wide_copy_step.h"
 #include "batch_plan_digest.h"
 #include "../sched_v7/page_restore.h"
@@ -4222,6 +4226,12 @@ struct C1ShardedPass {
     }
 
     KimiFastStatus record(bool in_graph, uint32_t dsa_blks_arg, uint32_t own_upper_arg) {
+#if KIMI_L18_FINCH
+        const bool finch = st && e.d_state && l18::eligible(
+            M, e.cfg.world_size, in_graph, with_head, short_suffix, e.tp6_sharded_moe_dense,
+            e.rdma_enabled, e.turbo, e.cms_bf16, e.weights_v7_repacked);
+        AstJetScope scope(finch ? AstJetTag{st, e.d_state, M, true} : AstJetTag{});
+#endif
         stages = ProfileStages{in_graph ? nullptr : prof, st};
         e.build_c1_sharded_descs(&e.d_state->ancestor_mask[0], n_mla_total, st
 #if KIMI_MLA_LOCAL_MIRROR

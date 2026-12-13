@@ -322,7 +322,7 @@ static bool ast_jet_match(const Z2bSeg* segs,uint32_t n,uint32_t K,const KimiSte
                            uint32_t rows,cudaStream_t stream,const Z2bGemvPlan* force) {
     const AstJetTag tag=ast_jet_tag();
     if(force || !state || !stream || stream!=tag.stream || state!=tag.state || rows!=tag.rows ||
-       (rows!=4u && rows!=6u && rows!=8u) || !n || n>Z2B_GEMV_MAX_SEGS) return false;
+       !l18::allowed_rows(rows, KIMI_L18_FINCH && tag.long_c1) || !n || n>Z2B_GEMV_MAX_SEGS) return false;
     uint32_t total=0;
     for(uint32_t i=0;i<n;++i) {
         const auto& w=segs[i].w;

@@ -1,5 +1,6 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
+#include "l18_finch.h"
 #include "slab18.h"
 #include "b18_batch.h"
 #include "short_routed.cuh"
@@ -2319,6 +2320,9 @@ struct EngineInit {
             local_d.opt_flags = fixed_opt_flags | (eng->opt_batch_spec ? (1u << 21) : 0u) |
                                 (nvme_dir_set ? (1u << 26) : 0u) | (kimi::kBatchSamDraft ? (1u << 10) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
+#if KIMI_L18_FINCH
+            if (!eng->turbo) local_d.pf_v7_chunk_m |= kimi::l18::vote;
+#endif
 #ifdef KIMI_HAS_PREFILL_V7
             // The archive owns the selected implementation. Keep separate disk
             // keys until the full output comparison has passed on TP6.
