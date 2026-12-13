@@ -5375,7 +5375,8 @@ struct BatchStep {
             if (btot_lim > n_dec) {
                 uint32_t k_alloc[DSPARK_MULTI_KV_SLOTS] = {};
 #if KIMI_B18_POLICY
-                bool use_policy = n_dec >= 2 && n_dec == n_active;
+                const bool policy_batch = b18::active(n_dec, engine.turbo != nullptr);
+                bool use_policy = policy_batch && n_dec == n_active;
                 for (uint32_t e = 0; use_policy && e < n_dec; ++e)
                     use_policy = engine.batch_seqs[candidates[e].seq_id].temp == 0.0f;
                 if (use_policy) {
@@ -5455,6 +5456,14 @@ struct BatchStep {
                     }
                     inputs.dspark_synced_stream = true;  // Stream is now synchronized after tree readback
                     const bool shared = engine.active_seq_count() >= 2u;
+                    const auto publish_tree = [&](uint32_t q, uint32_t sid) {
+                        if (batch_trees[q].num_nodes >= 2u) {
+                            seq_tree_idx[sid]     = int32_t(q);
+                            inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;
+                            inputs.seq_parents_ptrs[sid] = batch_trees[q].parents;
+                            inputs.seq_tokens_ptrs[sid]  = batch_trees[q].tokens;
+                        }
+                    };
                     for (uint32_t q = 0u; q < num_spec_reqs; q++) {
                         uint32_t sid = req_sids[q];
                         auto& m = engine.batch_seqs[sid];
@@ -5462,20 +5471,19 @@ struct BatchStep {
                         clamp_tree_rows(batch_trees[q], req_rows[q]);
                         fuse_copy_draft(q, sid, req_rows[q], dreqs[q].anchor_pos, shared);
 #if KIMI_B18_POLICY
+                        if (!b18::scope || policy_batch) continue;
+#endif
+                        publish_tree(q, sid);
                     }
+#if KIMI_B18_POLICY
+                    // Keep the original two-pass publication inside the trial.
+                    // Excluded batches already published in the stock loop.
                     if (use_policy)
                         b18::waterfill(n_dec, num_spec_reqs, req_sids, batch_trees, seq_sam_mask,
                                        sched_v7_current_epoch(engine.sched));
-                    for (uint32_t q = 0u; q < num_spec_reqs; q++) {
-                        const uint32_t sid = req_sids[q];
+                    if (!b18::scope || policy_batch)
+                        for (uint32_t q = 0u; q < num_spec_reqs; ++q) publish_tree(q, req_sids[q]);
 #endif
-                        if (batch_trees[q].num_nodes >= 2u) {
-                            seq_tree_idx[sid]     = int32_t(q);
-                            inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;
-                            inputs.seq_parents_ptrs[sid] = batch_trees[q].parents;
-                            inputs.seq_tokens_ptrs[sid]  = batch_trees[q].tokens;
-                        }
-                    }
 #if KIMI_BATCH_OVERDRAFT_LOG
                     const int32_t orc = overdraft_for_log(dreqs, req_sids, num_spec_reqs);
                     if (orc != KIMI_BATCH_OK) return orc;
@@ -5590,7 +5598,7 @@ struct BatchStep {
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
 #if KIMI_B18_POLICY
         // Every rank checks the final row counts, token IDs and ancestry.
-        det_plan_sync = det_plan_sync || (n_dec >= 2u && n_pf == 0u);
+        det_plan_sync = det_plan_sync || (n_pf == 0u && b18::active(n_dec, engine.turbo != nullptr));
 #endif
 
         // Serving drafts and copies stop at page boundaries. A decoder starting a

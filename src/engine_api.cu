@@ -2381,7 +2381,7 @@ struct EngineInit {
 #if KIMI_B18_POLICY
             static_assert(kimi::KimiEngine::batch_spec_max_bseq < 16u);
             // Agreed on the wire. Fingerprint projects fixed limits over the low 16 bits.
-            local_d.batch_spec_cfg |= kimi::b18::startup_tag;
+            local_d.batch_spec_cfg |= kimi::b18::startup_tag(eng->turbo != nullptr);
 #endif
         }
         fill_digest_extension();

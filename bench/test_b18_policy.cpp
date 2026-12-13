@@ -21,15 +21,24 @@ void votes() {
     StartupDigest d{};
     d.batch_spec_cfg = 8u | (64u<<8u) | (1024u<<16u);
     StartupDigestCacheKey k{0u,6u,5u,16u,0u};
-    auto mine=d;
-    mine.batch_spec_cfg |= b18::startup_tag;
-    for (uint32_t m=0; m<=6; ++m) {
-        auto other=d;
-        if (m) other.batch_spec_cfg |= (8u+m)<<4u;
-        assert(startup_records_match(mine, other) == (m == b18::mode));
-        const auto a=startup_digest_fingerprint_input(mine,k);
-        const auto b=startup_digest_fingerprint_input(other,k);
-        assert(!std::memcmp(&a,&b,startup_digest_fingerprint_bytes(mine)));
+    for (bool turbo : {false,true}) {
+        // Also carry independent prefill, short and long decode trial votes.
+        d.pf_v7_chunk_m = 4096u | (turbo ? 0x29900000u : 0x10000000u);
+        auto mine=d;
+        mine.batch_spec_cfg |= b18::startup_tag(turbo);
+        const bool stock = turbo && KIMI_B18_C4 == 1;
+        const auto expected = stock ? 0u : KIMI_B18_C4 ? 7u : uint32_t(b18::mode);
+        for (uint32_t m=0; m<=7; ++m) {
+            auto other=d;
+            if (m) other.batch_spec_cfg |= (8u+m)<<4u;
+            assert(startup_records_match(mine, other) == (m == expected));
+            const auto a=startup_digest_fingerprint_input(mine,k);
+            const auto b=startup_digest_fingerprint_input(other,k);
+            assert(!std::memcmp(&a,&b,startup_digest_fingerprint_bytes(mine)));
+            assert(a.pf_v7_chunk_m == d.pf_v7_chunk_m);
+        }
+        for (uint32_t c=1; c<=16; ++c)
+            assert(b18::active(c,turbo) == (!stock && c >= (KIMI_B18_C4 ? 4u : 2u)));
     }
 }
 

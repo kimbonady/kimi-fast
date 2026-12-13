@@ -6,11 +6,30 @@
 #ifndef KIMI_B18_POLICY
 #define KIMI_B18_POLICY 0
 #endif
+// Scope policy 3 to batches with at least four decoders. 1 leaves Turbo
+// unchanged. 2 enables the same gate for standard and Turbo engines.
+#ifndef KIMI_B18_C4
+#define KIMI_B18_C4 0
+#endif
+#if KIMI_B18_C4 && KIMI_B18_POLICY != 3
+#error "KIMI_B18_C4 requires KIMI_B18_POLICY=3"
+#endif
 namespace kimi::b18 {
 constexpr auto mode = (KIMI_B18_POLICY);
 static_assert(std::is_integral_v<decltype(mode)> && !std::is_same_v<decltype(mode), const bool> &&
               mode >= 0 && mode <= 6, "KIMI_B18_POLICY must be an integer in [0,6]");
-constexpr uint32_t startup_tag = mode ? (8u + mode) << 4u : 0u;
+constexpr auto scope = (KIMI_B18_C4);
+static_assert(std::is_integral_v<decltype(scope)> && !std::is_same_v<decltype(scope), const bool> &&
+              scope >= 0 && scope <= 2, "KIMI_B18_C4 must be an integer in [0,2]");
+constexpr bool enabled(bool turbo) { return mode && !(scope == 1 && turbo); }
+constexpr bool active(uint32_t decoders, bool turbo) {
+    return enabled(turbo) && decoders >= (scope ? 4u : 2u);
+}
+// The high nibble of the first batch_spec_cfg byte is wire-only. Codes
+// 9..14 are the original policy trials. Code 15 is the scoped policy.
+constexpr uint32_t startup_tag(bool turbo) {
+    return enabled(turbo) ? ((scope ? 15u : 8u + mode) << 4u) : 0u;
+}
 
 #if KIMI_B18_POLICY
 // 1/2 build K=2/3 respectively. 3/4/5/6 build identical proposals, then

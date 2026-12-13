@@ -46,6 +46,7 @@ done
 | Switch | Scope | First comparison |
 |---|---|---|
 | `KIMI_B18_POLICY` | Greedy verification. Modes 1 and 2 propose K=2 and K=3. Modes 3 and 6 use scored and round-robin allocation at the same cap. Mode 4 is adaptive. Mode 5 limits wide batches to 28 rows. | At C=16 compare 0, 6, 3 and 0 again. Repeat at C=8. |
+| `KIMI_B18_C4` | With policy 3, scope 1 enables BR3 at four or more decoders in standard mode only. Scope 2 includes Turbo. Zero preserves the original trial. Smaller batches use stock allocation and plan synchronization. | Run `python3 -B bench/test_b18_c4.py`. Check C=2,3 against stock and C=4,8,16 against BR3. |
 | `KIMI_B18_SLOTS` | Up to 16 compatible requests per draft launch, still limited to 16 draft rows and 64 pending taps. KV allocation stays fixed. | Compare 0 and 1 at C=16 and K=2. K=3 still requires two full groups before trimming. |
 | `KIMI_B18_PREFILL` | Fresh greedy 32–127-token prompts without prefix hits, interleaved with decode. | Compare short waves, mixed lengths and admission refusals. Record TTFT and longest decode gap. |
 | `KIMI_B18_ALTO` | Standard TP6, eligible greedy trees, graph sizes 8/10/12/16 or eager rows 17–48. | Check both hint windows with fixed trees. |
