@@ -6939,12 +6939,12 @@ struct T15Fold {
 #if KIMI_P18_FP8
 // Compare all FP32 output words and both pairs of fallback flags. The two
 // schedules run with separate scratch on the same input and use the same Down.
-static bool t15_p18(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, const std::vector<float>& pf) {
+static bool t15_p18(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, const std::vector<float>& pf, uint32_t offset=0) {
     const auto flags = t10_d2h(c.d_trace, 4u);
     MoeAbCall ref{};
-    ref.x = c.d_lat;
-    ref.ids = c.d_tids;
-    ref.gates = c.d_tg;
+    ref.x = c.d_lat + size_t(offset)*KIMI_ROUTED_HIDDEN;
+    ref.ids = c.d_tids + size_t(offset)*KIMI_TOP_K;
+    ref.gates = c.d_tg + size_t(offset)*KIMI_TOP_K;
     ref.blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
     ref.compact = L.moe_layout == kimi::MoeLayout::Compact;
     ref.out = c.d_of2;
@@ -6963,6 +6963,7 @@ static bool t15_p18(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, const std
 }
 #endif
 
+static bool t15_ab = false;
 static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold& fold, bool& repro_ok) {
     bool ok = kimi_v7::launch_moe_v7_verify_signs(static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), c.d_meta, true, true,
                                                   c.stream, L.moe_layout);
@@ -6986,9 +6987,16 @@ static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold
         const std::vector<float> pf = t10_d2h(c.d_of, n), pf2 = t10_d2h(c.d_of2, n);
         repro_ok &= std::memcmp(pf.data(), pf2.data(), n * 4) == 0;
 #if KIMI_P18_FP8
+        const auto trace = t10_d2h(c.d_trace, 4u);
         if (!t15_p18(c, L, M, pf)) {
             fprintf(stderr, "  FP8 stock comparison failed on shard %u M=%u\n", r, M);
             return false;
+        }
+#endif
+#if KIMI_P18_FP8
+        if (t15_ab) {
+            printf("[15ab] shard=%u rows=%u flags=%u,%u,%u,%u stock_equal_bytes=%zu\n",
+                   r,M,trace[0],trace[1],trace[2],trace[3],n*4);
         }
 #endif
         fold.rel_partial[mi][r] = compare_f32(pe.data(), pf.data(), n).rel_l2;
@@ -6999,6 +7007,9 @@ static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold
     return ok;
 }
 
+// 15ab keeps the unmodified test 15 available. Compare the raw fixture to stock
+// with identical chunk boundaries, then independently force positive FP8
+// coverage using bounded test activations with the real routes and weights.
 static bool t15_layer(T15Ctx& c, const std::string& model_dir, uint32_t l, const std::vector<float>& h,
                       bool first_layer) {
     std::vector<kimi::LoadedLayer> sh(T15_RANKS);
@@ -7012,7 +7023,14 @@ static bool t15_layer(T15Ctx& c, const std::string& model_dir, uint32_t l, const
         fprintf(stderr, "  ERROR: upstream (down_proj / router) of layer %u failed\n", l);
         ok = false;
     }
-    if (ok) {
+    for (unsigned pass=0; ok && pass<(t15_ab ? 2u : 1u); ++pass) {
+        if (pass) {
+            std::vector<__nv_bfloat16> bounded(size_t(T15_MAX_M)*KIMI_ROUTED_HIDDEN);
+            std::mt19937 rng(180u+l);
+            for (auto& x : bounded) x = __float2bfloat16_rn((int(rng() & 65535u)-32768) / 65536.f);
+            CHECK_CUDA(cudaMemcpy(c.d_lat, bounded.data(), bounded.size()*2, cudaMemcpyHostToDevice));
+        }
+        if (t15_ab) printf("[15ab] layer=%u fixture=%s\n", l, pass ? "bounded" : "raw");
         T15Fold fold{};
         bool repro_ok = true;
         std::vector<kimi_v7::MoeV7SignMeta> metas(T15_RANKS);
@@ -7045,6 +7063,7 @@ static bool t15_layer(T15Ctx& c, const std::string& model_dir, uint32_t l, const
                                                   true, c.stream, sh[0].moe_layout);
         for (uint32_t mi = 0; mi < T15_NM; mi++) {
             const uint32_t M = T15_MS[mi];
+            if (t15_ab && !pass) continue;
             const T15Times te = t15_time(c, sh[0], M, 0u, ok);
             printf("  [L%u M=%4u r0 time ms] exact fc1 %.3f down %.3f moe %.3f", l, M, te.fc1, te.down, te.whole);
             if (c.variant != 0u) {
@@ -7058,7 +7077,30 @@ static bool t15_layer(T15Ctx& c, const std::string& model_dir, uint32_t l, const
         if (c.variant != 0u) {
             printf("  [L%u] FP8 outputs bitwise reproducible on every shard: %s\n", l, repro_ok ? "yes" : "NO");
             ok &= repro_ok;
-            if (first_layer) {
+#if KIMI_P18_FP8
+            if (t15_ab && first_layer) {
+                uint32_t offset=0;
+                for(uint32_t n : {903u,512u,256u,135u}) {
+                    ok &= t15_launch(c,sh[0],n,c.d_of,c.variant,nullptr,nullptr,offset);
+                    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+                    const bool fallback=t15_fallback_fired(c);
+                    ok &= t15_p18(c, sh[0], n, t10_d2h(c.d_of+size_t(offset)*KIMI_ROUTED_HIDDEN,
+                                                        size_t(n)*KIMI_ROUTED_HIDDEN), offset);
+                    printf("[15ab] segment=%u+%u fallback=%u stock_ok=%u\n",offset,n,unsigned(fallback),unsigned(ok));
+                    if(pass) ok &= !fallback;
+                    if(n!=903u) offset+=n;
+                }
+            }
+#endif
+            if (pass) {
+                ok &= masks_equal;
+                for (uint32_t mi=0;mi<T15_NM;mi++) {
+                    ok &= fold.fallbacks_f[mi]==0 && fold.fallbacks_e[mi]==0;
+                    for (uint32_t r=0;r<T15_RANKS;r++)
+                        ok &= std::isfinite(fold.rel_partial[mi][r]) && fold.rel_partial[mi][r]>0;
+                }
+            }
+            if (first_layer && (!t15_ab || pass)) {
                 bool traced = true;
                 const uint64_t rows = t15_row_local(c, sh[0], ok, traced);
                 printf("  [L%u FP8 [512,256,135]] one launch vs per part differing rows=%llu, fallback traced=%d "
@@ -7720,7 +7762,10 @@ int main(int argc, char** argv) {
     printf("===========================================================================\n");
 
     // `test_prefill_v7 <model_dir> 15 [layer ...]` runs only test 15; it loads its own layers (all six shards).
-    if (argc > 2 && std::string(argv[2]) == "15") {
+#if KIMI_P18_FP8
+    t15_ab = argc > 2 && std::string(argv[2]) == "15ab";
+#endif
+    if (argc > 2 && (std::string(argv[2]) == "15" || t15_ab)) {
         std::vector<uint32_t> layers;
         for (int i = 3; i < argc; i++) {
             const unsigned long v = std::strtoul(argv[i], nullptr, 10);
@@ -7735,7 +7780,7 @@ int main(int argc, char** argv) {
         CHECK_CUDA(cudaStreamCreate(&st15));
         const bool ok15 = test_turbo_fp8_moe_v7(model_dir, layers, st15);
         CHECK_CUDA(cudaStreamDestroy(st15));
-        printf("\nSUMMARY: [15] turbo_fp8_moe=%s\n", ok15 ? "PASS" : "FAIL");
+        printf("\nSUMMARY: [%s] turbo_fp8_moe=%s\n", t15_ab ? "15ab" : "15", ok15 ? "PASS" : "FAIL");
         return ok15 ? 0 : 1;
     }
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
