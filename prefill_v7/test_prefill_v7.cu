@@ -6653,6 +6653,9 @@ static bool prefill_selector_known(int argc, char** argv) {
     if (argc <= 2) return true;
     const std::string s = argv[2];
     if (s == "11") return argc <= 4;  // 11 [routes.u32]
+#if KIMI_P18_FP8
+    if (s == "15ab") return true;
+#endif
     if (s == "15") return true;       // 15 [layer ...]
 #if KIMI_PACKED_PREFILL
     if (s == "22") return argc <= 3 || std::string(argv[3]) == "full";  // 22 [full]
