@@ -6,12 +6,151 @@ release.
 | | |
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
-| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.6.0`, `v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
+| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.7.0`, `v1.6.0`, `v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
 | **Versions** | **`kimi-fast v1.6.0`**, measured on the release build **`23f770d`**, with the release candidate **`b3254c3`** and **`af23458`** where noted (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` on all 6 nodes, sha256 checked before every boot; image input with `vision.kimi` on rank 0). **`v1.5.2`** was measured on its final release code and **`v1.5.1`** on commit **`9527655`** (same procedure) |
 | **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
+
+## v1.7.0 measurements
+
+Measured on 12 and 13 December 2026 on six DGX Sparks with the k1p5 DSpark drafter.
+The code for the measured candidate has Git tree `f81ab98e69ae365cea82eb06355d7dbcb6c86dbb` before the release documentation.
+All ranks ran the same library and server. We used the in-memory prefix cache.
+The default comparison uses the same workload on the development baseline `c822316`
+and the release candidate. Both include the earlier prefill communication work.
+These are separate server starts. No speedup from earlier experiments is added to the measured change.
+
+### Single stream
+
+`speedbench` 0.3.0 quick, temperature zero, low reasoning effort, 160 tokens,
+30 measured requests and two repeat checks. Both modes passed 30/30 quality questions
+and repeated both checks with identical output.
+
+| Build | Median tok/s | Geometric mean tok/s | Median first token, ms |
+|---|---:|---:|---:|
+| Default baseline | 35.18 | 35.89 | 482.0 |
+| Default | 38.23 | 38.95 | 467.4 |
+| `--turbo` | 46.34 | 46.80 | 498.6 |
+
+| Category | Default baseline tok/s | Default tok/s | Median change |
+|---|---:|---:|---:|
+| prose | 33.78 | 38.52 | +14.0% |
+| code | 36.43 | 39.25 | +7.7% |
+| agentic | 38.35 | 39.81 | +3.8% |
+| structured | 44.21 | 47.61 | +7.7% |
+| multilingual | 34.77 | 37.73 | +8.5% |
+| longctx | 31.96 | 33.71 | +5.5% |
+
+Within this quick test the eight short prose requests reached 38.52 tok/s median
+and 37.95 tok/s pooled in default mode. With `--turbo` they reached
+44.11 tok/s median and 43.97 tok/s pooled. Pooled throughput
+uses the completion count minus one per request, divided by the summed time from the first to
+the last event carrying generated text. The client assumes one token in the first event because
+per-event token counts were unavailable. Wall time also includes the prompt and stream close.
+
+Most characters in the short test come from reasoning. We also allowed up to 4,096 tokens for each
+of 18 prose requests. 18 of 18 reached a normal stop with visible content.
+Median decode throughput went from 34.92 to 38.05 tok/s.
+Total decode tokens divided by total decode time went from 34.16 to 36.85 tok/s.
+Total elapsed time for these requests went from 568.27 to 527.33 s.
+All 22/22 outputs including the four repeats matched.
+Server logs showed zero reused prompt tokens in the measured prose requests.
+
+### Load and image checks
+
+Two fresh default-mode starts used one 60-second `speedbench load` window at each concurrency,
+with up to 256 output tokens per request. Block throughput includes the time to finish pending
+requests. The first two rows are from the first start. The next two rows are from the second.
+
+| Concurrent requests | Completed | Failures | Block tok/s | Median first token, ms |
+|---|---:|---:|---:|---:|
+| 8 | 20 | 0 | 64.75 | 2626.3 |
+| 16 | 27 | 0 | 73.75 | 8721.3 |
+| 8 | 19 | 0 | 63.98 | 2103.7 |
+| 16 | 26 | 0 | 72.43 | 9056.5 |
+
+Two additional starts used the same code before the last private-page accounting fix.
+The order was before, after, after, before. Pooled throughput divides total output tokens
+by the two block durations added together. The output columns show how often the same
+build reproduced a reply on common prompt IDs and lengths. The last column counts replies
+that were consistent within each build but different between builds across all four starts.
+
+| Concurrency | Before, tok/s | After, tok/s | Same within before | Same within after | Different only across builds |
+|---|---:|---:|---:|---:|---:|
+| 8 | 63.82 | 64.37 | 19/19 | 12/19 | 0/19 |
+| 16 | 73.81 | 73.09 | 3/27 | 12/26 | 0/26 |
+
+These windows let each client send its next prompt as soon as its current request finishes.
+The number of requests, arrival order and batch composition can change between runs.
+The server reported zero reused prompt tokens in these timed requests. This test checks
+behavior under load. It cannot establish deterministic output across concurrent schedules.
+
+After load, the in-memory pressure test reproduced 12/12 cached replies.
+A PNG containing a two-part text label was transcribed correctly on 2/2 requests
+after stripping surrounding whitespace. This covers one image and a repeat, with no speed claim.
+
+### Cold and cached prefill
+
+`speedbench longctx` requested 32,768 tokens. The actual prompts averaged about 36,024 tokens.
+Each start used two cold requests and one cached repeat of each, with a 256-token decode limit.
+Request digests matched across starts. The table shows both individual cold rates and the
+benchmark's prompt-token count divided by median time to first token. The last column measures
+generation after the prompt.
+
+| Default start | Cold pair, tok/s | Prefill tok/s | Cold TTFT, s | Cached TTFT, s | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| Baseline, 92 layers | 947.3 / 949.1 | 948.2 | 37.993 | 0.595 | 27.474 |
+| First start, 92 layers | 1030.1 / 1024.9 | 1027.5 | 35.060 | 0.515 | 27.295 |
+| After full suite, 90 layers | 1022.4 / 1023.2 | 1022.8 | 35.222 | 0.526 | 27.490 |
+
+After the full suite, prefill changed by +7.9% and time to first token fell by
+2.771 s versus the baseline. The cached requests reused
+about 35,968 tokens. Output digests, stop reasons and cache lengths agreed on
+all four requests in each comparison. The router plan depends on free memory and the number
+of replicated layers. This sample covers two cold prompts per start.
+
+A separate Turbo run with 0/92 router layers replicated processed about 36,022 tokens at
+961.6 and 961.0 tok/s on cold requests
+(961.3 tok/s for the pair). The median cached first-token time was
+0.556 s. This run used a separate prompt generator configuration
+without per-request digests. The default table above uses matched request digests.
+
+### Verification
+
+Default mode matched all 32 quick outputs including repeats and all 30 answers in the quality guard.
+In a separate instrumented run, the selected tree positions changed for
+940/1,590 rows per GPU.
+For the accepted path, digests matched in 9,540 comparisons each
+of logits, hidden states and drafter inputs. The staged KDA, convolution, MLA and DSA states
+matched in 9,504 comparisons each. Terminal rows without staged
+pairs are excluded from those four counts.
+
+Across 20 prefill chunks with 72,154 fresh positions,
+the observed routing choices and weights, newly written cache rows, recurrent states,
+drafter inputs and sampled logits agreed with the control. This comparison checks the
+instrumented data on these prompts. It does not cover every state on arbitrary requests.
+
+On a separate RAM prefix-cache stress test, 6 cold replays matched on both builds.
+After 48 pressure requests the baseline reproduced 0/12 cached answers and the release candidate
+reproduced 12/12. The test did not use an NVMe cache.
+
+| Check | Default | `--turbo` |
+|---|---:|---:|
+| Tool names and arguments, HTTP | 8/8 | 8/8 |
+| Tool names and arguments, streaming | 8/8 | 8/8 |
+| Header reproductions, letter O and digit 0 | 5/5 each | 5/5 each |
+| RealMark lane 1, tasks completed | 16/16 | 16/16 |
+| RealMark lane 1, character-exact tasks | 15/16 | 15/16 |
+| RealMark stream and client agree | 48/48 | 48/48 |
+| RealMark reported `valid` | `false` | `false` |
+
+Both modes retrieved 5/5 values at 31,855 tokens
+and 5/5 at 126,895 tokens, without adding numbers.
+
+The RealMark comparison uses `ripal-v19` with one lane. The only inexact task in each run was task 8 (reversing words). The default run had one character edit and Turbo had two. The corresponding baselines made the same edits.
+Warmup and workload-mix checks passed. Both runs failed the correctness check. Treat the task counts as diagnostic data. These runs do not establish an official benchmark score.
 
 ## `v1.6.1` (2026-12-12)
 

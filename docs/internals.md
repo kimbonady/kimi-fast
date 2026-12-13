@@ -564,12 +564,19 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 ## Default build switches
 
-**In short:** the switches in the table below (except `KIMI_IRLS_FIRST_REFIT`, a value) are listed in
-`KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) and default to `1` in their own headers, so a plain `make` builds the
-measured `v1.7.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
-`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last row is new in
-`v1.7.0`, the eight before it in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
-[v151-switches.md](v151-switches.md).
+The top-level Makefile combines two sets of build settings in `v1.7.0`.
+
+- The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
+  The final row covers `KIMI_PREFILL_COMM_OPT`. It is already present in the development baseline
+  used in the [paired comparison](benchmarks.md#v170-measurements).
+- For a standard prefill build, `KIMI_170_DEFAULTS` in the top-level Makefile supplies 24 additional
+  flags. They select the projection and KDA kernels, the routed expert layout, the draft proposal and
+  verification schedules, the RAM cache page bindings and the router memory plan.
+  Use [a clean build](running.md#release-build-settings) to switch profiles.
+  `KIMI_PREFILL_V7=0` omits these defaults. Passing `EXTRA_CXXFLAGS=` also omits them.
+  Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
+
+The [switch reference](v151-switches.md) covers the earlier startup and cache settings.
 
 | Switch | Default (`1`) | Same bytes as `0` | Agreed by |
 |---|---|---|---|

@@ -264,9 +264,10 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.6.0
+git checkout v1.7.0
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
+unset EXTRA_CXXFLAGS
 # Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
 make -j$(nproc)
 
@@ -293,12 +294,29 @@ done
 
 ### Release build settings
 
-- A plain `make` builds the `v1.6.0` default configuration. Nothing has to be passed to `make`.
-- Every switch in `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) can be turned off with `-D<NAME>=0`, for example
-  `make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0` for the `v1.5.1` wide verify kernels.
-  `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off for A/B runs
-  ([internals.md](internals.md#default-build-switches)).
-- All 6 ranks must use the same build.
+Build from a clean checkout. The top-level Makefile selects the `v1.7.0` profile with a plain `make`.
+It passes `KIMI_170_DEFAULTS` to the engine and its subprojects. An explicit `EXTRA_CXXFLAGS`, even an empty
+one, replaces this profile. Remove any inherited value when building the release.
+
+```bash
+unset EXTRA_CXXFLAGS
+make clean
+make -j"$(nproc)"
+(cd front && cargo build --release --locked)
+```
+
+Use the same library and front on all six ranks. For a build experiment, clean first and include
+`$(KIMI_170_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only
+build uses `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` with the matching Rust feature
+setting, `cargo build --release --locked --no-default-features` from `front/`.
+Older examples of standalone `EXTRA_CXXFLAGS=...` below select independent configurations.
+See [build settings](internals.md#default-build-switches) for the differences.
+
+Each rank accounts for the sharded draft head already in memory. In default mode the engine selects
+the largest prefix of router layers that fits on all six ranks. Turbo uses the full set or falls back
+to the shared weights when only those fit. Check the startup log for `router_layers` or
+the full and shared-only replica messages. Free memory at startup can affect prompt speed even with
+the same binaries. Check the actual layer count before comparing two machines.
 
 Since `v1.6.0` the three serving switches default to `1`. In `v1.5.2` they were opt-in because of the review
 findings below; five further review rounds fixed them for `v1.6.0`. With them on, the `28`-request follow-up workload
@@ -329,8 +347,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.6.0                    # next to the build checkout
-git clone --branch v1.6.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.7.0                    # next to the build checkout
+git clone --branch v1.7.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -433,7 +451,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.6.0 launch profile
+# Recommended v1.7.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -458,6 +476,15 @@ RANK=0
 - With the recommended profile you get `C=1..16` continuous batching and a 256-token prefix cache.
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
+
+### Upgrading to `v1.7.0`
+
+Build both binaries from a clean checkout with the [release settings](#release-build-settings).
+Stop all six ranks before replacing the library and server together. Install the same pair on every
+node. Keep the existing `pack_v6` weights. If you use images, check which rank loaded the tower and
+verify that `/v1/models` reports vision support. Check the router replica plan in the startup log.
+The prefill measurements depend on how many layers fit. The [measured configuration](benchmarks.md#v170-measurements)
+used the in-memory prefix cache. The optional NVMe cache was outside that test.
 
 ### Upgrading to `v1.6.0`
 
@@ -799,7 +826,7 @@ second image request waits for it (in single-stream mode an image request runs a
 ([internals.md](internals.md#image-input)). Video clips are not accepted yet. The answers were checked on synthetic
 images only, not on real-world photographs ([benchmarks.md](benchmarks.md#v160-results)).
 
-**Text-only builds.** `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
+**Text-only builds.** `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` and
 `cargo build --release --locked --no-default-features`. The engine library then does not link cuBLAS, and
 `kimi-serve` does not need libpng. Without `vision.kimi`, a default build runs the same text-path device code as a
 text-only build.

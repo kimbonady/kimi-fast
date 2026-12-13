@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.7.0](#v170-2026-12-13) | 2026-12-13 | — | **`38.23 / 38.95`** (opt-in `--turbo` **`46.34 / 46.80`**) | Faster single-stream decode and prefill, RAM prefix-cache fix, memory-aware router and vision placement |
 | [v1.6.1](#v161-2026-12-12) | 2026-12-12 | — (not reported) | default unchanged (same device code as `v1.6.0`) | Patch release for `--turbo` tool calls: rows pinned by the special-token guard no longer use up the expert budget of the other draft rows, so no control token lands inside a tool-call header with thinking disabled (reproducers `0/5` → `5/5`, `8`-call set `7/8` → `8/8` over HTTP and SSE, hard `64`-call probe `56/64` → `64/64`); new tool-call gate in the `--turbo` release checks; default mode unchanged; new `--turbo` startup agreement and NVMe prefix-cache key |
 | [v1.6.0](#v160-2026-12-11) | 2026-12-11 | — (not reported) | **`35.16` / `35.98`** *(opt-in `--turbo`: **`45.70` / `45.52`**)* | Image input (base64 PNG / JPEG with a one-time `vision.kimi` pack), three prefix-cache serving features on by default, adaptive wide-copy bets (lossless: RealMark lane 1 `948.2 → 979.1` points, `-3.9%` wall time), new prefill DSA thresholds (cold prefill `+2.0%` to `+4.2%` at `14K–58K` tokens), two-tier local MLA mirror to `32,768` tokens (one-stream step at `32K` `85.2 → 81.8 ms`, `270` instead of `432 MiB` per rank), adaptive draft-row expert pruning with a special-token guard in `--turbo` (`quick` `+4.9%`, RealMark lane 1 `972.9 → 991.5` points at `42.1 tok/s` in `461.3 s`); default `quick` `+0.1%`, `speedbench load` `C=16` `72.6 → 74.1 tok/s`; `30/30` guard in both modes; new startup agreement and NVMe prefix-cache keys |
 | [v1.5.2](#v152-2026-12-11) | 2026-12-11 | — (not re-measured) | **`35.14` / `35.82`** *(opt-in `--turbo`: **`43.58` / `44.29`**)* | Intermediate release: wide verify steps on the decode kernels by default, local MLA mirror from `2,304` tokens, L2 prefetch while collectives wait, leaner prefill and fused decode norms; one-stream step `2.2–3.9 ms` shorter at `2.3K–6.5K` context, `speedbench load` `C=2..16` `+4.9%` to `+11.3%` tok/s with `26–66%` shorter median TTFT (`C=16`: `11.1 → 3.77 s`), cold `32K` prefill `917.2 tok/s` (`+1%`), RealMark lane 1 `940.8 → 948.2` (`--turbo` `972.9`); `quick` `-0.2%` (`27/30` outputs identical to `v1.5.1`); `30/30` guard in both modes; new default NVMe prefix-cache key |
@@ -45,9 +46,39 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.5.2 --turbo`** *(opt-in, lossy)* | — | **`43.58` / `44.29`** | `40.45` | `47.00` | `48.51` | `47.58` | `501.6 ms` / `637.1 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v152_turbo_quick.json`](results/kimi_fast_v152_turbo_quick.json) |
 | **`kimi-fast` `v1.6.0`** | — | **`35.16` / `35.98`** | **`33.89`** | **`36.41`** | `38.45` | `44.02` | **`486.5 ms`** / `635.8 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v160_quick.json`](results/kimi_fast_v160_quick.json) |
 | **`kimi-fast` `v1.6.0 --turbo`** *(opt-in, lossy)* | — | **`45.70` / `45.52`** | **`43.39`** | `46.82` | `46.30` | **`52.19`** | `498.7 ms` / **`633.4 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v160_turbo_quick.json`](results/kimi_fast_v160_turbo_quick.json) |
+| `kimi-fast v1.7.0` | — | `38.23 / 38.95` | `38.52` | `39.25` | `39.81` | `47.61` | `467.4 ms` / `613.9 ms` | `30/30` (`2/2` sent.) | — |
+| `kimi-fast v1.7.0 --turbo` | — | `46.34 / 46.80` | `44.11` | `49.01` | `50.69` | `54.81` | `498.6 ms` / `644.9 ms` | `30/30` (`2/2` sent.) | — |
 
 ¹ The archived `v1.5.2` default-mode file is a second boot of the same binaries. Its outputs equal those of the release
 boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that run's JSON was not kept.
+
+---
+
+## v1.7.0 (2026-12-13)
+
+On six DGX Sparks the 30-prompt quick test reached a median of **38.23 tok/s** by default
+and **46.34 tok/s** with opt-in `--turbo`. Short prose went from 33.78
+to 38.52 tok/s against the development baseline `c822316`. With up to 4,096 tokens per
+prose request the median went from 34.92 to 38.05 tok/s.
+
+- **Decode.** The short-context drafter adjusts the proposal order and sizes the verification tree
+  using measured costs. The full model still verifies proposed tokens in default mode. Smaller
+  verification steps use specialized kernels and overlap weight reads with communication.
+- **Prefill.** Projection, KDA and expert kernels reuse intermediate work. Long prompts with a
+  supported tokenizer can be split at verified boundaries for parallel tokenization. Each rank
+  accounts for the resident draft head. The default engine replicates the common number of router
+  layers that fits in memory. In the paired long-context test, cold prefill went from
+  948.2 to 1022.8 tok/s at about 36,024 tokens.
+- **RAM prefix cache.** The scheduler keeps recurrent checkpoints bound to the corresponding KV pages.
+  The scheduler now counts detached private pages until their work is complete.
+  Under eviction pressure, cached replays matching the cold answer went from 0/12 to 12/12.
+- **Image input.** Ranks with a matching image encoder choose the eligible rank with the most free memory.
+- **Checks.** Both modes passed 30/30 quality questions and 8/8 tool calls over both HTTP and streaming.
+  Both completed 16/16 tasks on RealMark lane 1, with 15/16 exact in default mode and
+  15/16 exact in Turbo. The runner returned `valid=false`. These counts are diagnostic only.
+
+See [benchmark methods and limits](docs/benchmarks.md#v170-measurements) and
+[release build settings](docs/running.md#release-build-settings). The two binaries must match across ranks.
 
 ---
 

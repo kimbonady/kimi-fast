@@ -84,6 +84,18 @@ Measured directly on the 6× DGX Spark cluster (separate from the `results/` `sp
 
 ## 4. Reproducibility
 
+In `v1.7.0` a different draft tree can lead to the same committed tokens. Default mode still requires
+the full target model to verify each proposed token. The short-context policy uses measured costs for
+each verification width. It can change the number of steps and the placement of an accepted token in
+the tree. See the [paired checks](benchmarks.md#v170-measurements) for output and internal state coverage.
+
+A reused RAM prefix now keeps each KDA state paired with the physical KV pages of the same evaluation.
+Previously a matching token prefix could point to a different copy after eviction. This fix can change
+a response that previously used a mismatched cache entry. The cache pressure test covers RAM only.
+When the final owner of a private page is released, the scheduler counts the page as pending until
+the relevant GPU work finishes. All ranks must agree on this accounting at startup.
+
+
 What the output of a `T = 0` request depends on, in the default (lossless) mode.
 
 **Guaranteed.** A request that runs alone from admission to its last token (no other request shares any of its
@@ -99,11 +111,10 @@ whether a copy is verified as one wide step depends only on those tokens
 
 - **Concurrency.** When other requests share a step, the step runs batched kernels whose rounding can depend on the
   number of rows and on the other sequences in it. A request's output can change with the traffic running beside it.
-- **The prefix cache.** A hit restores KV pages and a KDA checkpoint that earlier requests computed in their own
-  prefill chunks (a prompt prefilled alone and one prefilled beside others are split at different points), and one
-  hit can combine pages from one request with a checkpoint from another. Chunked prefill is not bit-identical across
-  chunk sizes (section 1), so a run after a hit can differ from a cold run, and from a run whose cached prefix another
-  request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
+- **The prefix cache.** A RAM hit restores KV pages and a KDA checkpoint produced with the earlier request's
+  prefill layout. The scheduler can split the same prompt at different points under load. Different chunk sizes
+  can change rounding (section 1), so even a correctly paired hit can produce a different reply from a cold run
+  or a hit on a prefix that was produced with a different layout. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
   a cold run. Running a follow-up turn's fresh tokens as one pass adds no difference: its published states and outputs
   are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)). Since `v1.6.0` a hit can also
   end inside a partly filled page (partial-tip cache), and a request can wait for another request's prefill of a
@@ -130,7 +141,11 @@ attention on tensor cores and prefill KDA in FP16 ([internals.md](internals.md#-
 Row `0` of every verify step keeps full routing, but the accepted draft tokens and the bonus token come from
 approximate rows, so `--turbo` output can differ from the default mode.
 
-**What is checked for each release** (`v1.6.0`, plus the tool-call gate since `v1.6.1`):
+The [`v1.7.0` comparison](benchmarks.md#v170-measurements) separates finished tasks from character-exact
+results and reports the validity flag returned by RealMark. A finished task can have a character error.
+For the tool-call reproducer we check both the letter O and digit 0 with reasoning disabled.
+
+**Earlier release checks for `v1.6.0` and `v1.6.1`**
 
 | Check | Result |
 |---|---|
