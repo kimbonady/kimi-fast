@@ -1,6 +1,6 @@
 # 1.8 build switches and experiments
 
-A plain `make` builds the `v1.8.0` profile, `KIMI_180_DEFAULTS`. The 13 flags it adds to the
+A plain `make` builds the `v1.8.0` profile, `KIMI_180_DEFAULTS`. The 14 flags it adds to the
 `v1.7.0` profile are listed in [internals.md](internals.md#default-build-switches).
 This page covers the other compile-time switches from the 1.8 cycle. They are experiments.
 They are off by default and are not part of the release profile.

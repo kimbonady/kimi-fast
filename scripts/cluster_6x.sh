@@ -42,7 +42,9 @@
 #   CLUSTER_HTTP_HOST     rank-0 HTTP bind address (default: 127.0.0.1)
 #   CLUSTER_PORT          rank-0 HTTP port         (default: 8199)
 #   CLUSTER_MAX_MODEL_LEN / CLUSTER_KV_TOKENS / CLUSTER_MAX_BATCH_ROWS / CLUSTER_SPEC_LEN
-#                         serving profile (default: 1048576 / 2097152 / 4096 / 8, the v1.3.0 reference)
+#                         serving profile (default: 1048576 / auto / 4096 / 8). CLUSTER_KV_TOKENS=auto (v1.8.0)
+#                         is 1835008 in default mode, which leaves room for all 92 prefill router replicas,
+#                         and 2097152 with --turbo, which keeps them in the GB10 reserve.
 #   CLUSTER_TURBO         1 = pass --turbo to every rank (default: 0)
 #   CLUSTER_EXTRA_ARGS    bash array (--config only) of extra kimi-serve arguments for every rank
 #                         (default: none), e.g. CLUSTER_EXTRA_ARGS=(--nvme-cache-dir /var/cache/kimi-nvme)
@@ -166,7 +168,7 @@ CLUSTER_REQUIRE_PACK="${CLUSTER_REQUIRE_PACK:-1}"
 CLUSTER_HTTP_HOST="${CLUSTER_HTTP_HOST:-127.0.0.1}"
 CLUSTER_PORT="${CLUSTER_PORT:-8199}"
 CLUSTER_MAX_MODEL_LEN="${CLUSTER_MAX_MODEL_LEN:-1048576}"
-CLUSTER_KV_TOKENS="${CLUSTER_KV_TOKENS:-2097152}"
+CLUSTER_KV_TOKENS="${CLUSTER_KV_TOKENS:-auto}"
 CLUSTER_MAX_BATCH_ROWS="${CLUSTER_MAX_BATCH_ROWS:-4096}"
 CLUSTER_SPEC_LEN="${CLUSTER_SPEC_LEN:-8}"
 CLUSTER_TURBO="${CLUSTER_TURBO:-0}"
@@ -228,7 +230,9 @@ validate_config() {
   valid_port "$CLUSTER_PORT" || die "CLUSTER_PORT must be 1..65535 (got '$CLUSTER_PORT')"
   [[ "$CLUSTER_TURBO" == 0 || "$CLUSTER_TURBO" == 1 ]] || die "CLUSTER_TURBO must be 0 or 1"
   [[ "$CLUSTER_REQUIRE_PACK" == 0 || "$CLUSTER_REQUIRE_PACK" == 1 ]] || die "CLUSTER_REQUIRE_PACK must be 0 or 1"
-  for n in CLUSTER_MAX_MODEL_LEN CLUSTER_KV_TOKENS CLUSTER_MAX_BATCH_ROWS CLUSTER_SPEC_LEN \
+  [[ "$CLUSTER_KV_TOKENS" == auto ]] || valid_uint "$CLUSTER_KV_TOKENS" \
+    || die "CLUSTER_KV_TOKENS must be auto or a decimal integer (got '$CLUSTER_KV_TOKENS')"
+  for n in CLUSTER_MAX_MODEL_LEN CLUSTER_MAX_BATCH_ROWS CLUSTER_SPEC_LEN \
            CLUSTER_MEM_FLOOR_MIB CLUSTER_MIN_FREE_GIB CLUSTER_HEALTH_TIMEOUT CLUSTER_STOP_TIMEOUT; do
     valid_uint "${!n}" || die "$n must be a decimal integer without leading zeros (got '${!n}')"
   done
@@ -649,8 +653,10 @@ pid_state "$PID_FILE"; [ "$PSTATE" = running ] || { echo "kimi-serve is no longe
 '
 
 rank_args() {  # rank_args <rank>: kimi-serve arguments after --draft/--model/--lib, into RANK_ARGS
+  local kv="$CLUSTER_KV_TOKENS"
+  if [[ "$kv" == auto ]]; then if [[ "$CLUSTER_TURBO" == 1 ]]; then kv=2097152; else kv=1835008; fi; fi
   RANK_ARGS=(--rank "$1" --peers "$CLUSTER_PEERS" --verbs "$CLUSTER_VERBS"
-    --max-model-len "$CLUSTER_MAX_MODEL_LEN" --kv-cache-tokens "$CLUSTER_KV_TOKENS"
+    --max-model-len "$CLUSTER_MAX_MODEL_LEN" --kv-cache-tokens "$kv"
     --max-batch-rows "$CLUSTER_MAX_BATCH_ROWS" --spec-len "$CLUSTER_SPEC_LEN")
   if [[ "$CLUSTER_TURBO" == 1 ]]; then RANK_ARGS+=(--turbo); fi
   if [[ -n "$GLP_PATH" ]]; then
