@@ -31,10 +31,12 @@ at alpha 1, one run each, against the same build without GLP:
 | Tool calls, HTTP and streaming | 8/8, 8/8 | 8/8, 8/8 | 8/8, 8/8 | 8/8, 8/8 |
 | Quick, median tok/s | 38.50 | 38.82 | 46.63 | 45.54 |
 | Short prose, median tok/s | 38.67 | 37.27 | 44.56 | 43.51 |
-| RealMark lane 1, exact tasks | 15/16 | 15/16 | 15/16 | TBD |
-| RealMark lane 1, wall time, s | 455.7 | 461.4 | 419.0 | TBD |
+| RealMark lane 1, exact tasks | 15/16 | 15/16 | 15/16 | 15/16 |
+| RealMark lane 1, wall time, s | 455.7 | 461.4 | 419.0 | 454.7 |
 
 GLP costs about 2 to 4% of decode speed, mostly because DSpark drafts are accepted a little less often.
+With `--turbo`, GLP also turns off the merged prefill for follow-up turns, so long agentic sessions
+lose more: RealMark took 454.7 s instead of 419.0 s.
 The answers differ from GLP off, as expected.
 
 ## Offline checks
