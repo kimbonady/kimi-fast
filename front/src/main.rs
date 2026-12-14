@@ -35,7 +35,7 @@ fn main() {
 
 // cfg.max_context is a sizing hint. Only an explicit native pool can reduce
 // the sharded 2M floor. Never turn replicated auto sizing into a larger pool.
-fn configure_kv_pool(args: &Args) -> Result<(), String> {
+fn configure_kv_pool(args: &Args) -> Result<u32, String> {
     const KEY: &str = "KIMI_FAST_KV_POOL_TOKENS";
     if let Some(value) = std::env::var_os(KEY) {
         let pool = value
@@ -49,7 +49,12 @@ fn configure_kv_pool(args: &Args) -> Result<(), String> {
         if args.kv_cache_explicit && pool != args.kv_cache_tokens {
             eprintln!("kimi-serve: {KEY}={pool} overrides --kv-cache-tokens {}", args.kv_cache_tokens);
         }
-        return Ok(());
+        // The launcher always supplies a CLI pool. A smaller, overridden value
+        // must not cap the context hint passed to native init or legacy caps.
+        return Ok(args.kv_cache_tokens.max(args.max_model_len));
+    }
+    if args.kv_cache_tokens < args.max_model_len {
+        return Err("--kv-cache-tokens must be at least --max-model-len".into());
     }
 
     // Match EngineInit's sharding decision, including the first-byte override.
@@ -66,7 +71,7 @@ fn configure_kv_pool(args: &Args) -> Result<(), String> {
         // Safety: invoked once on the main thread before any worker threads spawn.
         unsafe { std::env::set_var(KEY, args.kv_cache_tokens.to_string()) };
     }
-    Ok(())
+    Ok(args.kv_cache_tokens)
 }
 
 fn run() -> Result<(), String> {
@@ -84,7 +89,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    configure_kv_pool(&args)?;
+    let context_hint = configure_kv_pool(&args)?;
     // Forward optional draft/tree/NVMe-L2-cache configuration before `kimi_fast_init`.
     if let Some(draft) = &args.draft {
         // Safety: invoked once on the main thread before any worker threads spawn.
@@ -130,7 +135,7 @@ fn run() -> Result<(), String> {
         &InitParams {
             rank: args.rank,
             world_size,
-            max_context: args.kv_cache_tokens,
+            max_context: context_hint,
             max_batch_rows: args.max_batch_rows,
             enable_ec_mxfp8: false,
             enable_dspark: use_dspark,
@@ -163,7 +168,7 @@ fn run() -> Result<(), String> {
     let state = Arc::new(AppState::new(
         args.model_id.clone(),
         args.max_model_len,
-        args.kv_cache_tokens,
+        context_hint,
         engine,
         tokenizer,
     ));

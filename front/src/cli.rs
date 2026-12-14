@@ -220,9 +220,8 @@ impl Args {
         if kv_cache_explicit && !(2048..=4_194_304).contains(&kv_cache_tokens) {
             return Err("invalid --kv-cache-tokens: expected 2048..=4194304".into());
         }
-        if kv_cache_tokens < max_model_len {
-            return Err("--kv-cache-tokens must be at least --max-model-len".into());
-        }
+        // The effective pool must fit max_model_len. Check this in configure_kv_pool
+        // after resolving a possible KIMI_FAST_KV_POOL_TOKENS override.
         let max_batch_rows = max_batch_rows.max(6);
         let spec_len = spec_len.clamp(1, crate::ffi::KIMI_MAX_DECODE_M);
 
@@ -281,7 +280,8 @@ fn usage() -> String {
         "  --peers <csv>             Comma-separated peer endpoints\n",
         "  --verbs <csv>             Comma-separated RDMA devs (default: rocep1s0f0:3,roceP2p1s0f0:3)\n",
         "  --max-model-len <n>       Maximum context length (default: 262144; up to 4194304)\n",
-        "  --kv-cache-tokens <n>     Shared KV pool request (2048..4194304, >= --max-model-len; default: engine auto)\n",
+        "  --kv-cache-tokens <n>     Shared KV pool request (2048..4194304, default: engine auto)\n",
+        "                            KIMI_FAST_KV_POOL_TOKENS takes precedence. The chosen pool must fit --max-model-len.\n",
         "  --max-batch-rows <n>      Prefill chunk size (default: 1536)\n",
         "  --spec-len <n>            Speculative draft length 1..16 (default: 4)\n",
         "  --tree-budget <n>         Optional DSpark tree budget\n",
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_pool_must_fit_the_context_and_native_range() {
+    fn explicit_kv_pool_must_fit_the_native_range() {
         let parse = |len: &str, pool: &str| {
             Args::parse_from(&[
                 "--model".into(),
@@ -407,7 +407,7 @@ mod tests {
         };
         assert!(parse("1", "2048").is_ok());
         assert!(parse("1", "2047").is_err());
-        assert!(parse("1048576", "1048575").is_err());
+        assert!(parse("1048576", "1048575").is_ok()); // pending native override check
         assert!(parse("1048576", "4194305").is_err());
         assert!(parse("4194305", "4194305").is_err());
     }

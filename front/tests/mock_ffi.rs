@@ -67,6 +67,8 @@ int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     const char* expect = getenv("MOCK_EXPECT_POOL");
     const char* pool = getenv("KIMI_FAST_KV_POOL_TOKENS");
     if (expect && strcmp(expect, pool ? pool : "auto")) return -75;
+    const char* expected_ctx = getenv("MOCK_EXPECT_CTX");
+    if (expected_ctx && cfg->max_context != strtoul(expected_ctx, NULL, 10)) return -76;
     MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
     if (!h) return -2;
     h->rank = cfg->rank;
@@ -248,6 +250,38 @@ fn kv_pool_reaches_native_init_only_for_explicit_sharded_reductions() {
         } else if native.is_some() {
             assert!(err.contains("overrides --kv-cache-tokens"), "{err}");
         }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn launcher_kv_default_can_be_overridden_for_a_longer_context() {
+    // cluster_6x.sh always passes its own pool default, even with a native override.
+    let dir = std::env::temp_dir().join(format!("kimi_kv_override_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = build_mock_lib(&dir);
+    for (pool, cli, expected_error) in [
+        (Some("2621440"), "2097152", None),
+        (Some("3145728"), "2097152", None),
+        (None, "2097152", Some("--kv-cache-tokens must be at least")),
+        (Some("2097152"), "3145728", Some("KIMI_FAST_KV_POOL_TOKENS must be at least")),
+        (Some("2621440"), "2047", Some("invalid --kv-cache-tokens")),
+        (Some("2621440"), "4194305", Some("invalid --kv-cache-tokens")),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kimi-serve"));
+        cmd.arg("--model").arg(&dir).arg("--lib").arg(&lib)
+            .args(["--rank", "1", "--peers", "a,b,c,d,e,f", "--max-model-len", "2621440",
+                   "--kv-cache-tokens", cli])
+            .env_remove("KIMI_FAST_KV_POOL_TOKENS")
+            .env_remove("KIMI_FAST_SHARDED_KV")
+            .env("MOCK_EXPECT_CTX", "2621440");
+        if let Some(value) = pool {
+            cmd.env("KIMI_FAST_KV_POOL_TOKENS", value).env("MOCK_EXPECT_POOL", value);
+        }
+        let output = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), expected_error.is_none(), "{cmd:?}: {err}");
+        assert!(err.contains(expected_error.unwrap_or("overrides --kv-cache-tokens")), "{err}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
