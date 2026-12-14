@@ -5,6 +5,9 @@
 #include "tl18.h"
 #include "slab18.h"
 #include "b18_batch.h"
+#if KIMI_C18_CREDIT
+#include "c18_credit.h"
+#endif
 #include "short_routed.cuh"
 #include "spec_horizon.hpp"
 #include "ast_rate.h"
@@ -1067,6 +1070,9 @@ struct EngineInit {
 
 #if KIMI_AST_STAGE_CREDIT
     uint64_t planned_head{};
+#if KIMI_C18_CREDIT
+    kimi::c18::Charges c18{};
+#endif
 #endif
     int mesh_plan_vote = KIMI_MLA_LOCAL_MIRROR && kimi::mla_mirror::custom_window;
 #if KIMI_MLA_LOCAL_MIRROR
@@ -1965,9 +1971,10 @@ struct EngineInit {
                     (eng->packed_prefill_enabled() ? (1544ull << 20) : 0ull) +
 #endif
                     est_rkv;
+                const uint64_t est_wide = sc.num_kda_layers * eng->wide_kda_extra_per_layer;
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
-                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
+                                             est_dsa_scr + est_batch_spec + est_wide +
                                              est_transport
 #if KIMI_UNION_BITMAP
                                              // the union bitmap's own allocation (BatchExecArena::uu_bm)
@@ -2023,6 +2030,9 @@ struct EngineInit {
                 ram_plan_lazy = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
 #if KIMI_AST_STAGE_CREDIT
                 planned_head = draft_head_bytes;
+#if KIMI_C18_CREDIT
+                c18 = {est_pf_ws, est_wide};
+#endif
 #endif
 #if KIMI_VISION
                 vision_prefill = {est_pf_v7, est_pf_ws};
@@ -2772,7 +2782,18 @@ struct EngineInit {
         // the additional memory yet to be allocated after MemAvailable.
         const uint64_t packed = kimi::dspark::resident_head_bytes(eng->dspark_ctx,eng->vocab_count);
         const uint64_t lazy_before = ram_plan_lazy;
-        const uint64_t vote_lazy = ram_plan_ok ? kimi::dspark::remaining_at_vote(lazy_before,planned_head,packed) : lazy_before;
+        uint64_t vote_lazy = ram_plan_ok ? kimi::dspark::remaining_at_vote(lazy_before,planned_head,packed) : lazy_before;
+#if KIMI_C18_CREDIT
+        // Local budget only. The existing unanimous fit vote and retained-page
+        // recheck still choose the standard wire layout on every rank.
+        const uint64_t due = c18.outstanding(*eng, ram_plan_ok, enable_turbo != 0u, vote_lazy);
+#if KIMI_AST_CREDIT_CHECK
+        std::fprintf(stderr, "[c18 r%u] before=%llu legacy=%llu wide=%llu credit=%llu due=%llu\n",
+                     unsigned(cfg->rank), (unsigned long long)vote_lazy, (unsigned long long)c18.legacy,
+                     (unsigned long long)c18.wide, (unsigned long long)(vote_lazy - due), (unsigned long long)due);
+#endif
+        vote_lazy = due;
+#endif
 #else
         const uint64_t vote_lazy = ram_plan_lazy;
 #endif

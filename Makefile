@@ -402,7 +402,8 @@ KIMI_180_TRIAL ?= 0
 KIMI_180_FLAGS := $(KIMI_170_DEFAULTS) \
     -DKIMI_L18_FINCH=1 -DKIMI_T18_RIDES=1 -DKIMI_TL18=1 -DKIMI_TM18=1 \
     -DKIMI_P18_ROUTER=1 -DKIMI_P18_SHARED=1 -DKIMI_P18_SHARED_CAP=92 \
-    -DKIMI_P18_FP8=9 -DKIMI_MC18=1 -DKIMI_B18_POLICY=3 -DKIMI_B18_C4=1 -DKIMI_KDA18=1
+    -DKIMI_P18_FP8=9 -DKIMI_MC18=1 -DKIMI_B18_POLICY=3 -DKIMI_B18_C4=1 -DKIMI_KDA18=1 \
+    -DKIMI_C18_CREDIT=1
 ifeq ($(KIMI_180_TRIAL),1)
 ifeq ($(KIMI_PREFILL_V7),0)
 $(error KIMI_180_TRIAL requires KIMI_PREFILL_V7)
@@ -550,7 +551,7 @@ $(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_mo
 endif
 src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
 src/engine_batch.o src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h src/l18_finch.h
-src/engine_api.o: src/l18_finch.h
+src/engine_api.o: src/l18_finch.h src/c18_credit.h dspark_tree/ast_resident_head.h
 src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
@@ -782,6 +783,12 @@ test-host-l18: bench/test_l18_finch.cpp src/l18_finch.h | build
 	./build/test_l18_finch
 test-host: test-host-l18 test-host-t18
 
+.PHONY: test-host-c18
+test-host-c18: bench/test_c18_host.cpp src/c18_credit.h dspark_tree/ast_resident_head.h | build
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_C18_CREDIT=1 -DKIMI_AST_STAGE_CREDIT=1 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_PAGE_VOTE=1 $< -o build/test_c18_host
+	./build/test_c18_host
+test-host: test-host-c18
+
 .PHONY: test-host-t18
 test-host-t18: bench/test_t18_host.cpp src/t18_rides.h src/t18_rides.cuh src/startup_digest.h | build
 	$(CXX) $(HOST_TEST_CXXFLAGS) -Wno-unknown-pragmas -fno-strict-aliasing -Isrc $< -o build/test_t18_host
@@ -899,9 +906,9 @@ build/test_uu_union: bench/test_uu_union.cu src/uu_union.cuh src/uu_bitmap.h sch
 bench: build/bench_layer1
 	./build/bench_layer1
 
-# ============================================================================
+# =====================================================================
 # 3-Tier Verification Targets (test-unit / test / check / gate)
-# ============================================================================
+# =====================================================================
 
 CHECK_CMD = python3 scripts/check_invariants.py \
 	--url "$(KIMI_TEST_URL)" \
