@@ -5,7 +5,7 @@
 #include "tl18.h"
 #include "slab18.h"
 #include "b18_batch.h"
-#if KIMI_C18_CREDIT
+#if KIMI_C18_CREDIT || KIMI_C18_ARENA
 #include "c18_credit.h"
 #endif
 #include "short_routed.cuh"
@@ -1072,6 +1072,9 @@ struct EngineInit {
     uint64_t planned_head{};
 #if KIMI_C18_CREDIT
     kimi::c18::Charges c18{};
+#if KIMI_C18_ARENA
+    uint64_t c18_transport{};
+#endif
 #endif
 #endif
     int mesh_plan_vote = KIMI_MLA_LOCAL_MIRROR && kimi::mla_mirror::custom_window;
@@ -2032,6 +2035,9 @@ struct EngineInit {
                 planned_head = draft_head_bytes;
 #if KIMI_C18_CREDIT
                 c18 = {est_pf_ws, est_wide};
+#if KIMI_C18_ARENA
+                c18_transport = est_rkv;
+#endif
 #endif
 #endif
 #if KIMI_VISION
@@ -2758,6 +2764,26 @@ struct EngineInit {
     }
 #endif
 
+#if KIMI_C18_ARENA
+    uint64_t c18_arena_due(uint64_t due) {
+        auto& arena = eng->batch_arena;
+        if (!KIMI_WIDE_DECODE_FAST || !eng->sched || arena.initialized || arena.moe_sc_ready ||
+            arena.borrowed || arena.dev_ptr || eng->ctx_pools.size() != KIMI_NUM_MLA_LAYERS) return due;
+        const auto pages = std::max<uint32_t>(64u, std::max<uint32_t>(eng->max_seq_pages,
+            (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT));
+        const auto base = arena.storage_bytes(cfg->world_size, uint32_t(eng->ctx_pools.size()), pages, 0, 0, 0);
+        const auto plan = kimi::c18::ArenaPlan::make(due, base, sizeof(kimi::BatchHostStaging), c18_transport,
+                                                     kimi_v5::MoePrefillScratch::total_bytes());
+        arena.c18_limit = plan.limit;
+#if KIMI_AST_CREDIT_CHECK
+        std::fprintf(stderr, "[c18-plan r%u] base=%zu host=%zu transport=%llu credit=%llu limit=%zu\n",
+                     unsigned(cfg->rank), base, sizeof(kimi::BatchHostStaging), (unsigned long long)c18_transport,
+                     (unsigned long long)plan.credit, arena.c18_limit);
+#endif
+        return due - plan.credit;
+    }
+#endif
+
     // 4a. Prefill-only replicated shared K2 + router shards, after the digest proved identical builds. Tier 0
     //     replicates shared K2 and the router, tier 1 shared K2 only. A tier is used only when every rank has
     //     the RAM for it (lockstep AND); otherwise all ranks keep the zero-RAM shared direct-row schedule.
@@ -2792,7 +2818,11 @@ struct EngineInit {
                      unsigned(cfg->rank), (unsigned long long)vote_lazy, (unsigned long long)c18.legacy,
                      (unsigned long long)c18.wide, (unsigned long long)(vote_lazy - due), (unsigned long long)due);
 #endif
+#if KIMI_C18_ARENA
+        vote_lazy = due < vote_lazy ? c18_arena_due(due) : due;
+#else
         vote_lazy = due;
+#endif
 #endif
 #else
         const uint64_t vote_lazy = ram_plan_lazy;

@@ -29,3 +29,34 @@ struct Charges {
 };
 
 }  // namespace kimi::c18
+
+#if KIMI_C18_ARENA && (KIMI_C18_ARENA != 1 || !KIMI_C18_CREDIT)
+#error "C18 arena measurement requires the C18 replica vote"
+#endif
+
+namespace kimi::c18 {
+
+struct ArenaPlan {
+    uint64_t credit = 0;
+    uint64_t limit = 0;  // max device bytes including the separately budgeted mirror and RKV pool
+
+    // Only the base arena estimate is eligible. Keep the 128 MiB graph
+    // supplement, DSA scratch, taps, transport and every other charge.
+    static constexpr ArenaPlan make(uint64_t due, uint64_t device, uint64_t host, uint64_t transport,
+                                    uint64_t unused_moe) {
+        constexpr uint64_t page = 2ull << 20;
+        constexpr uint64_t base = 280ull << 20;
+        constexpr uint64_t spare = 32ull << 20;
+        if (!device || !host || device > base || host > base || transport > due || base > due - transport ||
+            !unused_moe || unused_moe > base) return {};
+        const auto rounded = [](uint64_t n) { return (n + page - 1) & ~(page - 1); };
+        const auto keep = rounded(device) + rounded(host) + spare;
+        if (keep >= base) return {};
+        const auto cap = unused_moe < base - keep ? unused_moe : base - keep;
+        const auto credit = cap & ~(page - 1);
+        if (!credit) return {};
+        return {credit, base - credit - rounded(host) - spare + transport};
+    }
+};
+
+}  // namespace kimi::c18

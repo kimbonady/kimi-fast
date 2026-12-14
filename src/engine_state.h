@@ -673,7 +673,15 @@ struct BatchExecArena {
         return true;
     }
 
+#if KIMI_C18_ARENA
+    size_t c18_limit = 0u;
+#endif
+    static size_t storage_bytes(uint32_t world_size, uint32_t num_mla, uint32_t max_lpt_pages,
+                                uint64_t gathered_extra_rows, size_t rkv_state_bytes, size_t mirror_bytes);
     bool ensure_moe_sc() {
+#if KIMI_C18_ARENA
+        if (c18_limit) return false;  // this build promised the wide path at the replica vote
+#endif
         if (moe_sc_ready) return true;
         if (!moe_sc.alloc()) return false;
         moe_sc_ready = true;

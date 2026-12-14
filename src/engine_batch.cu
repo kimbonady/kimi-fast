@@ -1999,53 +1999,12 @@ bool BatchExecArena::bind_mirror_storage(void* raw_tail, uint64_t mirror_row_off
 
 static_assert(BatchExecArena::MAX_B <= KIMI_MOE_WIDE_ROWS, "wide MoE scratch must cover every batch row");
 
-bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
-                           bool alloc_moe_sc_eager, void* storage, size_t capacity, cudaStream_t stream) {
-    if (initialized) return true;
-    if (alloc_moe_sc_eager && !ensure_moe_sc()) { free(); return false; }
-    if (!ev_h2d_dma && cudaEventCreateWithFlags(&ev_h2d_dma, cudaEventDisableTiming) != cudaSuccess) {
-        free();
-        return false;
-    }
-    if (!h_staging && cudaHostAlloc(&h_staging, sizeof(BatchHostStaging), cudaHostAllocDefault) != cudaSuccess) {
-        free();
-        return false;
-    }
-    std::memset(h_staging, 0, sizeof(BatchHostStaging));
-
-    world_size    = std::max<uint32_t>(ws_ranks, 1u);
-    num_mla       = std::max<uint32_t>(n_mla, 1u);
-    max_lpt_pages = std::max<uint32_t>(max_seq_pages, 64u);
-#if KIMI_MLA_RANK_PARTIAL_LSE
-    if (ws_ranks == KIMI_TP_RANKS) {
-        try {
-            tmp_pages_buf.resize(size_t(max_lpt_pages) + 2u);
-        } catch (const std::bad_alloc&) {
-            free();
-            return false;
-        }
-    }
-#endif
-    pt_seqs       = SCHED_MAX_SEQS;
-
-    const uint64_t M  = MAX_B;
-    const uint64_t TM = CTX_V6_MAX_TREE_M;
-    const uint64_t KK = KIMI_IDX_KEEP;
-#if KIMI_REMOTE_KV_CACHE
-    // The C=1 sharded pass's KV cache (remote_kv_cache.h): a pool after the unique rows of gathered_kv and a state
-    // block, only in an arena of its own on a sharded mesh (rkv_wanted; never in borrowed prefill storage).
-    const uint32_t rkv_layers = (storage == nullptr && rkv_wanted && world_size > 1u) ? num_mla : 0u;
-    const uint64_t rkv_rows   = uint64_t(rkv_layers) * rkv::kPoolRows;
-#else
-    constexpr uint64_t rkv_rows = 0u;
-#endif
-#if KIMI_MLA_LOCAL_MIRROR
-    uint64_t gathered_extra_rows = rkv_rows, mirror_row_off = TM * KK;
-    size_t   mirror_bytes = 0u;
-    compute_mirror_layout(TM * KK, rkv_rows, storage != nullptr, gathered_extra_rows, mirror_row_off, mirror_bytes);
-#else
-    const uint64_t gathered_extra_rows = rkv_rows;
-#endif
+// Single source of truth for the allocation and the optional replica-vote
+// measurement. Passing zero for the final three arguments excludes transport.
+size_t BatchExecArena::storage_bytes(uint32_t world_size, uint32_t num_mla, uint32_t max_lpt_pages,
+                                     uint64_t gathered_extra_rows, size_t rkv_state_bytes, size_t mirror_bytes) {
+    constexpr uint64_t M = MAX_B, TM = CTX_V6_MAX_TREE_M, KK = KIMI_IDX_KEEP;
+    constexpr uint32_t pt_seqs = SCHED_MAX_SEQS;
     size_t total = 0;
     auto add = [&](size_t n) { total = (total + 255ull) & ~255ull; total += n; };
     for (int b = 0; b <= KIMI_MAX_BANK + 1; b++) add(M * KIMI_HIDDEN * 2ull);
@@ -2116,12 +2075,82 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
     add(2ull * M * 4ull);
     add(3ull * SCHED_MAX_BATCH_ROWS * 4ull);
 #if KIMI_REMOTE_KV_CACHE
-    add(rkv::ArenaView::state_bytes(rkv_layers));
+    add(rkv_state_bytes);
+#else
+    (void)rkv_state_bytes;
 #endif
 #if KIMI_MLA_LOCAL_MIRROR
     if (mirror_bytes) add(mirror_bytes);
+#else
+    (void)mirror_bytes;
 #endif
     total += 4096ull;
+    return total;
+}
+
+bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
+                           bool alloc_moe_sc_eager, void* storage, size_t capacity, cudaStream_t stream) {
+    if (initialized) return true;
+    if (alloc_moe_sc_eager && !ensure_moe_sc()) { free(); return false; }
+    if (!ev_h2d_dma && cudaEventCreateWithFlags(&ev_h2d_dma, cudaEventDisableTiming) != cudaSuccess) {
+        free();
+        return false;
+    }
+    if (!h_staging && cudaHostAlloc(&h_staging, sizeof(BatchHostStaging), cudaHostAllocDefault) != cudaSuccess) {
+        free();
+        return false;
+    }
+    std::memset(h_staging, 0, sizeof(BatchHostStaging));
+
+    world_size    = std::max<uint32_t>(ws_ranks, 1u);
+    num_mla       = std::max<uint32_t>(n_mla, 1u);
+    max_lpt_pages = std::max<uint32_t>(max_seq_pages, 64u);
+#if KIMI_MLA_RANK_PARTIAL_LSE
+    if (ws_ranks == KIMI_TP_RANKS) {
+        try {
+            tmp_pages_buf.resize(size_t(max_lpt_pages) + 2u);
+        } catch (const std::bad_alloc&) {
+            free();
+            return false;
+        }
+    }
+#endif
+    pt_seqs       = SCHED_MAX_SEQS;
+
+    const uint64_t M  = MAX_B;
+    const uint64_t TM = CTX_V6_MAX_TREE_M;
+    const uint64_t KK = KIMI_IDX_KEEP;
+#if KIMI_REMOTE_KV_CACHE
+    // The C=1 sharded pass's KV cache (remote_kv_cache.h): a pool after the unique rows of gathered_kv and a state
+    // block, only in an arena of its own on a sharded mesh (rkv_wanted; never in borrowed prefill storage).
+    const uint32_t rkv_layers = (storage == nullptr && rkv_wanted && world_size > 1u) ? num_mla : 0u;
+    const uint64_t rkv_rows   = uint64_t(rkv_layers) * rkv::kPoolRows;
+#else
+    constexpr uint64_t rkv_rows = 0u;
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+    uint64_t gathered_extra_rows = rkv_rows, mirror_row_off = TM * KK;
+    size_t   mirror_bytes = 0u;
+    compute_mirror_layout(TM * KK, rkv_rows, storage != nullptr, gathered_extra_rows, mirror_row_off, mirror_bytes);
+#else
+    const uint64_t gathered_extra_rows = rkv_rows;
+#endif
+    const size_t total = storage_bytes(world_size, num_mla, max_lpt_pages, gathered_extra_rows,
+#if KIMI_REMOTE_KV_CACHE
+                                       rkv::ArenaView::state_bytes(rkv_layers),
+#else
+                                       0,
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+                                       mirror_bytes);
+#else
+                                       0);
+#endif
+#if KIMI_C18_ARENA
+    // Refuse an inconsistent plan before requesting device memory. The
+    // existing copy-arena readiness vote propagates failure to all ranks.
+    if (c18_limit && (storage || total > c18_limit)) { free(); return false; }
+#endif
 
     if (storage) {
         if (total > capacity) { free(); return false; }
@@ -2274,6 +2303,9 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
         return false;
     }
 #endif
+#if KIMI_C18_ARENA
+    if (c18_limit && off > total) { free(); return false; }
+#endif
     // Zero KDA split-V scratch, g_raw & shared_f32 once so padded bucket rows never read uninitialized floats.
     // Borrowed storage passes its working stream so the zeroing is ordered with every later use.
     if (cudaMemsetAsync(kda_y_f32,  0, M * 2048ull * 4ull, stream) != cudaSuccess ||
@@ -2289,6 +2321,11 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
         free();
         return false;
     }
+#endif
+#if KIMI_C18_ARENA && KIMI_AST_CREDIT_CHECK
+    if (c18_limit)
+        std::fprintf(stderr, "[c18-alloc] device=%zu bound=%zu limit=%zu host=%zu\n",
+                     total, off, c18_limit, sizeof(BatchHostStaging));
 #endif
     initialized = true;
     return true;
