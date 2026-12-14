@@ -16,7 +16,8 @@ No Weightless code is included.
   answer quality or speed. Measure that yourself before you rely on it.
 
 The checkpoint, packed weights and drafter files stay unchanged.
-Release check of the mechanism with alpha zero against GLP off: TBD(alpha-zero identity, default and `--turbo`).
+Release check of the mechanism with alpha zero against GLP off, in default mode: all 32 quick outputs
+and 30 guard answers matched, and the tool-call checks passed. `--turbo` was not checked.
 
 ## Offline checks
 

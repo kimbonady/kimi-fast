@@ -1,7 +1,7 @@
 # kimi-fast ⚡
 
 **Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks.
-One stream reaches TBD(default quick median) tok/s in default mode and TBD(turbo quick median) tok/s with `--turbo`
+One stream reaches 38.50 tok/s in default mode and 46.63 tok/s with `--turbo`
 on the 30-prompt quick benchmark.**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
@@ -19,9 +19,9 @@ OpenAI API.
 
 ## ✨ What you get
 
-- **TBD(default quick median) tok/s** median over 30 short requests with reasoning enabled, **TBD(default quick TTFT) s** to the first token
-- **TBD(default C=16 load) tok/s** in total with 16 requests at once
-- **TBD(default cold prefill) tok/s** prompt processing for a cold, roughly 36,000-token input on the measured configuration
+- **38.50 tok/s** median over 30 short requests with reasoning enabled, **0.47 s** to the first token
+- **104.02 tok/s** in total with 16 requests at once
+- **1027.9 tok/s** prompt processing for a cold, roughly 36,000-token input on the measured configuration
 
 - **1M tokens** of context per request (`2M` shared BF16 KV pool)
 - OpenAI-compatible API with streaming, reasoning and tool calls
@@ -38,13 +38,13 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens (adaptively since `v1.6.0`), uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Verification** | Full target model | Opt-in approximations can change the output |
-| **Speed, one stream** | TBD(default quick median) tok/s | TBD(turbo quick median) tok/s |
+| **Speed, one stream** | 38.50 tok/s | 46.63 tok/s |
 
 **Default** is lossless. The full model checks every draft token, and the compressed weights decode to exactly the
 same bytes. The precision the engine runs at is written down in the [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. 30-question quality guard: TBD(guard result, both modes).
-Tool-call checks: TBD(tool-call result, both modes). See [measurements and limitations](docs/benchmarks.md#v180-measurements).
+**`--turbo`** is opt-in and lossy. 30-question quality guard: 30/30 in both modes.
+Tool-call checks: 8/8 over HTTP and 8/8 over streaming in both modes. See [measurements and limitations](docs/benchmarks.md#v180-measurements).
 
 ## 🆕 New in v1.8.0
 
@@ -68,18 +68,20 @@ The longer prose test allows up to 4,096 tokens per request.
 
 | One stream | Default | `--turbo` |
 |---|---:|---:|
-| 30 short requests, median tok/s | TBD(default quick median) | TBD(turbo quick median) |
-| First token, median ms | TBD(default quick TTFT) | TBD(turbo quick TTFT) |
-| Short prose, median tok/s | TBD(default prose median) | TBD(turbo prose median) |
-| Longer prose, median tok/s | TBD(default long prose median) | TBD(turbo long prose median) |
+| 30 short requests, median tok/s | 38.50 | 46.63 |
+| First token, median ms | 465.4 | 475.6 |
+| Short prose, median tok/s | 38.37 | 44.38 |
+| Longer prose, median tok/s | 38.12 | 46.50 |
 
 | Many streams, total tok/s | Default | `--turbo` |
 |---|---:|---:|
-| 4 requests at once | TBD(default C=4 load) | TBD(turbo C=4 load) |
-| 16 requests at once | TBD(default C=16 load) | TBD(turbo C=16 load) |
+| 4 requests at once | 69.08 | 79.09 |
+| 16 requests at once | 104.02 | 123.27 |
 
-A cold prompt of roughly 36,000 tokens took TBD(default cold TTFT) s to the first token in default mode
-and TBD(turbo cold TTFT) s with `--turbo`. With the prefix in RAM that took TBD(default cached TTFT) s.
+In the many-stream test all requests start together and the table shows their total decode rate.
+
+A cold prompt of roughly 36,000 tokens took 35.05 s to the first token in default mode
+and 34.79 s with `--turbo`. With the prefix in RAM that took 0.52 s.
 The amount of free memory at startup affects how many router layers can be replicated and can change these times.
 See [benchmarks](docs/benchmarks.md#v180-measurements) for the method and earlier results.
 
