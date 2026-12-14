@@ -42,6 +42,20 @@
 #ifndef KIMI_TURBO_PREFILL_FP8
 #define KIMI_TURBO_PREFILL_FP8 1
 #endif
+// Experimental Turbo-only schedule. 1 fuses the activation passes, 2 shares
+// the weight decoder across all tile sizes, 4 pairs FP8 activation loads.
+// 8 folds the weight conversion into DP4A and FMA for the width-specialized path.
+#ifndef KIMI_P18_FP8
+#define KIMI_P18_FP8 0
+#endif
+#if KIMI_P18_FP8 < 0 || KIMI_P18_FP8 > 9 || (KIMI_P18_FP8 && !KIMI_TURBO_PREFILL_FP8)
+#error "KIMI_P18_FP8 requires Turbo FP8 and a value in 0..9"
+#endif
+// Separate specializations with paired loads spill on Compact. Only expose
+// pairs with the shared decoder, which uses the same path for all tile counts.
+#if (KIMI_P18_FP8 & 4) && !(KIMI_P18_FP8 & 2)
+#error "Paired loads require the shared decoder (use KIMI_P18_FP8=6 or 7)"
+#endif
 #if KIMI_TURBO_PREFILL_FP8 != 0 && KIMI_TURBO_PREFILL_FP8 != 1
 #error "KIMI_TURBO_PREFILL_FP8 must be 0 or 1"
 #endif
@@ -1312,32 +1326,13 @@ void moe_v7_compact_sign_meta_kernel(
 // Executes WHT128(x * norm_sign_in) ONCE per (tok, kb) instead of 32x inside FC1 (16 experts x Gate/Up).
 // Fail-closed: if any transformed block is nonfinite or outside safe FP16 dynamic range, clears sign_in_ok
 // so FC1 transparently falls back to exact FP32 pre-scaling with zero host syncs.
-__global__ __launch_bounds__(256, 4)
-void moe_v7_pre_wht128_kernel(
-    const __nv_bfloat16* __restrict__ x_latent,
-    MoeV7SignMeta* __restrict__ meta,
-    __half* __restrict__ x_wht_f16,
-    uint32_t M
-#if KIMI_PREFILL_SUPERCHUNK
-    , bool sliced = false
-#endif
-    )
+__device__ __forceinline__ bool pre_wht128_values(
+    const __nv_bfloat16* x_latent, MoeV7SignMeta* meta, uint32_t tok, uint32_t kb,
+    uint32_t lane, uint2& out_h, uint32_t slice_bit = 1u)
 {
-#if KIMI_PREFILL_SUPERCHUNK
-    // Each CTA covers eight (row, kb) warps. 4096 * 28 is divisible by eight.
-    const uint32_t slice_bit = sliced ? 1u << (blockIdx.x * 8u / (MOE_V7_MAX_M * 28u)) : 1u;
-    // A wide warp still transforms all its lanes if another warp has already cleared its bit.
-    if (!sliced && meta->sign_in_ok == 0u) return;
-#else
-    if (meta->sign_in_ok == 0u) return;
+#if !KIMI_PREFILL_SUPERCHUNK
+    (void)slice_bit;
 #endif
-
-    const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
-    if (wid >= M * 28u) return;
-    const uint32_t tok  = wid / 28u;
-    const uint32_t kb   = wid - tok * 28u;
-    const uint32_t lane = threadIdx.x & 31u;
-
     const uint32_t col = (kb << 7u) + (lane << 2u);
     const uint2 xv = *reinterpret_cast<const uint2*>(x_latent + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col);
     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
@@ -1366,12 +1361,47 @@ void moe_v7_pre_wht128_kernel(
             atomicExch(&meta->sign_in_ok, 0u);
 #endif
         }
-        return;
+        return false;
     }
 
-    uint2 out_h;
     out_h.x = kimi::f32x2_to_f16x2(v[0], v[1]);
     out_h.y = kimi::f32x2_to_f16x2(v[2], v[3]);
+    return true;
+}
+
+__global__ __launch_bounds__(256, 4)
+void moe_v7_pre_wht128_kernel(
+    const __nv_bfloat16* __restrict__ x_latent,
+    MoeV7SignMeta* __restrict__ meta,
+    __half* __restrict__ x_wht_f16,
+    uint32_t M
+#if KIMI_PREFILL_SUPERCHUNK
+    , bool sliced = false
+#endif
+    )
+{
+#if KIMI_PREFILL_SUPERCHUNK
+    // Each CTA covers eight (row, kb) warps. 4096 * 28 is divisible by eight.
+    const uint32_t slice_bit = sliced ? 1u << (blockIdx.x * 8u / (MOE_V7_MAX_M * 28u)) : 1u;
+    // A wide warp still transforms all its lanes if another warp has already cleared its bit.
+    if (!sliced && meta->sign_in_ok == 0u) return;
+#else
+    if (meta->sign_in_ok == 0u) return;
+#endif
+
+    const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
+    if (wid >= M * 28u) return;
+    const uint32_t tok  = wid / 28u;
+    const uint32_t kb   = wid - tok * 28u;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    uint2 out_h;
+    if (!pre_wht128_values(x_latent, meta, tok, kb, lane, out_h
+#if KIMI_PREFILL_SUPERCHUNK
+                           , slice_bit
+#endif
+                           )) return;
+    const uint32_t col = (kb << 7u) + (lane << 2u);
     *reinterpret_cast<uint2*>(x_wht_f16 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col) = out_h;
 }
 
@@ -2427,15 +2457,25 @@ __host__ __device__ constexpr uint32_t pf_fp8_perm_off(uint32_t c) {
 
 // x_wht [M, 3584] FP16 -> E4M3 [M, 3584] in pf_fp8_perm_off order + UE8M0 [M, 112]. One warp per (row, kb).
 __global__ __launch_bounds__(256)
+#if KIMI_P18_FP8 & 1
+void moe_v7_fused_wht_e4m3_kernel(
+    const __nv_bfloat16* __restrict__ x_latent,
+    MoeV7SignMeta* __restrict__ meta,
+#else
 void moe_v7_quant_xwht_e4m3_kernel(
     const __half* __restrict__ x_wht,
     const MoeV7SignMeta* __restrict__ meta,
+#endif
     uint8_t* __restrict__ xq,
     uint8_t* __restrict__ xs,
     uint32_t M)
 {
     __shared__ uint32_t sm_row[8][32];
+#if !(KIMI_P18_FP8 & 1)
+    // Only the standalone quantizer has a stable flag. In the fused path
+    // another warp can clear it concurrently. FC1 checks it after the launch.
     if (meta->sign_in_ok == 0u) return;
+#endif
     const uint32_t wid  = (blockIdx.x * 256u + threadIdx.x) >> 5u;
     const uint32_t wl   = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
@@ -2443,8 +2483,15 @@ void moe_v7_quant_xwht_e4m3_kernel(
     const uint32_t tok = wid / 28u;
     const uint32_t kb  = wid - tok * 28u;
 
+#if KIMI_P18_FP8 & 1
+    // Round to the same FP16 bits as the standalone pass. On any failure
+    // the whole chunk falls back after the kernel boundary, ignoring xq/xs.
+    uint2 hv;
+    if (!pre_wht128_values(x_latent, meta, tok, kb, lane, hv)) return;
+#else
     const uint64_t src = uint64_t(tok) * KIMI_ROUTED_HIDDEN + (kb << 7u) + (lane << 2u);
     const uint2 hv = *reinterpret_cast<const uint2*>(x_wht + src);
+#endif
     const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
     const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
     const float v[4] = {f01.x, f01.y, f23.x, f23.y};
@@ -2482,6 +2529,9 @@ __device__ __forceinline__ uint32_t pf_cvt_e4m3x2(float lo, float hi) {
     return uint32_t(p);
 }
 
+#if KIMI_P18_FP8 & 8
+#include "p18_fp8_direct.cuh"
+#else
 // One lane's four decoded weights of one row: h01 = K {2t, 2t+1}, h89 = K {2t+8, 2t+9} (exact FP16 integers).
 __device__ __forceinline__ uint32_t pf_e4m3x4(uint32_t h01, uint32_t h89, float wsf) {
     const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h01));
@@ -2489,32 +2539,74 @@ __device__ __forceinline__ uint32_t pf_e4m3x4(uint32_t h01, uint32_t h89, float 
     return pf_cvt_e4m3x2(a.x * wsf, a.y * wsf) | (pf_cvt_e4m3x2(b.x * wsf, b.y * wsf) << 16u);
 }
 
+#endif
+
 // A = weights (16 output columns of warp j), B = activations (8 rows per m16n8k32), one scale pair per 32 K.
 template <uint32_t NT, uint32_t CAP>
 __device__ __forceinline__ void pf_mma_fp8_sub(
     const uint32_t* wtiles, const uint8_t* sm_b, const uint32_t* sm_xs, float wsf, uint32_t sfa,
-    uint32_t j, uint32_t lane, const kimi::WordMap& wm, float acc[CAP][4])
+    uint32_t j, uint32_t lane, const kimi::WordMap& wm, float acc[CAP][4], uint32_t active = NT)
 {
     const uint32_t g = lane >> 2u;
+#if KIMI_P18_FP8 & 8
+    const auto scale = p18_scale(wsf);
+#endif
+#if KIMI_P18_FP8 & 4
+    // Each group of 8 lanes supplies one 16-byte address per row. The second
+    // pair of matrices uses the next 8 rows. x2 ignores the upper 16 lanes.
+    const uint32_t r = lane & 7u;
+    const uint32_t half_k = (lane >> 3u) & 1u;
+#else
     const uint32_t t = lane & 3u;
+#endif
 #pragma unroll
     for (uint32_t p = 0u; p < 4u; p++) {
         // Rows g / g + 8 of tile 2p -> w0 / w1, of tile 2p + 1 -> w2 / w3.
+#if KIMI_P18_FP8 & 8
+        uint32_t w0, w1, w2, w3;
+        p18_tile(wtiles + ((2u * p) * 8u + j) * 12u, wm, scale, w0, w1);
+        p18_tile(wtiles + ((2u * p + 1u) * 8u + j) * 12u, wm, scale, w2, w3);
+#else
         uint32_t f[4];
         pf_decode_tile_k1p5(wtiles + ((2u * p) * 8u + j) * 12u, wm, f);
         const uint32_t w0 = pf_e4m3x4(f[0], f[2], wsf), w1 = pf_e4m3x4(f[1], f[3], wsf);
         pf_decode_tile_k1p5(wtiles + ((2u * p + 1u) * 8u + j) * 12u, wm, f);
         const uint32_t w2 = pf_e4m3x4(f[0], f[2], wsf), w3 = pf_e4m3x4(f[1], f[3], wsf);
+#endif
+#if KIMI_P18_FP8 & 4
+        // The b16 load is a bitwise transfer. For output lane 4*g+t, each
+        // word holds the same four E4M3 bytes as the scalar path below.
+        const uint32_t off = (r << 7u) + (((2u * p + half_k) ^ r) << 4u);
+#pragma unroll
+        for (uint32_t ti = 0u; ti < NT; ti += 2u) {
+            if (ti >= active) continue;
+            const uint8_t* addr = sm_b + (ti << 10u) + off;
+            const uint32_t sf0 = (sm_xs[(ti << 3u) + g] >> (p << 3u)) & 0xFFu;
+            uint32_t b0, b1, b2, b3;
+            if (ti + 1u < active) {
+                ldmatrix_x4_b16(b0, b1, b2, b3, addr + ((lane >> 4u) << 10u));
+                const uint32_t sf1 = (sm_xs[((ti + 1u) << 3u) + g] >> (p << 3u)) & 0xFFu;
+                kimi::mma_mxfp8_m16n8k32(acc[ti], w0, w1, w2, w3, b0, b1, sfa, sf0);
+                kimi::mma_mxfp8_m16n8k32(acc[ti+1u], w0, w1, w2, w3, b2, b3, sfa, sf1);
+            } else {
+                ldmatrix_x2_b16(b0, b1, addr);
+                kimi::mma_mxfp8_m16n8k32(acc[ti], w0, w1, w2, w3, b0, b1, sfa, sf0);
+            }
+        }
+#else
         const uint32_t o0 = (((2u * p) ^ g) << 4u) + (t << 2u);
         const uint32_t o1 = (((2u * p + 1u) ^ g) << 4u) + (t << 2u);
 #pragma unroll
         for (uint32_t ti = 0u; ti < NT; ti++) {
+            // Uniform across the CTA. Skip before every load of a padded-out tile.
+            if (ti >= active) continue;
             const uint8_t* row = sm_b + ((ti << 3u) + g) * 128u;
             const uint32_t b0  = *reinterpret_cast<const uint32_t*>(row + o0);
             const uint32_t b1  = *reinterpret_cast<const uint32_t*>(row + o1);
             const uint32_t sfb = (sm_xs[(ti << 3u) + g] >> (p << 3u)) & 0xFFu;
             kimi::mma_mxfp8_m16n8k32(acc[ti], w0, w1, w2, w3, b0, b1, sfa, sfb);
         }
+#endif
     }
 }
 
@@ -2523,6 +2615,9 @@ __device__ __forceinline__ void pf_mma_fp8_dispatch(
     uint32_t ati, const uint32_t* wtiles, const uint8_t* sm_b, const uint32_t* sm_xs, float wsf, uint32_t sfa,
     uint32_t j, uint32_t lane, const kimi::WordMap& wm, float acc[CAP][4])
 {
+#if KIMI_P18_FP8 & 2
+    pf_mma_fp8_sub<10u, CAP>(wtiles, sm_b, sm_xs, wsf, sfa, j, lane, wm, acc, ati);
+#else
     switch (ati) {
         case 1u: pf_mma_fp8_sub<1u, CAP>(wtiles, sm_b, sm_xs, wsf, sfa, j, lane, wm, acc); break;
         case 2u: pf_mma_fp8_sub<2u, CAP>(wtiles, sm_b, sm_xs, wsf, sfa, j, lane, wm, acc); break;
@@ -2535,6 +2630,7 @@ __device__ __forceinline__ void pf_mma_fp8_dispatch(
         case 9u: pf_mma_fp8_sub<9u, CAP>(wtiles, sm_b, sm_xs, wsf, sfa, j, lane, wm, acc); break;
         default: pf_mma_fp8_sub<10u, CAP>(wtiles, sm_b, sm_xs, wsf, sfa, j, lane, wm, acc); break;
     }
+#endif
 }
 
 struct alignas(16) MoeFc1Fp8Bm80Smem {
@@ -4191,7 +4287,10 @@ static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign
     }
     __half* x_wht_f16 = reinterpret_cast<__half*>(out_accum);
     const uint32_t pre_blocks = (M * 28u + 7u) >> 3u;
-    moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
+#if KIMI_P18_FP8 & 1
+    if (!turbo_fp8)
+#endif
+        moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
     if (turbo_fp8 != 0u) {
 #if KIMI_TURBO_PREFILL_FP8
         // x_wht fills the first half of out_accum's bytes; the E4M3 rows and their scales use the second half,
@@ -4201,7 +4300,11 @@ static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign
         constexpr size_t smem_f8 = sizeof(MoeFc1Fp8Bm80Smem);
         const void* fc1_f8 = reinterpret_cast<const void*>(moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT>);
         if (!ensure_moe_smem_optin(fc1_f8, smem_f8)) return false;
+#if KIMI_P18_FP8 & 1
+        moe_v7_fused_wht_e4m3_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, xq, xs, M);
+#else
         moe_v7_quant_xwht_e4m3_kernel<<<pre_blocks, 256, 0, stream>>>(x_wht_f16, sign_meta, xq, xs, M);
+#endif
         moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_f8, stream>>>(
             xq, xs, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
@@ -4708,6 +4811,8 @@ bool launch_moe_prefill_v7(
                                      ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
                                      postwht_override, cached_sign_meta, sign_trace, turbo_fp8);
 }
+
+uint32_t moe_prefill_v7_fp8_schedule() { return KIMI_P18_FP8; }
 
 uint32_t moe_prefill_v7_turbo_fp8_variant() {
     return uint32_t(KIMI_TURBO_PREFILL_FP8);

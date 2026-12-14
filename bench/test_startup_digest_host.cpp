@@ -49,6 +49,8 @@
 #endif
 #include "mla_local_mirror.h"
 #include "startup_digest.h"
+#include "slab18.h"
+#include "s18_shared.h"
 #include "edv_special.h"
 #include "decode_pipeline_layout.h"
 #include "../prefill_v7/moe_down_plan.h"
@@ -1697,6 +1699,148 @@ static void test_switch_bits() {
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }
 
+static void test_prefill_trials() {
+    auto base = turbo_build_digest(false);
+    base.sam_ready |= (15u << 20u) | (3u << 16u) | (3u << 24u) | (2u << 26u);
+    base.pf_v7_chunk_m = 4096;
+    std::set<uint64_t> tags, keys;
+    for (unsigned mode = 0; mode < 10; ++mode) for (bool router : {false,true}) {
+        auto boot = base;
+        kimi::startup_prefill_trials(boot, mode, router);
+        CHECK((boot.pf_v7_chunk_m & ~(kimi::kStartupFp8Pair | kimi::kStartupFp8Direct)) == 4096, "chunk size changed");
+        CHECK(tags.insert((uint64_t(boot.pf_v7_chunk_m) << 32) | boot.sam_ready).second, "wire collision");
+        auto key = kimi::startup_digest_fingerprint_input(boot, default_cache_key());
+        CHECK(keys.insert((uint64_t(key.pf_v7_chunk_m) << 32) | key.sam_ready).second, "disk collision");
+        const bool stock = !mode && !router;
+        CHECK(kimi::startup_records_match(boot, base) == stock, "prefill trial wire mismatch");
+        CHECK(same_fingerprint_input(boot, base) == stock, "prefill trial reused stock cache");
+    }
+}
+
+static void test_kda18_digest() {
+    auto base = turbo_build_digest(false);
+    // FJ votes including both bits of T18, TM18, TL18 and P18.
+    base.pf_v7_chunk_m = 4096u | (3u << 29u) | (1u << 24u) | (1u << 27u) | kimi::kStartupSharedPrefix;
+    for (unsigned mode = 0; mode < 10; ++mode) for (bool router : {false,true}) {
+        auto stock = base;
+        kimi::startup_prefill_trials(stock, mode, router);
+        auto trial = stock;
+        trial.pf_v7_chunk_m |= kimi::kStartupKda18;
+        CHECK(!kimi::startup_records_match(trial, stock), "KDA18 absent from boot vote");
+        CHECK(!same_fingerprint_input(trial, stock), "KDA18 reused stock cache");
+        CHECK((trial.pf_v7_chunk_m & ~kimi::kStartupKda18) == stock.pf_v7_chunk_m,
+              "KDA18 altered another trial or geometry");
+    }
+}
+
+static void test_p18_shared_digest() {
+    auto base = turbo_build_digest(false);
+    base.pf_v7_chunk_m = 4096;
+    for (unsigned mode = 0; mode < 8; ++mode) for (bool router : {false,true}) {
+        auto stock = base;
+        kimi::startup_prefill_trials(stock, mode, router);
+        auto trial = stock;
+        trial.pf_v7_chunk_m |= kimi::kStartupSharedPrefix;
+        CHECK(!kimi::startup_records_match(trial, stock), "shared prefix absent from boot vote");
+        CHECK(!same_fingerprint_input(trial, stock), "shared prefix reused stock cache");
+        CHECK((trial.pf_v7_chunk_m & ~kimi::kStartupSharedPrefix) == stock.pf_v7_chunk_m,
+              "shared prefix altered the underlying geometry");
+    }
+    // Disk salt applied after the vote. Check the no-replica fallback, every
+    // partial shared prefix and every router prefix on the full shared tier.
+    std::set<uint32_t> salts;
+    uint8_t geometry[KIMI_NUM_LAYERS]{};
+    for (unsigned i = 0; i <= 2u * (KIMI_NUM_LAYERS - 1u); ++i) {
+        if (i > 0) geometry[1u + (i-1u) % (KIMI_NUM_LAYERS-1u)] = i < KIMI_NUM_LAYERS ? 1u : 3u;
+        CHECK(salts.insert(nvme_cache_crc32c(geometry, sizeof(geometry), 0x50313853u)).second,
+              "replica checkpoint salt collision");
+    }
+}
+
+static void test_glp_startup_modes() {
+    for (auto reference : {default_build_digest(), turbo_build_digest(false)}) {
+        for (unsigned policy = 0; policy < 2; ++policy) {
+            if (policy) reference.sched_policy_version += SCHED_V7_POLICY_FILE_REVISION_STEP;
+            CHECK(reference.magic == kimi::startup_glp_magic(false, false), "legacy wire magic changed");
+            auto glp = reference, capture = reference;
+            glp.magic = kimi::startup_glp_magic(true, false);
+            capture.magic = kimi::startup_glp_magic(false, true);
+            CHECK(capture.magic != (reference.magic ^ (1ull << 62)), "legacy GLP collector can join");
+            CHECK(!kimi::startup_records_match(glp, reference) && !kimi::startup_records_match(capture, reference)
+                  && !kimi::startup_records_match(glp, capture), "GLP mode mismatch passed startup");
+            CHECK(kimi::startup_policy_record_follows(glp) == bool(policy), "GLP changed policy exchange");
+            CHECK(same_fingerprint_input(reference, glp), "disk separation must use the GLP directory and namespace");
+        }
+    }
+}
+
+// Exercise the full wire product, even schedules that currently select disjoint graphs.
+static void test_combined_trials() {
+    constexpr uint32_t glint[] = {0u, kimi::startup_glint(1, true), kimi::startup_glint(2, true),
+                                  kimi::startup_glint(1, false)};
+    constexpr uint32_t occupied = 1u | (15u << 1u) | (1u << 6u) | (255u << 8u) |
+                                  (3u << 16u) | (15u << 20u) | (3u << 24u) | (3u << 26u);
+    std::set<uint64_t> tags;
+    for (uint32_t g : glint) for (unsigned s = 0; s < 4; ++s) for (unsigned fp8 = 0; fp8 < 10; ++fp8)
+        for (bool router : {false,true}) for (bool slab : {false,true}) {
+            auto d = default_build_digest();
+            d.sam_ready = g | kimi::s18::vote(s) | (slab ? kimi::slab18::vote : 0u);
+            d.pf_v7_chunk_m = 256;
+            kimi::startup_prefill_trials(d, fp8, router);
+            const uint32_t tag = d.sam_ready;
+            CHECK(!(tag & occupied), "trial overlaps a pre-existing sam_ready bit");
+            CHECK(tags.insert((uint64_t(d.pf_v7_chunk_m) << 32) | tag).second, "two trial configurations alias");
+            d.sam_ready |= occupied;
+            const auto key = kimi::startup_digest_fingerprint_input(d, default_cache_key());
+            CHECK((key.sam_ready & ~occupied & ~kimi::kGlintMask) == (tag & ~kimi::kGlintMask),
+                  "disk key lost a prefill, SLAB or shared K2 vote");
+        }
+    CHECK(tags.size() == 640, "incomplete trial matrix");
+}
+
+static void test_glint_digest() {
+    static_assert(kimi::startup_glint(1, true) == (1u << 5u));
+    static_assert(kimi::startup_glint(2, true) == (1u << 28u));
+    static_assert(kimi::startup_glint(1, false) == kimi::startup_glint(2, false));
+    static_assert((kimi::kGlintMask & (1u << 7u)) == 0u);
+    static_assert((kimi::kGlintMask & ((3u << 16u) | kimi::kStartupShortPrefill | (3u << 26u))) == 0u);
+    for (auto reference : {default_build_digest(), turbo_build_digest(false)}) {
+        // Both batch votes, short prefill and ALTO2 must coexist with GLINT.
+        reference.sam_ready |= (1u << 7u) | (3u << 16u) | kimi::kStartupShortPrefill | (2u << 26u);
+        for (unsigned arm : {1u, 2u}) {
+            auto ready = reference, disabled = reference, other = reference;
+            ready.sam_ready |= kimi::startup_glint(arm, true);
+            disabled.sam_ready |= kimi::startup_glint(arm, false);
+            other.sam_ready |= kimi::startup_glint(3u - arm, true);
+            CHECK(!kimi::startup_records_match(ready, disabled), "GLINT readiness hidden by B18 ALTO");
+            CHECK(!kimi::startup_records_match(ready, other), "different GLINT arms passed startup");
+            CHECK(!kimi::startup_records_match(reference, disabled), "GLINT build mismatch passed startup");
+#if KIMI_AST_GLINT
+            CHECK(same_fingerprint_input(reference, ready) && same_fingerprint_input(reference, disabled),
+                  "GLINT gather changed NVMe key");
+            auto shared = ready;
+            shared.sam_ready ^= (1u << 7u);
+            CHECK(!kimi::startup_records_match(shared, ready), "GLINT shadowed the S18 shared vote");
+            ready.sam_ready ^= (1u << 17u);
+            CHECK(!same_fingerprint_input(reference, ready), "GLINT dropped the batch FINCH disk bit");
+#if !KIMI_B18_ALTO
+            disabled.sam_ready ^= (1u << 16u);
+            CHECK(!same_fingerprint_input(reference, disabled), "GLINT dropped the ALTO vote");
+#endif
+#endif
+        }
+    }
+}
+
+static void test_short_prefill_digest() {
+    for (const auto& reference : {default_build_digest(), turbo_build_digest(false)}) {
+        auto experimental = reference;
+        experimental.sam_ready |= kimi::kStartupShortPrefill;
+        CHECK(!kimi::startup_records_match(reference, experimental), "short prefill skew passed startup");
+        CHECK(!same_fingerprint_input(reference, experimental), "short prefill shared an NVMe key");
+    }
+}
+
 static void test_copy_model_digest() {
     // Change one policy input at a time. Rank agreement must fail, while the
     // historical NVMe fingerprint and the low mode/bypass bits stay identical.
@@ -1741,6 +1885,13 @@ int main() {
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();
+    test_prefill_trials();
+    test_p18_shared_digest();
+    test_kda18_digest();
+    test_glp_startup_modes();
+    test_glint_digest();
+    test_combined_trials();
+    test_short_prefill_digest();
     test_copy_model_digest();
     test_fingerprint_pinned();
     test_turbo_prefill_dynk();

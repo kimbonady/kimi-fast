@@ -78,12 +78,17 @@ struct KdaWyCheckpoints {
 
 // Returns 1 if libkimi_prefill_v7.a was compiled with KIMI_TURBO_KDA_FP16=1, else 0.
 uint32_t kda_wy_v7_turbo_fp16_variant();
+// The archive owns the experimental layout used for the Turbo startup vote.
+bool kda_wy_v7_turbo_reuse();
 
 #if KIMI_PREFILL_KDA_L2
 // begin/end index the original call so prep can read the original convolution taps.
 // end == 0 denotes M. Storage retains the six-chunk capacity for the split-half state kernel.
 struct KdaWyRange {
     uint32_t begin = 0, end = 0, slab = 192;
+#if KIMI_PREFILL_KDA_L2_CHECK && KIMI_KDA18
+    bool md_turbo_control = false;
+#endif
 };
 
 constexpr bool kda_wy_cut_valid(uint32_t row, const uint32_t* stops, uint32_t count) {

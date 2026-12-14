@@ -276,8 +276,8 @@ struct DSparkTreeCtx {
     __nv_bfloat16* d_slot_v_slab   = nullptr;
     kimi::dspark::DSparkBatchMeta* d_batch_meta      = nullptr;
     kimi::dspark::DSparkBatchMeta* h_batch_meta      = nullptr;
-    DSparkDraftTree*               d_batch_out_trees = nullptr;  // [DSPARK_MULTI_MAX_SLOTS]
-    DSparkDraftTree*               h_batch_out_trees = nullptr;  // [DSPARK_MULTI_MAX_SLOTS]
+    DSparkDraftTree*               d_batch_out_trees = nullptr;  // [DSPARK_BATCH_LAUNCH_SLOTS]
+    DSparkDraftTree*               h_batch_out_trees = nullptr;  // [DSPARK_BATCH_LAUNCH_SLOTS]
 
     // CUDA events for microsecond per-stage profiling
     cudaEvent_t ev[7] = {};
@@ -1926,9 +1926,9 @@ KimiFastStatus dspark_tree_init_multi_slots(
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_slot_k_slab), slab_elems * sizeof(__nv_bfloat16)) == cudaSuccess) &&
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_slot_v_slab), slab_elems * sizeof(__nv_bfloat16)) == cudaSuccess) &&
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_meta), sizeof(DSparkBatchMeta)) == cudaSuccess) &&
-        (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_out_trees), size_t(std::min(num_slots, DSPARK_MULTI_MAX_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess) &&
+        (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_out_trees), size_t(std::min(num_slots, DSPARK_BATCH_LAUNCH_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess) &&
         (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_meta), sizeof(DSparkBatchMeta)) == cudaSuccess) &&
-        (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_out_trees), size_t(std::min(num_slots, DSPARK_MULTI_MAX_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess);
+        (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_out_trees), size_t(std::min(num_slots, DSPARK_BATCH_LAUNCH_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess);
     if (!ok) {
         if (ctx->d_slot_k_slab)     { cudaFree(ctx->d_slot_k_slab);         ctx->d_slot_k_slab     = nullptr; }
         if (ctx->d_slot_v_slab)     { cudaFree(ctx->d_slot_v_slab);         ctx->d_slot_v_slab     = nullptr; }
@@ -2139,7 +2139,7 @@ static KimiFastStatus prepare_batch_drafts(
     bool projected, cudaStream_t stream)
 {
     using namespace kimi::dspark;
-    if (!reqs || num_reqs == 0u || num_reqs > DSPARK_MULTI_MAX_SLOTS || num_reqs > ctx->multi_num_slots ||
+    if (!reqs || num_reqs == 0u || num_reqs > DSPARK_BATCH_LAUNCH_SLOTS || num_reqs > ctx->multi_num_slots ||
         !ctx->d_slot_k_slab || !ctx->d_slot_v_slab || !ctx->d_batch_meta || !ctx->h_batch_meta) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
@@ -2243,7 +2243,7 @@ static KimiFastStatus build_batch_drafts(
     bool projected, cudaStream_t stream)
 {
     if (!ctx) return KIMI_FAST_ERR_INVALID_ARG;
-    uint32_t new_valid_end[DSPARK_MULTI_MAX_SLOTS] = {};
+    uint32_t new_valid_end[DSPARK_BATCH_LAUNCH_SLOTS] = {};
     auto status = out_trees ? prepare_batch_drafts(ctx, reqs, num_reqs, use_confidence, adaptive,
                                                   new_valid_end, projected, stream) : KIMI_FAST_ERR_INVALID_ARG;
     // Request validation is replicated, so invalid requests miss the cache on every rank and vote.

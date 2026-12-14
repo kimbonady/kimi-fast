@@ -393,7 +393,82 @@ static void test_replicated_restore_failure() {
     }
 }
 
+#if KIMI_B18_PREFILL
+static void test_short_prefill() {
+    struct Meta {
+        uint32_t prefill_pos, prefix_hit_tokens, top_logprobs, pf_waited, pf_deferred;
+        float temp;
+    } seqs[32]{};
+    uint32_t ids[16]{21u, 3u}, rem[16]{127u, 32u};
+    SchedPrefillCand c[16]{};
+    auto eligible = [&] { return sched_v7_b18_candidates(seqs, 3, 1, 0, 2, ids, rem, c); };
+    CHECK(!sched_v7_b18_candidates(seqs, 1, 0, 0, 1, ids, rem, c));
+    CHECK(!sched_v7_b18_candidates(seqs, 3, 0, 1, 2, ids, rem, c));
+    CHECK(!sched_v7_b18_candidates(seqs, 3, 0, 0, 2, ids, rem, c));
+    CHECK(!sched_v7_b18_candidates(seqs, 3, 3, 0, 0, ids, rem, c));
+    CHECK(eligible());
+    for (uint32_t tail : {0u, 31u, 128u}) {
+        rem[1] = tail;
+        CHECK(!eligible());
+    }
+    rem[1] = 32u;
+    auto& m = seqs[3];
+    for (auto field : {&m.prefill_pos, &m.prefix_hit_tokens, &m.top_logprobs}) {
+        *field = 1u;
+        CHECK(!eligible());
+        *field = 0u;
+    }
+    m.temp = 0.1f;
+    CHECK(!eligible());
+    m.temp = 0.f;
+    m.pf_deferred = 1u;
+    seqs[21].pf_waited = 8u;
+    CHECK(eligible() && c[0].seq_id == 21u && c[0].waited == 8u && c[1].deferred == 1u);
+    CHECK(sched_v7_prefill_pick(c, 2, SCHED_V7_PREFILL_AGE_SLICES) == 0u);
+
+    for (uint32_t width = 2; width <= 16; ++width) {
+        for (auto& seq : seqs) seq = {};
+        uint32_t budget = 0, dec = 0, steps = 0;
+        while (dec < width && steps < 2 * width) {
+            for (uint32_t i = 0; i < width - dec; ++i) {
+                ids[i] = 31u - i - dec;
+                rem[i] = 32u + i + dec;
+            }
+            CHECK(sched_v7_b18_candidates(seqs, width, dec, 0, width - dec, ids, rem, c));
+            const auto rc = sched_v7_b18_run(budget, dec, [&] {
+                CHECK(!(steps % 2u));
+                const auto pick = sched_v7_prefill_pick(c, width - dec, SCHED_V7_PREFILL_AGE_SLICES);
+                CHECK(pick == 0 && c[0].seq_id == 31u - dec && c[0].waited == dec);
+                sched_v7_prefill_charge(c, width - dec, pick, SCHED_V7_PREFILL_AGE_SLICES);
+                for (uint32_t i = 0; i < width - dec; ++i) seqs[ids[i]].pf_waited = c[i].waited;
+                ++dec;
+                budget = dec == 1 ? 0u : 4u;  // baseline slice writes this before returning
+                return KIMI_BATCH_OK;
+            }, [&] {
+                CHECK(steps % 2u && dec);
+                return KIMI_BATCH_OK;
+            });
+            CHECK(rc == KIMI_BATCH_OK);
+            ++steps;
+        }
+        CHECK(steps == 2 * width - 1 && dec == width && budget == 1);
+    }
+    for (uint32_t initial : {0u, 1u, 4u}) {
+        for (auto status : {KIMI_BATCH_ERR_CUDA, KIMI_BATCH_ERR_ADMISSION, KIMI_BATCH_OK}) {
+            uint32_t budget = initial, calls = 0;
+            auto run = [&] { ++calls; return status; };
+            CHECK(sched_v7_b18_run(budget, 3, run, run) == status);
+            CHECK(calls == (status == KIMI_BATCH_ERR_ADMISSION ? 2u : 1u));
+            CHECK(budget == (status == KIMI_BATCH_OK ? uint32_t(!initial) : initial));
+        }
+    }
+}
+#endif
+
 int main() {
+#if KIMI_B18_PREFILL
+    test_short_prefill();
+#endif
     test_refused_slice_fallback();
     test_restore_preparation_vote();
     test_replicated_restore_failure();

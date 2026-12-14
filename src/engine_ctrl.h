@@ -24,7 +24,12 @@ enum CtrlOp : uint32_t {
 #if KIMI_TURBO_PREFILL_DYNK
     CTRL_PREFILL_REMAINING  = 11u,  // CTRL_PREFILL followed by the prompt's remaining length (--turbo)
 #endif
+    // Keep 11..13 reserved even when optional protocol features are off.
+    CTRL_GLP_CAPTURE        = 14u,
 };
+#if KIMI_VISION
+static_assert(CTRL_GLP_CAPTURE != CTRL_VISION_PLAN && CTRL_GLP_CAPTURE != CTRL_SINGLE_VISION);
+#endif
 
 struct CtrlCmd {
     uint32_t op;

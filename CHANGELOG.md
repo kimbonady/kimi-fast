@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.8.0](#v180-2026-12-14) | 2026-12-14 | — | **`38.50 / 38.99`** (opt-in `--turbo` **`46.63 / 47.20`**) | Long-context one-stream verify on faster projection kernels, a new verify budget for four or more requests, a fuller router replica budget and an honoured explicit KV pool in default mode; faster one-stream and long-context steps, merged follow-up prefill and more prefill replicas in `--turbo`; optional Weightless GLP in both modes |
 | [v1.7.0](#v170-2026-12-13) | 2026-12-13 | — | **`38.23 / 38.95`** (opt-in `--turbo` **`46.34 / 46.80`**) | Faster single-stream decode and prefill, RAM prefix-cache fix, memory-aware router and vision placement |
 | [v1.6.1](#v161-2026-12-12) | 2026-12-12 | — (not reported) | default unchanged (same device code as `v1.6.0`) | Patch release for `--turbo` tool calls: rows pinned by the special-token guard no longer use up the expert budget of the other draft rows, so no control token lands inside a tool-call header with thinking disabled (reproducers `0/5` → `5/5`, `8`-call set `7/8` → `8/8` over HTTP and SSE, hard `64`-call probe `56/64` → `64/64`); new tool-call gate in the `--turbo` release checks; default mode unchanged; new `--turbo` startup agreement and NVMe prefix-cache key |
 | [v1.6.0](#v160-2026-12-11) | 2026-12-11 | — (not reported) | **`35.16` / `35.98`** *(opt-in `--turbo`: **`45.70` / `45.52`**)* | Image input (base64 PNG / JPEG with a one-time `vision.kimi` pack), three prefix-cache serving features on by default, adaptive wide-copy bets (lossless: RealMark lane 1 `948.2 → 979.1` points, `-3.9%` wall time), new prefill DSA thresholds (cold prefill `+2.0%` to `+4.2%` at `14K–58K` tokens), two-tier local MLA mirror to `32,768` tokens (one-stream step at `32K` `85.2 → 81.8 ms`, `270` instead of `432 MiB` per rank), adaptive draft-row expert pruning with a special-token guard in `--turbo` (`quick` `+4.9%`, RealMark lane 1 `972.9 → 991.5` points at `42.1 tok/s` in `461.3 s`); default `quick` `+0.1%`, `speedbench load` `C=16` `72.6 → 74.1 tok/s`; `30/30` guard in both modes; new startup agreement and NVMe prefix-cache keys |
@@ -48,9 +49,63 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.6.0 --turbo`** *(opt-in, lossy)* | — | **`45.70` / `45.52`** | **`43.39`** | `46.82` | `46.30` | **`52.19`** | `498.7 ms` / **`633.4 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v160_turbo_quick.json`](results/kimi_fast_v160_turbo_quick.json) |
 | `kimi-fast v1.7.0` | — | `38.23 / 38.95` | `38.52` | `39.25` | `39.81` | `47.61` | `467.4 ms` / `613.9 ms` | `30/30` (`2/2` sent.) | — |
 | `kimi-fast v1.7.0 --turbo` | — | `46.34 / 46.80` | `44.11` | `49.01` | `50.69` | `54.81` | `498.6 ms` / `644.9 ms` | `30/30` (`2/2` sent.) | — |
+| `kimi-fast v1.8.0` | — | `38.50 / 38.99` | `38.37` | `39.27` | `39.74` | `47.38` | `465.4 ms` / `613.3 ms` | `30/30` (`2/2` sent.) | — |
+| `kimi-fast v1.8.0 --turbo` | — | `46.63 / 47.20` | `44.38` | `49.71` | `51.64` | `55.32` | `475.6 ms` / `625.9 ms` | `30/30` (`2/2` sent.) | — |
 
 ¹ The archived `v1.5.2` default-mode file is a second boot of the same binaries. Its outputs equal those of the release
 boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that run's JSON was not kept.
+
+---
+
+## v1.8.0 (2026-12-14)
+
+On six DGX Sparks the 30-prompt quick test reached a median of **38.50 tok/s** by default
+and **46.63 tok/s** with opt-in `--turbo`. A plain `make` now builds the v1.8.0 profile.
+`make KIMI_PROFILE=170` still builds the v1.7.0 profile.
+
+Default mode:
+
+- **Long-context verify.** One-stream verify steps of 1 to 8 rows at long context now use the
+  sharded projection kernels that v1.7.0 used only for short 4, 6 and 8-row steps.
+  The full model still checks every draft token.
+- **Four or more requests.** With at least four greedy requests decoding at once, each step has a fixed
+  budget of verify rows, and the scheduler fills it with the most likely draft rows first.
+  Two or three requests keep the v1.7.0 behaviour. Against v1.7.0, the total rate went from
+  64.11 to 69.08 tok/s at C=4 and from 97.45 to 104.02 tok/s at C=16, with the same outputs.
+- **Router replicas.** When the ranks vote on how many router layers to replicate, each rank now counts
+  only the KDA and batch memory it still has to allocate. More layers can fit on the same memory.
+  The startup log reports the count. The release starts replicated all 92 layers in both modes
+  (v1.7.0 on the same cluster: 21 of 92 by default, none with `--turbo`).
+- **KV pool.** `scripts/cluster_6x.sh` now starts default mode with a 1,835,008-token pool
+  (`--turbo` keeps 2,097,152). With the full pool only 33 of 92 router layers fit and cold prefill
+  stays near 986 tok/s. The request limit is still 1M tokens. An explicitly smaller pool, from
+  `--kv-cache-tokens` or `KIMI_FAST_KV_POOL_TOKENS`, is now honoured. See
+  [running.md](docs/running.md#what-the-size-flags-mean).
+
+`--turbo`:
+
+- **One-stream steps.** The expert Down projection and the router use new kernels for short one-stream steps.
+- **Long context.** In one-stream long-context steps the attention projections overlap with DSA scoring
+  and the remote KV gather.
+- **Follow-up prompts.** A short follow-up after a cached prefix of at least 2,048 tokens is prefilled in
+  one merged pass when the checks allow it. Otherwise the engine uses the v1.7.0 path.
+- **Prefill replicas.** Prefill can replicate the router prefix and the shared expert weights. It can also use
+  the GB10 reserve and a budgeted part of host memory for full replicas. With less memory, it keeps a shorter
+  shared prefix. The FP8 expert prefill converts the compressed weights directly.
+- **KDA prefill.** The FP16 KDA prefill reuses its scratch memory chunk by chunk.
+
+Both modes:
+
+- **Weightless GLP (opt-in).** `kimi-serve` and `scripts/cluster_6x.sh` accept `--glp`, `--glp-base` and
+  `--glp-alpha` to apply a [Weightless](https://github.com/msuiche/weightless) GLP direction file at inference time.
+  It is off by default and no direction file ships with the release. See [docs/glp.md](docs/glp.md).
+
+Checks: both modes passed 30/30 quality questions and 8/8 tool calls over both HTTP and streaming.
+Both completed 16/16 tasks on RealMark lane 1, with 15/16 exact. The runner returned `valid=false`.
+These counts are diagnostic only.
+All six ranks must run the same library and front. Do not mix v1.7.0 and v1.8.0 ranks.
+See [benchmark methods and limits](docs/benchmarks.md#v180-measurements) and
+[release build settings](docs/running.md#release-build-settings).
 
 ---
 

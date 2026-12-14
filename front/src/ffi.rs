@@ -355,6 +355,24 @@ type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHand
 type FnInitEdv = unsafe extern "C" fn(
     *const KimiFastConfig, u32, *const u32, u32, *mut *mut KimiFastHandle,
 ) -> c_int;
+#[repr(C)]
+struct GlpOptions {
+    struct_size: u32,
+    flags: u32,
+    alpha: f32,
+    reserved: u32,
+    path: *const c_char,
+    base_ack: *const c_char,
+}
+
+type FnInitGlpTurbo = unsafe extern "C" fn(
+    *const KimiFastConfig, *const KimiFastInitOptions, *const GlpOptions,
+    *const u32, u32, *mut *mut KimiFastHandle,
+) -> c_int;
+type FnInitV3 = unsafe extern "C" fn(
+    *const KimiFastConfig, *const KimiFastInitOptions, *const GlpOptions, *mut *mut KimiFastHandle,
+) -> c_int;
+
 type FnInitV2 = unsafe extern "C" fn(
     *const KimiFastConfig,
     *const KimiFastInitOptions,
@@ -783,6 +801,16 @@ impl KimiFastLib {
         None
     }
 
+    fn glp_turbo_initializer(&self) -> Option<FnInitGlpTurbo> {
+        #[cfg(unix)]
+        if !self._dl.0.is_null() {
+            // Safety: the optional symbol has the signature declared in kimi_fast.h.
+            let p = unsafe { dlsym(self._dl.0, c"kimi_fast_init_glp_turbo".as_ptr()) };
+            return (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitGlpTurbo>(p) });
+        }
+        None
+    }
+
     /// Uses legacy init unless the caller requests versioned options.
     fn init_handle(
         &self,
@@ -790,9 +818,44 @@ impl KimiFastLib {
         enable_turbo: bool,
         kv_admission_cap: bool,
         edv: Option<(FnInitEdv, &[u32])>,
+        glp: Option<&crate::cli::Glp>,
     ) -> Result<*mut KimiFastHandle, String> {
         let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        let (name, rc) = if let Some((init, ids)) = edv {
+        let (name, rc) = if let Some(g) = glp {
+            let file = CString::new(g.file.as_str()).map_err(|e| e.to_string())?;
+            let base = CString::new(g.base.as_str()).map_err(|e| e.to_string())?;
+            let opts = KimiFastInitOptions {
+                struct_size: std::mem::size_of::<KimiFastInitOptions>() as u32,
+                enable_turbo: enable_turbo.into(),
+                kv_admission_cap: kv_admission_cap.into(),
+            };
+            let glp_opts = GlpOptions {
+                struct_size: std::mem::size_of::<GlpOptions>() as u32,
+                flags: g.alpha.is_some().into(),
+                alpha: g.alpha.unwrap_or_default(),
+                reserved: 0,
+                path: file.as_ptr(),
+                base_ack: base.as_ptr(),
+            };
+            if enable_turbo {
+                let init = self.glp_turbo_initializer()
+                    .ok_or("--turbo --glp requires a library exporting kimi_fast_init_glp_turbo")?;
+                let (ptr, count) = match edv {
+                    Some((_, ids)) => (ids.as_ptr(), u32::try_from(ids.len())
+                        .map_err(|_| "too many tokenizer special IDs")?),
+                    None => (std::ptr::null(), 0),
+                };
+                // Safety: option strings and tokenizer IDs are borrowed only during init.
+                ("kimi_fast_init_glp_turbo", unsafe {
+                    init(cfg, &opts, &glp_opts, ptr, count, &mut handle)
+                })
+            } else {
+                let init = dl_resolve_init_v3(self._dl.0)
+                    .ok_or("--glp requires a library exporting kimi_fast_init_v3")?;
+                // Safety: the strings and both option records live until the native call returns.
+                ("kimi_fast_init_v3", unsafe { init(cfg, &opts, &glp_opts, &mut handle) })
+            }
+        } else if let Some((init, ids)) = edv {
             let count = u32::try_from(ids.len()).map_err(|_| "too many tokenizer special IDs")?;
             // Safety: the native initializer copies the borrowed slice during this call.
             ("kimi_fast_init_edv_special", unsafe {
@@ -839,6 +902,22 @@ fn dl_resolve_init_v2(dl: *mut c_void) -> Option<FnInitV2> {
 
 #[cfg(not(unix))]
 fn dl_resolve_init_v2(_dl: *mut c_void) -> Option<FnInitV2> {
+    None
+}
+
+#[cfg(unix)]
+fn dl_resolve_init_v3(dl: *mut c_void) -> Option<FnInitV3> {
+    if dl.is_null() {
+        return None;
+    }
+    // Safety: valid dl handle and NUL-terminated symbol name.
+    let ptr = unsafe { dlsym(dl, c"kimi_fast_init_v3".as_ptr()) };
+    // Safety: the symbol signature matches `include/kimi_fast.h`.
+    (!ptr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitV3>(ptr) })
+}
+
+#[cfg(not(unix))]
+fn dl_resolve_init_v3(_dl: *mut c_void) -> Option<FnInitV3> {
     None
 }
 
@@ -2326,6 +2405,17 @@ impl FastEngine {
         kv_admission_cap: bool,
         mode: IncrementalTokenize,
     ) -> Result<(Self, Option<KimiTokenizer>), String> {
+        Self::open_with_glp(lib, p, enable_turbo, kv_admission_cap, mode, None)
+    }
+
+    pub fn open_with_glp(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+        kv_admission_cap: bool,
+        mode: IncrementalTokenize,
+        glp: Option<&crate::cli::Glp>,
+    ) -> Result<(Self, Option<KimiTokenizer>), String> {
         let init = if enable_turbo { lib.edv_initializer() } else { None };
         let tokenizer = init
             .map(|_| KimiTokenizer::open_dir_with_mode(p.pack_path, mode))
@@ -2336,7 +2426,7 @@ impl FastEngine {
             .ok()
             .as_deref()
             == Some("1");
-        let engine = Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single, edv)?;
+        let engine = Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single, edv, glp)?;
         Ok((engine, tokenizer))
     }
 
@@ -2347,6 +2437,7 @@ impl FastEngine {
         kv_admission_cap: bool,
         force_single: bool,
         edv: Option<(FnInitEdv, &[u32])>,
+        glp: Option<&crate::cli::Glp>,
     ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -2366,7 +2457,7 @@ impl FastEngine {
             peers: peers_c.as_ptr(),
         };
 
-        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap, edv)?;
+        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap, edv, glp)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -3108,6 +3199,10 @@ mod tests {
 
         assert_eq!(align_of::<KimiFastInitOptions>(), 4);
         assert_eq!(size_of::<KimiFastInitOptions>(), 12);
+        assert_eq!(size_of::<GlpOptions>(), 32);
+        assert_eq!(offset_of!(GlpOptions, alpha), 8);
+        assert_eq!(offset_of!(GlpOptions, path), 16);
+        assert_eq!(offset_of!(GlpOptions, base_ack), 24);
         assert_eq!(offset_of!(KimiFastInitOptions, struct_size), 0);
         assert_eq!(offset_of!(KimiFastInitOptions, enable_turbo), 4);
 
@@ -3354,6 +3449,20 @@ mod tests {
                 tree_budget: None,
             };
             FastEngine::open_with_options(lib, &params, turbo, cap)
+        }
+
+        #[test]
+        fn glp_never_falls_back_to_unsteered_init() {
+            reset();
+            let lib = mock_lib(resolve_present);
+            let glp = crate::cli::Glp { file: "unused".into(), base: "x/y".into(), alpha: None };
+            // Safety: the config contains only integers and raw pointers. No call may reach C.
+            let cfg: KimiFastConfig = unsafe { std::mem::zeroed() };
+            let err = lib.init_handle(&cfg, false, false, None, Some(&glp)).unwrap_err();
+            assert!(err.contains("kimi_fast_init_v3"));
+            let err = lib.init_handle(&cfg, true, true, None, Some(&glp)).unwrap_err();
+            assert!(err.contains("kimi_fast_init_glp_turbo"));
+            assert_eq!(counters(), (0, 0, 0, 0));
         }
 
         #[test]
@@ -3678,7 +3787,7 @@ mod tests {
                 spec_len: 4,
                 tree_budget: None,
             };
-            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false, None)
+            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false, None, None)
                 .expect("batched open");
             assert!(batched.supports_batching());
             assert_eq!(batched.caps.max_concurrency, 8);
@@ -3688,7 +3797,7 @@ mod tests {
             // A forced single-stream engine (and a follower rank) serve greedily, one at a time.
             for (rank, force_single) in [(0, true), (1, false)] {
                 let engine =
-                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single, None)
+                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single, None, None)
                         .expect("single-stream open");
                 assert!(!engine.supports_batching());
                 assert_eq!(engine.caps.max_concurrency, 1);
@@ -3707,9 +3816,9 @@ mod tests {
                     max_context: 1_048_576,
                     ..params(0)
                 };
-                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true, None).unwrap();
+                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true, None, None).unwrap();
                 assert_eq!(engine.caps.max_context_tokens, want, "world_size={world_size}");
-                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None).unwrap();
+                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None, None).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
         }

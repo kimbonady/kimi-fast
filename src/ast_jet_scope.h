@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "l18_finch.h"
 #ifndef KIMI_AST_JET_MASK
 #define KIMI_AST_JET_MASK 15
 #endif
@@ -14,6 +15,7 @@ struct AstJetTag {
     cudaStream_t stream{};
     const void* state{};
     uint32_t rows{};
+    bool long_c1{};
 };
 inline AstJetTag& ast_jet_tag() {
     static thread_local AstJetTag current{};

@@ -2951,6 +2951,7 @@ struct PrefillLayer {
     uint32_t next_bank_cnt{};
     __nv_bfloat16* next_prefix_ptr{};
     bool want_tap_here = false;
+    bool glp_side_done = false;
 };
 
 // Per-invocation host state. The workspace owns the device buffers.
@@ -5447,12 +5448,16 @@ struct PrefillChunk {
         constexpr size_t state_bytes = KIMI_HEADS_TP6 * KIMI_HEAD_DIM * KIMI_HEAD_DIM * sizeof(float);
         auto& ref = ws.kda_check;
         if (range.begin == 0) {
+            kimi_v7::KdaWyRange control{0, 0, kimi_v7::KDA_WY_MAX_SUB};
+#if KIMI_KDA18
+            if (args.kda_turbo_fp16 && kda_inter48_ovr && !args.kda_wy_reference)
+                control = {0, 0, 192u, true};
+#endif
             ref.ck.n = ck.n;
             for (uint32_t i = 0; i < ck.n; ++i) ref.ck.rows[i] = ck.rows[i];
             if (cudaMemcpyAsync(ref.state, state, state_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
                 cudaMemcpyAsync(ref.hist, ch, 3 * hist * 2, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                !launch(ref.state, ref.hist, ref.out, ref.fp8, ref.scales, ref.ck,
-                        {0, 0, kimi_v7::KDA_WY_MAX_SUB})) return false;
+                !launch(ref.state, ref.hist, ref.out, ref.fp8, ref.scales, ref.ck, control)) return false;
         }
 #endif
         if (args.kda_wy_reference) range.slab = kimi_v7::KDA_WY_MAX_SUB;
@@ -6246,7 +6251,7 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
-    KimiFastStatus run_dense_ffn(const PrefillLayer& layer) {
+    KimiFastStatus run_dense_ffn(PrefillLayer& layer) {
         const auto& L = layer.L;
         const uint32_t l = layer.l;
         if (prof) prof->dense_layers++;
@@ -6305,6 +6310,7 @@ struct PrefillChunk {
                 }
             }
             tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
+                if (args.glp) args.glp->apply(l, layer.prefix_ptr, my_h0, nullptr, st_side);
                 launch_pp_attn_res_norm_half(next_L, bank_cnt + 1u, 0u, my_h0, false, st_side);
             });
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
@@ -6345,6 +6351,7 @@ struct PrefillChunk {
                 }
             }
             tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
+                if (args.glp) args.glp->apply(l, layer.prefix_ptr + size_t(my_h0) * KIMI_HIDDEN, my_h1, nullptr, st_side);
                 launch_pp_attn_res_norm_half(next_L, bank_cnt + 1u, my_h0, my_h1, false, st_side);
             });
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
@@ -6373,7 +6380,7 @@ struct PrefillChunk {
                     return fail_cuda("pp_w2_df_zero_same", l + 1u);
                 }
             }
-            pp_next_preloaded = true;
+            layer.glp_side_done = pp_next_preloaded = true;
         } else {
             tmr->record(prof ? prof->ms_dense_ffn : dummy_ms, [&]() {
                 ok = run_mxfp8_gemm(ws.dense_fp8, ws.dense_sc, L.w_dense_down, L.s_dense_down,
@@ -6655,7 +6662,7 @@ struct PrefillChunk {
         return (half == 0u) ? owner_sh_ptr : (owner_sh_ptr + uint64_t(pp_M0) * collectives.my_up_cols);
     }
 
-    KimiFastStatus project_moe_output(const PrefillLayer& layer, const float* owner_sh_ptr, const float* ms_full
+    KimiFastStatus project_moe_output(PrefillLayer& layer, const float* owner_sh_ptr, const float* ms_full
 #if KIMI_PREFILL_COMM_OPT
                                       , MoeRsOverlapState* split_routed_ov = nullptr
 #endif
@@ -6751,6 +6758,7 @@ struct PrefillChunk {
                     }
                 }
                 tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
+                    if (args.glp) args.glp->apply(l, layer.prefix_ptr, my_h0, nullptr, st_side);
                     launch_pp_attn_res_norm_half(next_L, bank_cnt + 1u, 0u, my_h0, false, st_side);
                 });
                 tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
@@ -6801,6 +6809,7 @@ struct PrefillChunk {
                     }
                 }
                 tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
+                    if (args.glp) args.glp->apply(l, layer.prefix_ptr + size_t(my_h0) * KIMI_HIDDEN, my_h1, nullptr, st_side);
                     launch_pp_attn_res_norm_half(next_L, bank_cnt + 1u, my_h0, my_h1, false, st_side);
                 });
                 tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
@@ -6829,7 +6838,7 @@ struct PrefillChunk {
                         return fail_cuda("pp_w2_zero_same", l + 1u);
                     }
                 }
-                pp_next_preloaded = true;
+                layer.glp_side_done = pp_next_preloaded = true;
             } else {
 #if KIMI_PREFILL_COMM_OPT
                 if (split_routed_ov != nullptr) {
@@ -6918,7 +6927,7 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
-    KimiFastStatus run_routed_experts(const PrefillLayer& layer) {
+    KimiFastStatus run_routed_experts(PrefillLayer& layer) {
         const auto& L = layer.L;
         const uint32_t l = layer.l;
         bool ok = true;
@@ -7126,6 +7135,26 @@ struct PrefillChunk {
 
     KimiFastStatus capture_layer_taps(const PrefillLayer& layer) {
         const uint32_t l = layer.l;
+        // Both normal and packed members arrive here after the FFN. Window 2
+        // already consumed both projected halves on st_side before its join.
+        if (args.glp && !layer.glp_side_done) {
+            const uint32_t count = pingpong_active ? my_pp_rows : (seq_sp ? my_rows : M);
+            args.glp->apply(l, layer.prefix_ptr, count, nullptr, st);
+        }
+        if (args.capture && is_last_chunk) {
+            const uint32_t count = pingpong_active ? my_h1 : (seq_sp ? my_rows : M);
+            const uint32_t begin = pingpong_active ? pp_M0 + h1_r0 : (seq_sp ? my_r0 : 0u);
+            const uint32_t i = kimi_glp::last_local(M, begin, count);
+            if (i < count && (seq_sp || args.capture->rank == 0)) {
+                const uint32_t row = i + (pingpong_active ? my_h0 : 0u);
+                if (args.capture->seen[l] ||
+                    cudaMemcpyAsync(args.capture->last + size_t(l) * KIMI_HIDDEN,
+                                    layer.prefix_ptr + size_t(row) * KIMI_HIDDEN,
+                                    KIMI_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                    return fail_cuda("glp_capture", l);
+                args.capture->seen[l] = true;
+            }
+        }
         if (args.capture_dspark_taps) {
             uint32_t layer_1b = l + 1u;
             for (uint32_t ti = 0u; ti < 5u; ti++) {
@@ -7361,7 +7390,8 @@ struct PrefillChunk {
         }
 #endif
 #if KIMI_PREFILL_KDA_L2_CHECK
-        if (++ws.kda_check.steps % 64 == 0 && !ws.kda_check.report("periodic"))
+        ++ws.kda_check.steps;
+        if (!ws.kda_check.report("periodic"))
             return fail_cuda("kda_check_read", args.num_layers);
 #endif
 #if KIMI_PREFILL_KDA_L2

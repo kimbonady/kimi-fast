@@ -1,6 +1,7 @@
 #pragma once
 // engine_state.h — Shared internal state, workspaces, and declarations for libkimi_fast.so
 #include "kimi_fast.h"
+#include "kimi_glp_runtime.h"
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
 #include "moe_fc1_btab.cuh"
@@ -18,6 +19,7 @@
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
 #include "c1_residual_fusion.h"
+#include "s18_shared.h"
 #include "longctx_ctrl.h"
 #include "mla_local_mirror.h"
 #include "kimi_turbo.cuh"
@@ -38,6 +40,7 @@
 #include "../comm_v5/kimi_comm_v5.h"
 #include "../comm_v5/comm_ptx_v5.cuh"
 #include "../sched_v7/sched_v7.h"
+#include "tm18.h"
 #if KIMI_WIDE_COPY_ADAPTIVE
 #include "../spec_boost_v7/wide_copy_policy.hpp"
 #endif
@@ -330,6 +333,9 @@ struct BatchStepGpuMeta {
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+#if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
+    tm18::Probe tm18_probe;
+#endif
 #if KIMI_TURBO_CONTROL_VETO
     ControlVeto veto;
 #endif
@@ -667,7 +673,15 @@ struct BatchExecArena {
         return true;
     }
 
+#if KIMI_C18_ARENA
+    size_t c18_limit = 0u;
+#endif
+    static size_t storage_bytes(uint32_t world_size, uint32_t num_mla, uint32_t max_lpt_pages,
+                                uint64_t gathered_extra_rows, size_t rkv_state_bytes, size_t mirror_bytes);
     bool ensure_moe_sc() {
+#if KIMI_C18_ARENA
+        if (c18_limit) return false;  // this build promised the wide path at the replica vote
+#endif
         if (moe_sc_ready) return true;
         if (!moe_sc.alloc()) return false;
         moe_sc_ready = true;
@@ -930,6 +944,10 @@ struct KimiEngine {
     bool opt_moe_postwht_4pass = false;
     bool weights_v7_repacked = false;
     bool debug_bcast_tree = false;
+    std::unique_ptr<kimi_glp::Runtime> glp;
+    uint64_t glp_namespace = 0;
+    bool glp_collector = false;
+    kimi_glp::Capture* glp_capture = nullptr;  // borrowed by standalone prefill only
     TurboBootState* turbo = nullptr;  // non-null only with the opt-in --turbo W4A8/W6A8 dense weights
     Z2bBootState*   z2b   = nullptr;  // default mode (pack_v6, no --turbo): lossless Z2B-MXFP8 dense decode weights
 
@@ -980,6 +998,9 @@ struct KimiEngine {
         bool     no_merge   = false;  // a merged pass of this run was redone: the rest takes the chunk plan
     };
     C1PrefillRun c1_pf_run;
+#if KIMI_TM18
+    tm18::Stats tm18_stats;
+#endif
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
@@ -1308,6 +1329,10 @@ struct KimiEngine {
     cudaEvent_t  ev_commit_done = nullptr;
     cudaEvent_t  ev_tap_split   = nullptr;
     cudaEvent_t  ev_tap_join    = nullptr;
+#if KIMI_AST_GLINT
+    bool ast_glint_ready=false;
+    __nv_bfloat16 *ast_glint_local=nullptr,*ast_glint_all=nullptr;
+#endif
     bool         state_dma_pending = false;
     // Non-null while a pinned H2D fence could be neither recorded nor drained: wait_h2d_pinned() must drain this
     // stream (ev_state_dma may hold an older, completed record) before any pinned buffer is reused.
@@ -1934,6 +1959,10 @@ struct KimiEngine {
     unsigned long long l2_steps = 0;
     unsigned long long l2_last_bytes = 0;
     bool l2_check_report(bool release, bool launched = true);
+#if KIMI_L18_FINCH
+    void check_long_output(const uint8_t* x, const uint8_t* scales, const Fp8Seg& seg,
+                           uint32_t k, uint32_t rows, cudaStream_t st);
+#endif
     void check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
                                uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
 #endif
@@ -1943,9 +1972,16 @@ struct KimiEngine {
 #endif
     static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
     static_assert(KIMI_L2_PF_BYTES==(8u<<20));
-    static constexpr unsigned l2_layouts = 2u;  // 0 is unchanged
+    static constexpr unsigned base_layouts = 2u;  // 0 is unchanged
 #else
-    static constexpr unsigned l2_layouts = 1u + (KIMI_MOE_DOWN_PIPELINED != 0);
+    static constexpr unsigned base_layouts = 1u + (KIMI_MOE_DOWN_PIPELINED != 0);
+#endif
+#if KIMI_AST_GLINT
+    // Batch ALTO still selects layout 1 with full-width QA and KVA.
+    static constexpr unsigned glint_layout = base_layouts;
+    static constexpr unsigned l2_layouts = base_layouts + 1u;
+#else
+    static constexpr unsigned l2_layouts = base_layouts;
 #endif
     decode_l2::Windows attn_windows[l2_layouts][KIMI_NUM_LAYERS]{};
     bool init_attn_windows(decode_l2::Plan* device);
@@ -1980,7 +2016,11 @@ struct KimiEngine {
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
                              ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false),
-                             bool short_decode = false, bool ast_static = false);  // short_decode: KIMI_C1_SHORT_UNFUSED
+                             bool short_decode = false, bool ast_static = false
+#if KIMI_S18_SHARED
+                             , bool shared_forked = false
+#endif
+                             );
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     uint8_t* short_ref = nullptr;  // [12, 3584] quantized bytes followed by [12, 112] scales

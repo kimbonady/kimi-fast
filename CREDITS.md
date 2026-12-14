@@ -11,6 +11,7 @@ This repository is independently implemented in C++17, CUDA (`sm_121a`), `libibv
 - **Inferact & Red Hat AI Speculators** ([huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark)) — Joint creators of the **DSpark** 5-layer speculative draft checkpoint (`4.96 GB`, `block_size = 7`) and Markov confidence head used by `dspark_tree/`. Weights are downloaded directly from Hugging Face and not distributed here.
 - **firecrab-io** ([huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5)) (author on X: [`@nakotobuse`](https://x.com/nakotobuse)) — Creators of the **`exlr8-k1p5`-tuned DSpark** drafter, a quantization-aware fine-tune of Inferact's DSpark on completions of the `exlr8-k1p5` target, recommended since `v1.5.1` (a drop-in replacement for the original drafter). Weights are downloaded directly from Hugging Face under the Kimi K3.1-Pro license and not distributed here.
 - **The DFlash authors** ([github.com/z-lab/dflash](https://github.com/z-lab/dflash)) — Block-diffusion speculative drafting behind the DFlash/DSpark family of drafters.
+- **Matt Suiche & the weightless project** ([github.com/msuiche/weightless](https://github.com/msuiche/weightless)) — Creators of the **GLP (GGUF Layer Projection)** steering-vector format and its reader-conformance rules (`docs/spec/GLP.md`: `glp.mode`, `glp.hook_point`, the `direction.N` → layer `N` mapping, content hash), the projective post-layer intervention `h <- h - alpha (h . d) d`, and the Kimi-K3 AttnRes hook-site analysis. `src/kimi_glp.cpp` is written independently from the specification; no weightless code or vector is included in this repository.
 
 ### Algorithmic & Systems Foundations
 
@@ -18,6 +19,7 @@ This repository is independently implemented in C++17, CUDA (`sm_121a`), `libibv
 - **SpecInfer (Miao et al.)** — Tree-attention speculative decoding and distribution-preserving residual rejection sampling (`KL = 0.0` relative to the target distribution).
 - **Philox4x32-10 (Salmon et al., SC11)** — Counter-based parallel PRNG used for deterministic, sharded FP64 Gumbel-Max verification (`src/kernels_extra_dspark.cu`, `bench/test_gumbel_golden.cu`, `sched_v7/seq_pool.cpp`).
 - **RadixAttention (SGLang)** — Prefix-tree KV sharing concept adapted to 256-token KDA+MLA checkpoints in RAM and opt-in L2 NVMe (`sched_v7/prefix_cache.cpp`, `nvme_cache_v8/`).
+- **Directional ablation (Arditi et al., "Refusal in Language Models Is Mediated by a Single Direction")** — Removing one activation direction from the residual stream at inference time, the operation a GLP `project` vector carries (`src/kimi_glp.cpp`).
 - **Suffix Automaton (SAM) speculative drafting** — Prompt/context exact n-gram draft augmentation (`spec_boost_v7/sam_grace.cpp`).
 
 ### Contributors

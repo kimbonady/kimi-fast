@@ -18,6 +18,8 @@ walk through that. Everything after is reference.
 13. [Network fabric](#13-network-fabric)
 14. [System settings](#14-system-settings)
 
+[Weightless GLP](glp.md) describes the optional activation projection. It is off by default.
+
 For what the modes do under the hood, see [internals.md](internals.md). To run the benchmarks, match the reference
 environment in sections 12 to 14 and use the commands in [section 5](#5-check-and-benchmark).
 
@@ -264,7 +266,7 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.7.0
+git checkout v1.8.0
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
 unset EXTRA_CXXFLAGS
@@ -294,8 +296,8 @@ done
 
 ### Release build settings
 
-Build from a clean checkout. The top-level Makefile selects the `v1.7.0` profile with a plain `make`.
-It passes `KIMI_170_DEFAULTS` to the engine and its subprojects. An explicit `EXTRA_CXXFLAGS`, even an empty
+Build from a clean checkout. The top-level Makefile selects the `v1.8.0` profile with a plain `make`.
+It passes `KIMI_180_DEFAULTS` to the engine and its subprojects. An explicit `EXTRA_CXXFLAGS`, even an empty
 one, replaces this profile. Remove any inherited value when building the release.
 
 ```bash
@@ -305,9 +307,12 @@ make -j"$(nproc)"
 (cd front && cargo build --release --locked)
 ```
 
+To build the `v1.7.0` profile instead, run `make clean` and then `make KIMI_PROFILE=170`.
+`KIMI_180_TRIAL=1`, which selected the 1.8 profile before the release, is still accepted and changes nothing.
+
 Use the same library and front on all six ranks. For a build experiment, clean first and include
-`$(KIMI_170_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only
-build uses `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` with the matching Rust feature
+`$(KIMI_180_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only
+build uses `make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DKIMI_VISION=0'` with the matching Rust feature
 setting, `cargo build --release --locked --no-default-features` from `front/`.
 Older examples of standalone `EXTRA_CXXFLAGS=...` below select independent configurations.
 See [build settings](internals.md#default-build-switches) for the differences.
@@ -347,8 +352,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.7.0                    # next to the build checkout
-git clone --branch v1.7.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.8.0                    # next to the build checkout
+git clone --branch v1.8.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -451,7 +456,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.7.0 launch profile
+# Recommended v1.8.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -470,12 +475,26 @@ RANK=0
 | Flag | Recommended | Meaning |
 |---|---|---|
 | `--max-model-len` | `1048576` | The context cap for one request. CLI default is `262144` |
-| `--kv-cache-tokens` | `2097152` | The shared KV pool for all running requests and cached prompts. Defaults to `--max-model-len` |
+| `--kv-cache-tokens` | `2097152` | The shared KV pool request. Omit for automatic engine sizing |
 
-- The two are enforced independently: a request can never exceed `--max-model-len`, whatever the pool size.
+- Each explicit pool value must be in `2048..4194304`. The selected value must be at least `--max-model-len`, which caps each request even when the pool is larger.
+- `KIMI_FAST_KV_POOL_TOKENS` takes precedence over `--kv-cache-tokens`. The server warns when the two differ. For example, with `CLUSTER_MAX_MODEL_LEN=2621440` and `KIMI_FAST_KV_POOL_TOKENS=2621440` on every rank, the launcher's default `--kv-cache-tokens 2097152` does not limit the request cap.
+- Since v1.8.0 `scripts/cluster_6x.sh` defaults to `CLUSTER_KV_TOKENS=auto`: 1,835,008 tokens in default mode and 2,097,152 with `--turbo`. The request cap stays 1,048,576 tokens. With the full 2,097,152-token pool, default mode has too little free RAM left at startup for all 92 prefill router replicas (17–33 of 92 in our runs, about 985 tok/s cold prefill at 36K). With 1,835,008 tokens all 92 fit (about 1,028 tok/s), and the lowest free RAM under a C=16 load stayed above 3.6 GiB on every node. Turbo keeps the full pool because it stores replicas in the GB10 reserve. Set a number to override, on all ranks.
+- Starting `kimi-serve` directly without `--kv-cache-tokens` on sharded TP6 still uses at least 2,097,152 tokens. Pass `--max-model-len 1048576 --kv-cache-tokens 1835008` on all ranks to match the launcher's default mode. This also selects the engine's smaller-pool graph and batch draft settings. Replicated KV retains native auto sizing.
+- The RAM planner treats an environment override or an explicitly reduced sharded pool below 2,097,152 tokens as fixed. Startup can fail if a rank lacks memory for that pool. With no override, automatic sizing and sharded CLI requests of 2,097,152 tokens or more allow the planner to reduce capacity. Check the startup log and `vllm:kv_cache_size_tokens` on `/metrics` for the resulting pool.
 - With the recommended profile you get `C=1..16` continuous batching and a 256-token prefix cache.
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
+
+### Upgrading to `v1.8.0`
+
+Build both binaries from a clean checkout with the [release settings](#release-build-settings).
+Stop all six ranks and install the same library and server on every node. Keep the existing `pack_v6` weights.
+The v1.8.0 profile adds build switches to the startup agreement, so do not mix v1.7.0 and v1.8.0 ranks.
+Check the router replica plan in the startup log. In `--turbo` the prefill replica plan also depends on
+free memory at startup. If you set a pool smaller than 2,097,152 tokens with `--kv-cache-tokens` or
+`KIMI_FAST_KV_POOL_TOKENS`, the engine now uses that size ([size flags](#what-the-size-flags-mean)).
+GLP stays off unless you pass the [GLP flags](glp.md#server-configuration).
 
 ### Upgrading to `v1.7.0`
 
@@ -826,7 +845,7 @@ second image request waits for it (in single-stream mode an image request runs a
 ([internals.md](internals.md#image-input)). Video clips are not accepted yet. The answers were checked on synthetic
 images only, not on real-world photographs ([benchmarks.md](benchmarks.md#v160-results)).
 
-**Text-only builds.** `make 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_VISION=0'` and
+**Text-only builds.** `make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DKIMI_VISION=0'` and
 `cargo build --release --locked --no-default-features`. The engine library then does not link cuBLAS, and
 `kimi-serve` does not need libpng. Without `vision.kimi`, a default build runs the same text-path device code as a
 text-only build.

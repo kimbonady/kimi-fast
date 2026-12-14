@@ -119,6 +119,35 @@ static inline void sched_v7_prefill_charge(SchedPrefillCand* cands, uint32_t n, 
     }
 }
 
+#ifndef KIMI_B18_PREFILL
+#define KIMI_B18_PREFILL 0
+#endif
+static_assert(KIMI_B18_PREFILL == 0 || KIMI_B18_PREFILL == 1, "KIMI_B18_PREFILL must be 0 or 1");
+
+#if KIMI_B18_PREFILL
+// The caller has already checked sequence ids, sharded v7 readiness and the
+// existing long, image and tip routes. Preserve those and any mixed tail group.
+// Only the fresh 32..127-token group takes one whole prompt per v7 slice.
+// All inputs affecting the decision must be replicated scheduling metadata.
+template<class Sequence>
+static inline bool sched_v7_b18_candidates(const Sequence* seqs, uint32_t active, uint32_t decoding,
+                                            uint32_t slices, uint32_t count, const uint32_t* ids,
+                                            const uint32_t* remaining, SchedPrefillCand* candidates) {
+    if (slices || !count || active < 2u || active > KIMI_BATCH_MAX_CONCURRENCY ||
+        count > active || decoding != active - count) return false;
+    for (uint32_t j = 0; j < count; ++j) {
+        const auto& m = seqs[ids[j]];
+        if (remaining[j] < 32u || remaining[j] >= 128u || m.prefill_pos || m.prefix_hit_tokens ||
+            m.temp != 0.0f || m.top_logprobs) return false;
+    }
+    for (uint32_t j = 0; j < count; ++j) {
+        const auto& m = seqs[ids[j]];
+        candidates[j] = {ids[j], remaining[j], m.pf_waited, m.pf_deferred};
+    }
+    return true;
+}
+#endif
+
 // Both callbacks return a rank-agreed status before another subset can run.
 template<class Prefill, class Burst>
 static inline int32_t sched_v7_run_slices(uint32_t budget, uint32_t burst_count,
@@ -131,3 +160,21 @@ static inline int32_t sched_v7_run_slices(uint32_t budget, uint32_t burst_count,
     const int32_t rc = prefill();
     return rc == KIMI_BATCH_ERR_ADMISSION ? burst() : rc;
 }
+
+#if KIMI_B18_PREFILL
+// The first slice can create the first decoder. Alternate from then on, even
+// when inheriting a longer outstanding burst budget from a prior long slice.
+// Only successful calls spend or replenish the budget.
+template<class Prefill, class Burst>
+static inline int32_t sched_v7_b18_run(uint32_t& budget, uint32_t decoders, Prefill prefill, Burst burst) {
+    return sched_v7_run_slices(budget, decoders, [&] {
+        const int32_t rc = prefill();
+        if (rc == KIMI_BATCH_OK) budget = 1u;
+        return rc;
+    }, [&] {
+        const int32_t rc = burst();
+        if (rc == KIMI_BATCH_OK) budget = 0u;
+        return rc;
+    });
+}
+#endif

@@ -64,6 +64,11 @@ static const uint32_t SCRIPT_LEN = sizeof(SCRIPT) / sizeof(SCRIPT[0]);
 
 int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     if (!cfg || !out_handle) return -1;
+    const char* expect = getenv("MOCK_EXPECT_POOL");
+    const char* pool = getenv("KIMI_FAST_KV_POOL_TOKENS");
+    if (expect && strcmp(expect, pool ? pool : "auto")) return -75;
+    const char* expected_ctx = getenv("MOCK_EXPECT_CTX");
+    if (expected_ctx && cfg->max_context != strtoul(expected_ctx, NULL, 10)) return -76;
     MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
     if (!h) return -2;
     h->rank = cfg->rank;
@@ -76,6 +81,23 @@ int kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t cap,
                                const uint32_t* ids, uint32_t count, void** out) {
     const uint32_t expected[] = {0, 1, 2, 3, 14};
     if (count != 5 || memcmp(ids, expected, sizeof(expected)) || cap != 1) return -1;
+    return kimi_fast_init(cfg, out);
+}
+
+typedef struct { uint32_t size, turbo, cap; } InitOpts;
+typedef struct { uint32_t size, flags; float alpha; uint32_t reserved; const char *path, *base; } GlpOpts;
+static int check_glp(const InitOpts* o, const GlpOpts* g, uint32_t turbo) {
+    return o && g && o->size == sizeof(*o) && g->size == sizeof(*g) &&
+           o->turbo == turbo && o->cap == 1 && g->flags == 1 && !g->reserved &&
+           g->alpha == 0.375f && !strcmp(g->path, "/vector") && !strcmp(g->base, "org/name@rev");
+}
+int kimi_fast_init_glp_turbo(const KimiFastConfig* cfg, const InitOpts* o, const GlpOpts* g,
+                             const uint32_t* ids, uint32_t count, void** out) {
+    if (!check_glp(o, g, 1)) return -21;
+    return kimi_fast_init_edv_special(cfg, o->cap, ids, count, out);
+}
+int kimi_fast_init_v3(const KimiFastConfig* cfg, const InitOpts* o, const GlpOpts* g, void** out) {
+    if (!check_glp(o, g, 0)) return -22;
     return kimi_fast_init(cfg, out);
 }
 
@@ -189,6 +211,82 @@ fn mock_tokenizer() -> KimiTokenizer {
 }
 
 #[test]
+fn kv_pool_reaches_native_init_only_for_explicit_sharded_reductions() {
+    // A follower exits after mock init. No sockets or process-global env mutation.
+    let dir = std::env::temp_dir().join(format!("kimi_kv_init_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = build_mock_lib(&dir);
+    for (cli, native, sharded, expected) in [
+        (None, None, None, "auto"),
+        (Some("2097152"), None, None, "auto"),
+        (Some("2621440"), None, None, "auto"),
+        (Some("1835008"), None, None, "1835008"),
+        (Some("1835008"), None, Some("0"), "auto"),
+        (Some("1835008"), None, Some("1"), "1835008"),
+        (Some("2097152"), Some("1835008"), None, "1835008"),
+        (Some("1835008"), Some("1048575"), None, "reject"),
+        (None, Some("1835008bad"), None, "reject"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kimi-serve"));
+        cmd.arg("--model").arg(&dir).arg("--lib").arg(&lib)
+            .args(["--rank", "1", "--peers", "a,b,c,d,e,f", "--max-model-len", "1048576"])
+            .env_remove("KIMI_FAST_KV_POOL_TOKENS")
+            .env_remove("KIMI_FAST_SHARDED_KV")
+            .env("MOCK_EXPECT_POOL", expected);
+        if let Some(v) = cli {
+            cmd.args(["--kv-cache-tokens", v]);
+        }
+        if let Some(v) = native {
+            cmd.env("KIMI_FAST_KV_POOL_TOKENS", v);
+        }
+        if let Some(v) = sharded {
+            cmd.env("KIMI_FAST_SHARDED_KV", v);
+        }
+        let output = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), expected != "reject", "{cmd:?}: {err}");
+        if expected == "reject" {
+            assert!(err.contains("KIMI_FAST_KV_POOL_TOKENS"), "{err}");
+        } else if native.is_some() {
+            assert!(err.contains("overrides --kv-cache-tokens"), "{err}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn launcher_kv_default_can_be_overridden_for_a_longer_context() {
+    // cluster_6x.sh always passes its own pool default, even with a native override.
+    let dir = std::env::temp_dir().join(format!("kimi_kv_override_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = build_mock_lib(&dir);
+    for (pool, cli, expected_error) in [
+        (Some("2621440"), "2097152", None),
+        (Some("3145728"), "2097152", None),
+        (None, "2097152", Some("--kv-cache-tokens must be at least")),
+        (Some("2097152"), "3145728", Some("KIMI_FAST_KV_POOL_TOKENS must be at least")),
+        (Some("2621440"), "2047", Some("invalid --kv-cache-tokens")),
+        (Some("2621440"), "4194305", Some("invalid --kv-cache-tokens")),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kimi-serve"));
+        cmd.arg("--model").arg(&dir).arg("--lib").arg(&lib)
+            .args(["--rank", "1", "--peers", "a,b,c,d,e,f", "--max-model-len", "2621440",
+                   "--kv-cache-tokens", cli])
+            .env_remove("KIMI_FAST_KV_POOL_TOKENS")
+            .env_remove("KIMI_FAST_SHARDED_KV")
+            .env("MOCK_EXPECT_CTX", "2621440");
+        if let Some(value) = pool {
+            cmd.env("KIMI_FAST_KV_POOL_TOKENS", value).env("MOCK_EXPECT_POOL", value);
+        }
+        let output = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), expected_error.is_none(), "{cmd:?}: {err}");
+        assert!(err.contains(expected_error.unwrap_or("overrides --kv-cache-tokens")), "{err}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn guarded_turbo_init_receives_tokenizer_ids_on_every_rank() {
     let dir = std::env::temp_dir().join(format!("kimi_edv_init_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -208,6 +306,24 @@ fn guarded_turbo_init_receives_tokenizer_ids_on_every_rank() {
         };
         let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
         FastEngine::open_with_options(lib, &params, true, true).unwrap();
+        for turbo in [false, true] {
+            for good in [true, false] {
+                let glp = kimi_serve::cli::Glp {
+                    file: "/vector".into(), base: "org/name@rev".into(),
+                    alpha: Some(if good { 0.375 } else { 0.25 }),
+                };
+                let result = FastEngine::open_with_glp(
+                    KimiFastLib::load(Some(&lib_path)).unwrap(), &params, turbo, true,
+                    kimi_serve::tokenizer::IncrementalTokenize::Off, Some(&glp),
+                );
+                if good {
+                    assert_eq!(result.unwrap().1.is_some(), turbo);
+                } else {
+                    let err = result.err().expect("bad GLP must reach the requested native initializer");
+                    assert!(err.contains(if turbo { "status -21" } else { "status -22" }), "{err}");
+                }
+            }
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1574,7 +1690,7 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
     let model_hi = tmp.join("larger_model");
     std::fs::create_dir_all(&model_hi).unwrap();
     let lib_hi = KimiFastLib::load(Some(lib_path)).unwrap();
-    let engine_hi = FastEngine::open(
+    let mut engine_hi = FastEngine::open(
         lib_hi,
         &InitParams {
             rank: 0,
@@ -1592,6 +1708,9 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
         },
     )
     .unwrap();
+    // Simulate the planner fitting fewer tokens than requested. The HTTP
+    // context limit and pool gauge must each use their own native cap.
+    engine_hi.caps.kv_pool_tokens = 1_835_008;
     let state_hi = Arc::new(AppState::new(
         "kimi-k3.1-pro".into(),
         2_097_152,
@@ -1599,6 +1718,8 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
         engine_hi,
         mock_batch_tokenizer(),
     ));
+    assert!(state_hi.metrics.render_prometheus().lines()
+        .any(|line| line == "vllm:kv_cache_size_tokens 1835008"));
     let (st_hi, models_hi_body) =
         read_body(dispatch(Method::GET, "/v1/models", b"", state_hi).await).await;
     assert_eq!(st_hi, StatusCode::OK);

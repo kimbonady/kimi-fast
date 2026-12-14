@@ -564,17 +564,37 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 ## Default build switches
 
-The top-level Makefile combines two sets of build settings in `v1.7.0`.
+The top-level Makefile combines two sets of build settings in `v1.8.0`.
 
 - The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
-  The final row covers `KIMI_PREFILL_COMM_OPT`. It is already present in the development baseline
-  used in the [paired comparison](benchmarks.md#v170-measurements).
-- For a standard prefill build, `KIMI_170_DEFAULTS` in the top-level Makefile supplies 24 additional
-  flags. They select the projection and KDA kernels, the routed expert layout, the draft proposal and
+  The final row covers `KIMI_PREFILL_COMM_OPT`, which is on since `v1.7.0`.
+- For a standard prefill build, a plain `make` passes `KIMI_180_DEFAULTS` from the top-level Makefile.
+  It holds the 24 flags of the `v1.7.0` profile, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
+  The `v1.7.0` flags select the projection and KDA kernels, the routed expert layout, the draft proposal and
   verification schedules, the RAM cache page bindings and the router memory plan.
+  `make KIMI_PROFILE=170` passes `KIMI_170_DEFAULTS` only.
   Use [a clean build](running.md#release-build-settings) to switch profiles.
-  `KIMI_PREFILL_V7=0` omits these defaults. Passing `EXTRA_CXXFLAGS=` also omits them.
+  `KIMI_PREFILL_V7=0` omits both profiles. Passing `EXTRA_CXXFLAGS=` also omits them.
   Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
+
+The 14 flags added in `v1.8.0`. Each switch is off in its own header, so `-D<NAME>=0` after the
+profile turns it off again. All six ranks must agree on them at startup.
+
+| Flag | Mode | What it does |
+|---|---|---|
+| `KIMI_L18_FINCH=1` | default | One-stream sharded verify graphs of 1 to 8 exact rows at long context use the FINCH projection kernels (TP6 only) |
+| `KIMI_B18_POLICY=3`, `KIMI_B18_C4=1` | default | With four or more greedy decoders, each step has a fixed budget of verify rows, filled with the highest-scored draft rows first (`src/b18_policy.h`). Turbo and smaller batches keep the earlier policy |
+| `KIMI_C18_CREDIT=1` | default | The router replica vote on standard sharded TP6 counts only the legacy and wide KDA bytes still to be allocated |
+| `KIMI_C18_ARENA=1` | default | The same vote also credits the measured batch arena and the wide decode scratch this build never allocates (at most 124 MiB). Layout and outputs are unchanged |
+| `KIMI_T18_RIDES=1` | `--turbo` | Short one-stream steps use a W6 expert Down with programmatic dependent launch and a BF16 router grid |
+| `KIMI_TL18=1` | `--turbo` | One-stream long-context steps overlap the MLA projections with DSA scoring and the remote KV gather |
+| `KIMI_TM18=1` | `--turbo` | A follow-up of 257 to 1,536 tokens after a cached prefix of at least 2,048 tokens runs as one merged prefill pass when its checks pass. Otherwise it falls back to the earlier plan |
+| `KIMI_P18_ROUTER=1`, `KIMI_P18_SHARED=1`, `KIMI_P18_SHARED_CAP=92` | `--turbo` | Prefill replicates the router prefix and shared expert weights, with a page-bounded shared prefix when memory is short ([details](p18_shared.md)) |
+| `KIMI_MC18=1` | `--turbo` | Full prefill replicas can also use the cacheable GB10 reserve and budgeted host memory |
+| `KIMI_P18_FP8=9` | `--turbo` | The FP8 expert prefill converts compressed weights to E4M3 directly and fuses the activation preparation ([details](p18.md)) |
+| `KIMI_KDA18=1` | `--turbo` | The FP16 KDA prefill reuses chunk-local scratch memory |
+
+Other switches from the 1.8 cycle stay off and are described in [1.8 build switches and experiments](integration-1.8.md).
 
 The [switch reference](v151-switches.md) covers the earlier startup and cache settings.
 

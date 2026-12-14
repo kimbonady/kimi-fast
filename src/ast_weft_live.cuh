@@ -360,10 +360,10 @@ struct AstFinchMma {
     }
 };
 
-template<unsigned U,unsigned D,bool RED,unsigned E,unsigned FK,bool PTX,unsigned EARLY>
+template<unsigned U,unsigned D,bool RED,unsigned E,unsigned FK,bool PTX,unsigned EARLY,class Mma>
 __device__ __forceinline__ void ast_finch_walk(const uint32_t* pan,const uint32_t* b,const uint32_t* esc,
     uint32_t gs,uint32_t* sm,uint32_t s0,uint32_t mid,uint32_t s1,uint32_t t0,
-    uint32_t lane,const AstFinchMma& mm,float (&c)[4]){
+    uint32_t lane,const Mma& mm,float (&c)[4]){
     AstFinchPair vec[U];
     const uint64_t pol=l2_evict_first_policy();
     const uint32_t b0=__ldg(b+gs),b1=__ldg(b+gs+2u),bits=32u*(__ldg(b+gs+1u)-b0);

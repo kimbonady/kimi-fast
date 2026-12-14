@@ -21,6 +21,8 @@
 #                       '#' comments. Values may be quoted but may not contain $, `, \, globs or braces;
 #                       the file is parsed, not executed.
 #   --dry-run           Validate the settings and print what would run on each node (no SSH).
+#   --glp /absolute/file --glp-base org/name[@revision] [--glp-alpha A]
+#                       Experimental per-layer steering, same file on each rank, works with --turbo.
 #   --turbo             Same as CLUSTER_TURBO=1, overriding --config (opt-in lossy mode; all 6 ranks).
 #
 # Every setting is a CLUSTER_* variable, from the environment or --config FILE (the file wins). The
@@ -40,7 +42,9 @@
 #   CLUSTER_HTTP_HOST     rank-0 HTTP bind address (default: 127.0.0.1)
 #   CLUSTER_PORT          rank-0 HTTP port         (default: 8199)
 #   CLUSTER_MAX_MODEL_LEN / CLUSTER_KV_TOKENS / CLUSTER_MAX_BATCH_ROWS / CLUSTER_SPEC_LEN
-#                         serving profile (default: 1048576 / 2097152 / 4096 / 8, the v1.3.0 reference)
+#                         serving profile (default: 1048576 / auto / 4096 / 8). CLUSTER_KV_TOKENS=auto (v1.8.0)
+#                         is 1835008 in default mode, which leaves room for all 92 prefill router replicas,
+#                         and 2097152 with --turbo, which keeps them in the GB10 reserve.
 #   CLUSTER_TURBO         1 = pass --turbo to every rank (default: 0)
 #   CLUSTER_EXTRA_ARGS    bash array (--config only) of extra kimi-serve arguments for every rank
 #                         (default: none), e.g. CLUSTER_EXTRA_ARGS=(--nvme-cache-dir /var/cache/kimi-nvme)
@@ -77,6 +81,7 @@ SETTINGS="CLUSTER_HOSTS CLUSTER_PEERS CLUSTER_VERBS CLUSTER_SERVE_BIN CLUSTER_LI
 # ---------------------------------------------------------------------------------------------------------
 DRY_RUN=0
 TURBO_FLAG=0
+GLP_PATH="" GLP_BASE="" GLP_ALPHA=""
 CONFIG_FILE=""
 ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -85,6 +90,14 @@ while [[ $# -gt 0 ]]; do
     --config=*) CONFIG_FILE="${1#*=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --turbo) TURBO_FLAG=1; shift ;;
+    --glp|--glp-base|--glp-alpha)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"
+      case "$1" in
+        --glp) [[ -z "$GLP_PATH" ]] || die "duplicate --glp"; GLP_PATH="$2" ;;
+        --glp-base) [[ -z "$GLP_BASE" ]] || die "duplicate --glp-base"; GLP_BASE="$2" ;;
+        --glp-alpha) [[ -z "$GLP_ALPHA" ]] || die "duplicate --glp-alpha"; GLP_ALPHA="$2" ;;
+      esac
+      shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) ARGS+=("$1"); shift ;;
   esac
@@ -155,7 +168,7 @@ CLUSTER_REQUIRE_PACK="${CLUSTER_REQUIRE_PACK:-1}"
 CLUSTER_HTTP_HOST="${CLUSTER_HTTP_HOST:-127.0.0.1}"
 CLUSTER_PORT="${CLUSTER_PORT:-8199}"
 CLUSTER_MAX_MODEL_LEN="${CLUSTER_MAX_MODEL_LEN:-1048576}"
-CLUSTER_KV_TOKENS="${CLUSTER_KV_TOKENS:-2097152}"
+CLUSTER_KV_TOKENS="${CLUSTER_KV_TOKENS:-auto}"
 CLUSTER_MAX_BATCH_ROWS="${CLUSTER_MAX_BATCH_ROWS:-4096}"
 CLUSTER_SPEC_LEN="${CLUSTER_SPEC_LEN:-8}"
 CLUSTER_TURBO="${CLUSTER_TURBO:-0}"
@@ -217,7 +230,9 @@ validate_config() {
   valid_port "$CLUSTER_PORT" || die "CLUSTER_PORT must be 1..65535 (got '$CLUSTER_PORT')"
   [[ "$CLUSTER_TURBO" == 0 || "$CLUSTER_TURBO" == 1 ]] || die "CLUSTER_TURBO must be 0 or 1"
   [[ "$CLUSTER_REQUIRE_PACK" == 0 || "$CLUSTER_REQUIRE_PACK" == 1 ]] || die "CLUSTER_REQUIRE_PACK must be 0 or 1"
-  for n in CLUSTER_MAX_MODEL_LEN CLUSTER_KV_TOKENS CLUSTER_MAX_BATCH_ROWS CLUSTER_SPEC_LEN \
+  [[ "$CLUSTER_KV_TOKENS" == auto ]] || valid_uint "$CLUSTER_KV_TOKENS" \
+    || die "CLUSTER_KV_TOKENS must be auto or a decimal integer (got '$CLUSTER_KV_TOKENS')"
+  for n in CLUSTER_MAX_MODEL_LEN CLUSTER_MAX_BATCH_ROWS CLUSTER_SPEC_LEN \
            CLUSTER_MEM_FLOOR_MIB CLUSTER_MIN_FREE_GIB CLUSTER_HEALTH_TIMEOUT CLUSTER_STOP_TIMEOUT; do
     valid_uint "${!n}" || die "$n must be a decimal integer without leading zeros (got '${!n}')"
   done
@@ -547,6 +562,11 @@ A=$(avail_mib)
 INHERITED="$(env | sed -n "s/^\(KIMI_[A-Za-z0-9_]*\)=.*/\1/p" | tr "\n" " ")"
 [ -z "$INHERITED" ] || echo "WARN $HOST_S: the SSH login environment sets ${INHERITED}(kimi-serve inherits them)"
 echo "PACK $PACK"
+if [ -n "${1-}" ]; then
+  [ -f "$1" ] && [ -r "$1" ] || fail "missing GLP file"
+  G="$(sha256sum < "$1")" || fail "GLP sha256sum failed"
+  echo "GLP ${G%% *}"
+fi
 S="$(sha256sum "$BIN" "$LIB")" || fail "sha256sum failed"
 echo "SHA $(printf "%s\n" "$S" | sed -n 1p | cut -d" " -f1) $(printf "%s\n" "$S" | sed -n 2p | cut -d" " -f1)"
 '
@@ -633,10 +653,16 @@ pid_state "$PID_FILE"; [ "$PSTATE" = running ] || { echo "kimi-serve is no longe
 '
 
 rank_args() {  # rank_args <rank>: kimi-serve arguments after --draft/--model/--lib, into RANK_ARGS
+  local kv="$CLUSTER_KV_TOKENS"
+  if [[ "$kv" == auto ]]; then if [[ "$CLUSTER_TURBO" == 1 ]]; then kv=2097152; else kv=1835008; fi; fi
   RANK_ARGS=(--rank "$1" --peers "$CLUSTER_PEERS" --verbs "$CLUSTER_VERBS"
-    --max-model-len "$CLUSTER_MAX_MODEL_LEN" --kv-cache-tokens "$CLUSTER_KV_TOKENS"
+    --max-model-len "$CLUSTER_MAX_MODEL_LEN" --kv-cache-tokens "$kv"
     --max-batch-rows "$CLUSTER_MAX_BATCH_ROWS" --spec-len "$CLUSTER_SPEC_LEN")
   if [[ "$CLUSTER_TURBO" == 1 ]]; then RANK_ARGS+=(--turbo); fi
+  if [[ -n "$GLP_PATH" ]]; then
+    RANK_ARGS+=(--glp "$GLP_PATH" --glp-base "$GLP_BASE")
+    if [[ -n "$GLP_ALPHA" ]]; then RANK_ARGS+=(--glp-alpha "$GLP_ALPHA"); fi
+  fi
   if [[ "$1" == 0 ]]; then RANK_ARGS+=(--host "$CLUSTER_HTTP_HOST" --port "$CLUSTER_PORT"); fi
   RANK_ARGS+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
 }
@@ -644,7 +670,7 @@ rank_args() {  # rank_args <rank>: kimi-serve arguments after --draft/--model/--
 preflight_rank() {
   remote "${HOSTS[$1]}" "$PREFLIGHT_SCRIPT" "$CLUSTER_RUN_DIR" "$1" "$CLUSTER_SERVE_BIN" "$CLUSTER_LIB" \
     "$CLUSTER_MODEL_DIR" "$CLUSTER_DRAFT_DIR" "$CLUSTER_MIN_FREE_GIB" "$CLUSTER_REQUIRE_PACK" \
-    "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}
+    "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "$GLP_PATH"
 }
 
 launch_rank() {
@@ -680,7 +706,10 @@ dry_run_start() {
   echo "  drafter model.safetensors, pack_v6 shard $([[ "$CLUSTER_REQUIRE_PACK" == 1 ]] && echo required || echo optional),"
   echo "  no live rank, MemAvailable >= ${CLUSTER_MIN_FREE_GIB} GiB; watchdog floor ${CLUSTER_MEM_FLOOR_MIB} MiB"
   echo "readiness: http://$CLUSTER_HTTP_HOST:$CLUSTER_PORT/health_generate on ${HOSTS[0]}, ${CLUSTER_HEALTH_TIMEOUT} s elapsed-time deadline"
-  echo "mode: $([[ "$CLUSTER_TURBO" == 1 ]] && echo '--turbo (lossy)' || echo 'default (lossless)')"
+  if [[ -n "$GLP_PATH" && "$CLUSTER_TURBO" == 1 ]]; then echo "mode: --turbo (lossy) + experimental GLP ($GLP_BASE)"
+  elif [[ -n "$GLP_PATH" ]]; then echo "mode: experimental GLP ($GLP_BASE)"
+  elif [[ "$CLUSTER_TURBO" == 1 ]]; then echo "mode: --turbo (lossy)"
+  else echo "mode: default (lossless)"; fi
 }
 
 # Stop whatever this launch started (only pids recorded in this run's pid files) and exit non-zero.
@@ -707,9 +736,26 @@ cmd_start() {
       *) die "start: unknown argument '$1'" ;;
     esac
   done
+  local extra
+  local -a forwarded=()
+  for extra in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
+    case "$extra" in
+      --glp|--glp-base|--glp-alpha) die "pass GLP flags to start so the launcher can check all six files" ;;
+      --turbo) CLUSTER_TURBO=1 ;;
+      *) forwarded+=("$extra") ;;
+    esac
+  done
+  EXTRA_ARGS=(${forwarded[@]+"${forwarded[@]}"})
+  if [[ -n "$GLP_PATH$GLP_BASE$GLP_ALPHA" ]]; then
+    [[ "$GLP_PATH$GLP_BASE$GLP_ALPHA" != *$'\n'* ]] || die "newline in GLP argument"
+    [[ "$GLP_PATH" == /* && -n "$GLP_BASE" ]] ||
+      die "use --glp /absolute/file and --glp-base org/name"
+    [[ -z "$GLP_ALPHA" || "$GLP_ALPHA" =~ ^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] ||
+      die "invalid --glp-alpha"
+  fi
   if [[ "$DRY_RUN" == 1 ]]; then dry_run_start; return 0; fi
 
-  local idx ref="" sha pack line rc=0 out
+  local idx ref="" sha pack line rc=0 out glp_sha glp_ref=""
   echo "pre-flight on 6 nodes ..."
   fanout preflight_rank
   for idx in $RANKS; do
@@ -720,6 +766,13 @@ cmd_start() {
     pack="$(sed -n 's/^PACK //p' "$out" | tail -n 1)"
     if [[ ! "$sha" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]]; then
       echo "$(rank_label "$idx"): pre-flight did not report two SHA-256 digests" >&2; show_rank_output preflight_rank "$idx"; rc=1; continue
+    fi
+    if [[ -n "$GLP_PATH" ]]; then
+      glp_sha="$(sed -n 's/^GLP //p' "$out" | tail -n 1)"
+      if [[ ! "$glp_sha" =~ ^[0-9a-f]{64}$ || ( -n "$glp_ref" && "$glp_ref" != "$glp_sha" ) ]]; then
+        echo "$(rank_label "$idx"): missing or inconsistent GLP SHA-256" >&2; rc=1
+      fi
+      glp_ref="$glp_sha"
     fi
     echo "$(rank_label "$idx"): pack_v6 shard: $pack"
     if [[ -z "$ref" ]]; then ref="$sha"; elif [[ "$sha" != "$ref" ]]; then
@@ -779,11 +832,15 @@ cmd_start() {
     abort_start "post-start status check failed"
   fi
   trap - INT TERM
-  echo "mode: $([[ "$CLUSTER_TURBO" == 1 ]] && echo '--turbo (lossy)' || echo 'default (lossless)')"
+  if [[ -n "$GLP_PATH" && "$CLUSTER_TURBO" == 1 ]]; then echo "mode: --turbo (lossy) + experimental GLP ($GLP_BASE)"
+  elif [[ -n "$GLP_PATH" ]]; then echo "mode: experimental GLP ($GLP_BASE)"
+  elif [[ "$CLUSTER_TURBO" == 1 ]]; then echo "mode: --turbo (lossy)"
+  else echo "mode: default (lossless)"; fi
   return 0
 }
 
 # ---------------------------------------------------------------------------------------------------------
+if [[ -n "$GLP_PATH$GLP_BASE$GLP_ALPHA" && "${1:-}" != start ]]; then die "GLP flags apply to start"; fi
 case "${1:-help}" in
   start)  shift; validate_config; cmd_start "$@" ;;
   stop)   validate_config; cmd_stop ;;

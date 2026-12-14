@@ -822,13 +822,24 @@ async fn health_generate_batched_ok_timeout_and_error_paths() {
     // Query validation and clamping.
     let (st, _) = get(&state, "/health_generate?timeout_ms=abc").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    let (st, v) = get(&state, "/health_generate?timeout_ms=1").await;
-    assert_eq!((st, v["timeout_ms"].as_u64()), (StatusCode::OK, Some(100)));
-    let (_, v) = get(&state, "/health_generate?foo=1&timeout_ms=99999999").await;
+    let (st, v) = get(&state, "/health_generate?foo=1&timeout_ms=99999999").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["generated_tokens"], 1);
     assert_eq!(v["timeout_ms"], 120_000);
 
-    // 503 timeout: the engine accepts the sequence but never produces a token.
+    // Test the lower clamp with a stalled engine. A healthy scheduler on a busy CI
+    // host can legitimately miss a 100 ms deadline, even with a fast mock step.
     set_mode(&dir, "hang");
+    let (st, v) = get(&state, "/health_generate?timeout_ms=1").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["status"], "unhealthy");
+    assert_eq!(v["timeout_ms"], 100);
+    assert!(v["error"].as_str().unwrap().contains("did not complete within 100 ms"), "{v}");
+    assert!(v["elapsed_ms"].as_u64().unwrap() >= 100, "{v}");
+    wait_for_probes_drained(&state).await;
+    wait_for_no_live_slots(&dir).await;
+
+    // A longer, unclamped timeout leaves time to check the lightweight endpoint.
     let probe = tokio::spawn({
         let state = state.clone();
         async move { get(&state, "/health_generate?timeout_ms=300").await }

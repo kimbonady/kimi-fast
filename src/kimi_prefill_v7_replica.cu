@@ -116,7 +116,20 @@ struct RepGather {
 #endif
         }
         if (!wave_rows || uint64_t(rk) * rows_per_rank > 0xFFFFull) return KIMI_FAST_ERR_RDMA;
-        cudaError_t rc = out.buf.alloc_cuda(layout.peer_bytes(rk, with_router));
+        uint64_t host = layout.peer_bytes(rk, with_router);
+#if KIMI_MC18
+        if (layout.split) {
+            const uint64_t cold = layout.split_bytes(rk);
+            if (!with_router || layout.router_prefix < layout.count || layout.count <= layout.first_layers ||
+                cold >= host || rk != KIMI_TP_RANKS) return KIMI_FAST_ERR_FORMAT;
+            // Do not fall back to Linux RAM here. All ranks retry the normal
+            // vote on OOM, before the first send. Never borrow the RAM floor.
+            if (!kimi::gb10_carveout_alloc(out.display, cold, true, false)) return KIMI_FAST_ERR_OOM;
+            if (!out.display.is_carveout || out.display.bytes != cold) return KIMI_FAST_ERR_CUDA;
+            host -= cold;
+        }
+#endif
+        cudaError_t rc = out.buf.alloc_cuda(host);
 #if KIMI_AST_PAGE_VOTE
         if(rc==cudaSuccess && out.buf.alloc_bytes>layout.max_retained)
             return KIMI_FAST_ERR_OOM; // Existing unanimous cleanup before the first transfer.
@@ -146,6 +159,13 @@ struct RepGather {
 
     uint8_t* peer_slot(uint32_t i, uint32_t r) const {
         const uint32_t pi = (r < me) ? r : (r - 1u);
+#if KIMI_MC18
+        if (layout.split) {
+            const size_t off = (size_t(i) * (rk - 1u) + pi) * blob;
+            if (i < layout.first_layers) return static_cast<uint8_t*>(out.display.ptr) + off;
+            return static_cast<uint8_t*>(out.buf.ptr) + (off - layout.split_bytes(rk));
+        }
+#endif
         if (with_router && i >= layout.router_prefix)
             return static_cast<uint8_t*>(out.buf.ptr) + layout.retained_bytes(i, rk) + pi * kept_blob(i);
         return static_cast<uint8_t*>(out.buf.ptr) + (size_t(i) * (rk - 1u) + pi) * blob;
@@ -278,7 +298,10 @@ struct RepGather {
 }  // namespace
 
 bool PrefillReplicaSet::free() {
-    const bool ok = buf.free();
+    bool ok = buf.free();
+#if KIMI_MC18
+    if (!kimi::gb10_carveout_free(display)) ok = false;
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
     down = false;
 #endif

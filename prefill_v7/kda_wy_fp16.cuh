@@ -469,6 +469,410 @@ void kda_wy_intra_fp16_kernel(
     wy_fp16_tb_product(sm, u_dst);
 }
 
+#if KIMI_KDA18
+// Experiment only. Keep MD's original non-template helpers, launch bounds
+// and entry intact above, including the fallback when the trial is off.
+// Candidate overloads are selected explicitly by their stride.
+template<uint32_t Stride>
+__device__ __forceinline__ float wy_fp16_diag_block(
+    WyIntraFp16Smem& sm, const float* q, const float* k, float* p_dst, uint32_t bi, uint32_t Lc)
+{
+    const uint32_t tid = threadIdx.x;
+    auto& diag = sm.dots.diag;
+    for (uint32_t idx = tid; idx < 2048u; idx += 256u) {
+        const uint32_t r = idx >> 7u;
+        const uint32_t d = idx & 127u;
+        diag.k[r][d] = (bi + r < Lc) ? k[uint64_t(bi + r) * Stride + d] : 0.0f;
+    }
+    __syncthreads();
+
+    const uint32_t tr    = tid >> 4u;
+    const uint32_t hl    = tid & 15u;
+    const uint32_t d0    = hl << 3u;
+    const uint32_t rr    = bi + tr;
+    const uint32_t hmask = (tr & 1u) ? 0xFFFF0000u : 0x0000FFFFu;
+    if (rr < Lc) {
+        const float* qrow = q + uint64_t(rr) * Stride;
+        float4 g4a = *reinterpret_cast<const float4*>(&sm.dots.G[rr][d0]);
+        float4 g4b = *reinterpret_cast<const float4*>(&sm.dots.G[rr][d0 + 4u]);
+        float4 k4a = *reinterpret_cast<const float4*>(&diag.k[tr][d0]);
+        float4 k4b = *reinterpret_cast<const float4*>(&diag.k[tr][d0 + 4u]);
+        float4 q4a = *reinterpret_cast<const float4*>(qrow + d0);
+        float4 q4b = *reinterpret_cast<const float4*>(qrow + d0 + 4u);
+        float gr[8] = {g4a.x, g4a.y, g4a.z, g4a.w, g4b.x, g4b.y, g4b.z, g4b.w};
+        float kr[8] = {k4a.x, k4a.y, k4a.z, k4a.w, k4b.x, k4b.y, k4b.z, k4b.w};
+        float qr[8] = {q4a.x, q4a.y, q4a.z, q4a.w, q4b.x, q4b.y, q4b.z, q4b.w};
+        const float rate_r = sm.rate[rr];
+
+        for (uint32_t sr = 0u; sr <= tr; sr++) {
+            const uint32_t cc = bi + sr;
+            float4 gc4a = *reinterpret_cast<const float4*>(&sm.dots.G[cc][d0]);
+            float4 gc4b = *reinterpret_cast<const float4*>(&sm.dots.G[cc][d0 + 4u]);
+            float4 kc4a = *reinterpret_cast<const float4*>(&diag.k[sr][d0]);
+            float4 kc4b = *reinterpret_cast<const float4*>(&diag.k[sr][d0 + 4u]);
+            float gc[8] = {gc4a.x, gc4a.y, gc4a.z, gc4a.w, gc4b.x, gc4b.y, gc4b.z, gc4b.w};
+            float kc[8] = {kc4a.x, kc4a.y, kc4a.z, kc4a.w, kc4b.x, kc4b.y, kc4b.z, kc4b.w};
+            float d_kk = 0.0f, d_qk = 0.0f;
+#pragma unroll
+            for (uint32_t z = 0u; z < 8u; z++) {
+                const float ks = kc[z] * __expf(gr[z] - gc[z]);
+                if (tr > sr) d_kk = fmaf(kr[z], ks, d_kk);
+                d_qk = fmaf(qr[z], ks, d_qk);
+            }
+#pragma unroll
+            for (uint32_t off = 8u; off > 0u; off >>= 1u) {
+                d_qk += __shfl_xor_sync(hmask, d_qk, off);
+                if (tr > sr) d_kk += __shfl_xor_sync(hmask, d_kk, off);
+            }
+            if (hl == 0u) {
+                p_dst[rr * 64u + cc] = d_qk;
+                if (tr > sr) diag.a[tr][sr] = rate_r * d_kk;
+            }
+        }
+    }
+    __syncthreads();
+    const float a_val = (rr < Lc && hl < tr) ? diag.a[tr][hl] : 0.0f;
+    __syncthreads();
+    return a_val;
+}
+
+template<uint32_t Stride>
+__device__ __forceinline__ void wy_fp16_pack_row_block(
+    WyIntraFp16Smem& sm, const float* q, const float* k, uint32_t bi, uint32_t Lc)
+{
+    for (uint32_t idx = threadIdx.x; idx < 2048u; idx += 256u) {
+        const uint32_t r   = idx >> 7u;
+        const uint32_t d   = idx & 127u;
+        const uint32_t swz = wy_fp16_swz(r, d, 7u);
+        float vk = 0.0f, vq = 0.0f;
+        if (bi + r < Lc) {
+            const uint64_t gi = uint64_t(bi + r) * Stride + d;
+            const float ex    = __expf(sm.dots.G[bi + r][d] - sm.dots.G[bi][d]);
+            vk = k[gi] * ex;
+            vq = q[gi] * ex;
+        }
+        sm.dots.off.kr[r][swz] = __float2half_rn(vk);
+        sm.dots.off.qr[r][swz] = __float2half_rn(vq);
+    }
+}
+
+template<uint32_t Stride>
+__device__ __forceinline__ float wy_fp16_offdiag_block(
+    WyIntraFp16Smem& sm, const float* k, float* p_dst, uint32_t bi, uint32_t bj)
+{
+    auto& off = sm.dots.off;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t lm_id = lane >> 3u;
+    const uint32_t lm_r  = lane & 7u;
+
+    for (uint32_t idx = tid; idx < 2048u; idx += 256u) {
+        const uint32_t r  = idx >> 7u;
+        const uint32_t d  = idx & 127u;
+        const float vc    = k[uint64_t(bj + r) * Stride + d] *
+                            __expf(sm.dots.G[bi][d] - sm.dots.G[bj + r][d]);
+        off.kc[r][wy_fp16_swz(r, d, 7u)] = __float2half_rn(vc);
+    }
+    __syncthreads();
+
+    const uint32_t is_p  = warp >> 2u;
+    const uint32_t khalf = (warp >> 1u) & 1u;
+    const uint32_t n0    = (warp & 1u) * 8u;
+    const __half (*lhs)[128] = is_p ? off.qr : off.kr;
+
+    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t ar     = (lm_id & 1u) * 8u + lm_r;
+    const uint32_t br     = n0 + lm_r;
+    const uint32_t k_base = khalf * 4u;
+#pragma unroll
+    for (uint32_t kk = 0u; kk < 4u; kk++) {
+        const uint32_t s_lo  = (k_base + kk) * 2u;
+        const uint32_t a_seg = s_lo + (lm_id >> 1u);
+        const uint32_t b_seg = s_lo + (lm_id & 1u);
+        uint32_t a[4], b[4];
+        kda_ldmatrix_x4(a[0], a[1], a[2], a[3], &lhs[ar][(a_seg ^ (ar & 7u)) << 3u]);
+        kda_ldmatrix_x4(b[0], b[1], b[2], b[3], &off.kc[br][(b_seg ^ (br & 7u)) << 3u]);
+        kimi::mma_m16n8k16_f16(dot, a, b);
+    }
+    __syncthreads();  // kc is now dead; reuse same 4 KiB for partial[4][16][16]
+
+    const uint32_t g = lane >> 2u;
+    const uint32_t t = lane & 3u;
+    const uint32_t slot = is_p * 2u + khalf;
+    off.partial[slot][g][n0 + 2u * t]           = dot[0];
+    off.partial[slot][g][n0 + 2u * t + 1u]      = dot[1];
+    off.partial[slot][g + 8u][n0 + 2u * t]      = dot[2];
+    off.partial[slot][g + 8u][n0 + 2u * t + 1u] = dot[3];
+    __syncthreads();
+
+    const uint32_t rr = tid >> 4u;
+    const uint32_t cc = tid & 15u;
+    const float a_val = sm.rate[bi + rr] * (off.partial[0][rr][cc] + off.partial[1][rr][cc]);
+    p_dst[(bi + rr) * 64u + bj + cc] = off.partial[2][rr][cc] + off.partial[3][rr][cc];
+    __syncthreads();
+    return a_val;
+}
+
+template<uint32_t Stride>
+__device__ __forceinline__ void wy_fp16_lower(
+    WyIntraFp16Smem& sm, const float* q, const float* k, float* p_dst,
+    uint32_t Lc, float (&lower)[4][4])
+{
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t bi = i * 16u;
+        if (bi < Lc) {
+            lower[i][i] = wy_fp16_diag_block<Stride>(sm, q, k, p_dst, bi, Lc);
+            if (i > 0u) wy_fp16_pack_row_block<Stride>(sm, q, k, bi, Lc);
+#pragma unroll
+            for (uint32_t j = 0u; j < i; j++) {
+                lower[i][j] = wy_fp16_offdiag_block<Stride>(sm, k, p_dst, bi, j * 16u);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template<bool InPlace>
+__device__ __forceinline__ void kda18_fp16_core(
+    const float* __restrict__ q_prep,
+    const float* __restrict__ k_prep,
+    const float* __restrict__ v_prep,
+    const float* __restrict__ g_log,
+    const float* __restrict__ rate_prep,
+    float* __restrict__ w_buf,
+    float* __restrict__ u_buf,
+    float* __restrict__ p_buf,
+    float* __restrict__ k_dec,
+    float* __restrict__ q_dec,
+    float* __restrict__ exp_g63,
+    uint32_t M_sub,
+    uint32_t num_chunks)
+{
+    const uint32_t c = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    if (c >= num_chunks || h >= KIMI_HEADS_TP6) return;
+
+    __shared__ WyIntraFp16Smem sm;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t r0     = c * KDA_WY_CHUNK;
+    const uint32_t Lc     = (r0 + KDA_WY_CHUNK <= M_sub) ? KDA_WY_CHUNK : (M_sub - r0);
+    const uint64_t base   = uint64_t(r0) * KIMI_KDA_OUT_TP6 + uint64_t(h) * KIMI_HEAD_DIM;
+    const uint64_t ch_idx = uint64_t(c) * KIMI_HEADS_TP6 + h;
+
+    float* p_dst  = p_buf   + ch_idx * 4096ull;
+    float* w_dst  = w_buf   + ch_idx * 8192ull;
+    float* u_dst  = u_buf   + ch_idx * 8192ull;
+    float* kd_dst = k_dec   + ch_idx * 8192ull;
+    float* qd_dst = q_dec   + ch_idx * 8192ull;
+    float* eg_dst = exp_g63 + ch_idx * 128ull;
+
+    // Each CTA owns the full padded [64,128] tile. The only restricted
+    // pointers supplied for these four allocations are the destinations.
+    constexpr uint32_t Stride = InPlace ? KIMI_HEAD_DIM : KIMI_KDA_OUT_TP6;
+    const float* q = InPlace ? qd_dst : q_prep + base;
+    const float* k = InPlace ? kd_dst : k_prep + base;
+    const float* v = InPlace ? u_dst  : v_prep + base;
+    const float* g = InPlace ? w_dst  : g_log + base;
+
+    if (tid < 64u) {
+        sm.rate[tid] = (tid < Lc) ? rate_prep[uint64_t(r0 + tid) * KIMI_HEADS_TP6 + h] : 0.0f;
+    }
+    if (tid < 128u) {
+        float acc = 0.0f;
+        for (uint32_t r = 0u; r < 64u; r++) {
+            if (r < Lc) acc += g[uint64_t(r) * Stride + tid];
+            sm.dots.G[r][tid] = acc;
+        }
+        eg_dst[tid] = __expf(acc);
+    }
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) p_dst[idx] = 0.0f;
+    __syncthreads();
+
+    // In-place Q/K must survive every diagonal and shifted block.
+    // wy_fp16_lower ends with a CTA barrier. Afterwards each thread
+    // reads and replaces only its own pair. G remains in shared memory.
+    float lower[4][4] = {};
+    if constexpr (InPlace) wy_fp16_lower<Stride>(sm, q, k, p_dst, Lc, lower);
+
+    // Compute q_dec, k_dec and keep packed FP16 B_k = rate * K * exp(G) in 16 registers.
+    uint32_t bk_f16x2[16];
+#pragma unroll
+    for (uint32_t z = 0u; z < 16u; z++) {
+        const uint32_t j = (z * 256u + tid) * 2u;
+        const uint32_t r = j >> 7u;
+        const uint32_t d = j & 127u;
+        float b0 = 0.0f, b1 = 0.0f;
+        float qd0 = 0.0f, qd1 = 0.0f, kd0 = 0.0f, kd1 = 0.0f;
+        if (r < Lc) {
+            const uint64_t gi = uint64_t(r) * Stride + d;
+            const float gr0 = sm.dots.G[r][d],      ex0 = __expf(gr0);
+            const float gr1 = sm.dots.G[r][d + 1u], ex1 = __expf(gr1);
+            const float kv0 = k[gi],      kv1 = k[gi + 1u];
+            const float qv0 = q[gi],      qv1 = q[gi + 1u];
+            b0  = sm.rate[r] * kv0 * ex0;
+            b1  = sm.rate[r] * kv1 * ex1;
+            qd0 = qv0 * ex0;
+            qd1 = qv1 * ex1;
+            kd0 = kv0 * __expf(sm.dots.G[63][d]      - gr0);
+            kd1 = kv1 * __expf(sm.dots.G[63][d + 1u] - gr1);
+        }
+        *reinterpret_cast<float2*>(qd_dst + j) = make_float2(qd0, qd1);
+        *reinterpret_cast<float2*>(kd_dst + j) = make_float2(kd0, kd1);
+        bk_f16x2[z] = kimi::f32x2_to_f16x2(b0, b1);
+    }
+
+    if constexpr (!InPlace) wy_fp16_lower<Stride>(sm, q, k, p_dst, Lc, lower);
+    else __syncthreads();  // finish all reads of G before sm.solve overwrites sm.dots
+
+    // Populate lower-triangular A into sm.solve.a.A and solve T = (I + A)^{-1} in FP32.
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        sm.solve.a.A[idx >> 6u][idx & 63u] = 0.0f;
+        sm.solve.T[idx >> 6u][idx & 63u]   = 0.0f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) {
+#pragma unroll
+        for (uint32_t j = 0u; j <= i; j++) {
+            sm.solve.a.A[16u * i + (tid >> 4u)][16u * j + (tid & 15u)] = lower[i][j];
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const uint32_t blk  = tid >> 4u;
+        const uint32_t col  = tid & 15u;
+        const uint32_t b0   = blk * 16u;
+        sm.solve.T[b0 + col][b0 + col] = 1.0f;
+        for (uint32_t row = col + 1u; row < 16u; row++) {
+            float s = 0.0f;
+            for (uint32_t m = col; m < row; m++) {
+                s = fmaf(sm.solve.a.A[b0 + row][b0 + m], sm.solve.T[b0 + m][b0 + col], s);
+            }
+            sm.solve.T[b0 + row][b0 + col] = -s;
+        }
+    }
+    __syncthreads();
+
+    {
+        const uint32_t rr = tid >> 4u;
+        const uint32_t cc = tid & 15u;
+        float m10 = 0.0f, m21 = 0.0f, m32 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            m10 = fmaf(sm.solve.a.A[16u + rr][m],       sm.solve.T[m][cc],             m10);
+            m21 = fmaf(sm.solve.a.A[32u + rr][16u + m], sm.solve.T[16u + m][16u + cc], m21);
+            m32 = fmaf(sm.solve.a.A[48u + rr][32u + m], sm.solve.T[32u + m][32u + cc], m32);
+        }
+        sm.solve.f0[rr][cc] = -m10;
+        sm.solve.f1[rr][cc] = -m21;
+        sm.solve.f2[rr][cc] = -m32;
+        __syncthreads();
+
+        float t10 = 0.0f, t21 = 0.0f, t32 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            t10 = fmaf(sm.solve.T[16u + rr][16u + m], sm.solve.f0[m][cc], t10);
+            t21 = fmaf(sm.solve.T[32u + rr][32u + m], sm.solve.f1[m][cc], t21);
+            t32 = fmaf(sm.solve.T[48u + rr][48u + m], sm.solve.f2[m][cc], t32);
+        }
+        sm.solve.T[16u + rr][cc]       = t10;
+        sm.solve.T[32u + rr][16u + cc] = t21;
+        sm.solve.T[48u + rr][32u + cc] = t32;
+        __syncthreads();
+
+        float m20 = 0.0f, m31 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            m20 = fmaf(sm.solve.a.A[32u + rr][m],       sm.solve.T[m][cc],             m20);
+            m20 = fmaf(sm.solve.a.A[32u + rr][16u + m], sm.solve.T[16u + m][cc],       m20);
+            m31 = fmaf(sm.solve.a.A[48u + rr][16u + m], sm.solve.T[16u + m][16u + cc], m31);
+            m31 = fmaf(sm.solve.a.A[48u + rr][32u + m], sm.solve.T[32u + m][16u + cc], m31);
+        }
+        sm.solve.f0[rr][cc] = -m20;
+        sm.solve.f1[rr][cc] = -m31;
+        __syncthreads();
+
+        float t20 = 0.0f, t31 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            t20 = fmaf(sm.solve.T[32u + rr][32u + m], sm.solve.f0[m][cc], t20);
+            t31 = fmaf(sm.solve.T[48u + rr][48u + m], sm.solve.f1[m][cc], t31);
+        }
+        sm.solve.T[32u + rr][cc]       = t20;
+        sm.solve.T[48u + rr][16u + cc] = t31;
+        __syncthreads();
+
+        float m30 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            m30 = fmaf(sm.solve.a.A[48u + rr][m],       sm.solve.T[m][cc],       m30);
+            m30 = fmaf(sm.solve.a.A[48u + rr][16u + m], sm.solve.T[16u + m][cc], m30);
+            m30 = fmaf(sm.solve.a.A[48u + rr][32u + m], sm.solve.T[32u + m][cc], m30);
+        }
+        sm.solve.f0[rr][cc] = -m30;
+        __syncthreads();
+
+        float t30 = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < 16u; m++) {
+            t30 = fmaf(sm.solve.T[48u + rr][48u + m], sm.solve.f0[m][cc], t30);
+        }
+        sm.solve.T[48u + rr][cc] = t30;
+    }
+    __syncthreads();
+
+    // Pack FP32 T -> XOR-swizzled FP16 T_f16 (reusing dead A storage), then load B_k -> sm.solve.B.
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        const uint32_t r  = idx >> 6u;
+        const uint32_t c_ = idx & 63u;
+        sm.solve.a.T_f16[r][wy_fp16_swz(r, c_, 3u)] = __float2half_rn(sm.solve.T[r][c_]);
+    }
+    __syncthreads();  // FP32 T reads finished; B aliases T
+
+#pragma unroll
+    for (uint32_t z = 0u; z < 16u; z++) {
+        const uint32_t j = (z * 256u + tid) * 2u;
+        const uint32_t r = j >> 7u;
+        const uint32_t d = j & 127u;
+        *reinterpret_cast<uint32_t*>(&sm.solve.B[r][wy_fp16_swz(r, d, 7u)]) = bk_f16x2[z];
+    }
+    __syncthreads();
+    wy_fp16_tb_product(sm, w_dst);
+    __syncthreads();
+
+    // Stage B_v = rate * V -> sm.solve.B and compute U = T @ B_v.
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        const uint32_t j = idx * 2u;
+        const uint32_t r = j >> 7u;
+        const uint32_t d = j & 127u;
+        float b0 = 0.0f, b1 = 0.0f;
+        if (r < Lc) {
+            const uint64_t gi = uint64_t(r) * Stride + d;
+            b0 = sm.rate[r] * v[gi];
+            b1 = sm.rate[r] * v[gi + 1u];
+        }
+        f32x2_to_f16x2_st(b0, b1, &sm.solve.B[r][wy_fp16_swz(r, d, 7u)]);
+    }
+    __syncthreads();
+    wy_fp16_tb_product(sm, u_dst);
+}
+
+__global__ __launch_bounds__(256, 2)
+void kda18_intra_fp16_reuse_kernel(
+    const float* __restrict__ rate_prep, float* __restrict__ w_buf,
+    float* __restrict__ u_buf, float* __restrict__ p_buf,
+    float* __restrict__ k_dec, float* __restrict__ q_dec,
+    float* __restrict__ exp_g63, uint32_t M_sub, uint32_t num_chunks)
+{
+    kda18_fp16_core<true>(nullptr, nullptr, nullptr, nullptr, rate_prep,
+        w_buf, u_buf, p_buf, k_dec, q_dec, exp_g63, M_sub, num_chunks);
+}
+#endif
+
 // ============================================================================
 // Stage 2 (Single-Pass FP16): 48-CTA Inter-Chunk Recurrence with FP32 State
 //   SMEM: 38,400 B (< 48 KiB, vs 76,288 B exact; 3x fewer MMAs in 2A/2B/2C)

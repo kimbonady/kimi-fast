@@ -12,8 +12,18 @@
 //   - Chunk size M <= 4096 amortizing 947 MB/layer 896-expert Trellis k1p5 MoE 4x!
 #pragma once
 #include <algorithm>
+#ifndef KIMI_MC18
+#define KIMI_MC18 0
+#endif
+#if KIMI_MC18
+#include "gb10_carveout.h"
+#if !KIMI_P18_SHARED || !KIMI_P18_ROUTER || !KIMI_AST_PAGE_VOTE || KIMI_PREFILL_DOWN_OWNER_ROWS
+#error "MC18 needs the budgeted P18 peer layout"
+#endif
+#endif
 
 #include "prefill_down_owner.h"
+#include "kimi_glp_runtime.h"
 #include "packed_prefill.h"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_vision_inject.h"
@@ -136,6 +146,9 @@ struct PrefillReplicaLayer {
 };
 
 struct PrefillReplicaSet {
+#if KIMI_MC18
+    kimi::Gb10CarveoutBuf display{}; // owns only complete peer layers, outside HostNumaBuf
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
     bool down = false;
 #endif
@@ -144,7 +157,7 @@ struct PrefillReplicaSet {
     mutable uint64_t down_chunks = 0;
     KimiFastStatus report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync = cudaSuccess) const;
 #endif
-    bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
+    bool                shared = false;  // at least one layer, validated per layer by sh_rep()
     bool                router = false;  // at least one layer, validated per layer by rt_rep()
     uint32_t            ranks  = 0u;
     kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data
@@ -155,6 +168,13 @@ struct PrefillReplicaSet {
 
 // The layout is agreed before choosing a tier because the fallback also issues per-layer collectives.
 struct PrefillReplicaLayout {
+#if KIMI_MC18
+    static constexpr uint32_t first_layers = 44u;
+    static constexpr uint64_t split_bytes(uint32_t ranks) {
+        return uint64_t(first_layers) * (ranks - 1u) * (REP_SH_BLOB_BYTES + REP_RT_BLOB_BYTES);
+    }
+    bool split = false;  // full shared and router geometry only
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
     bool down = false;
     bool weights_v7 = false;
@@ -485,6 +505,8 @@ typedef KimiFastStatus (*ShardedMlaPrefillFn)(
     cudaStream_t stream);
 
 struct PrefillV7RunArgs {
+    const kimi_glp::Runtime* glp = nullptr;
+    kimi_glp::Capture* capture = nullptr;
     const kimi::LoadedLayer*     layers          = nullptr;
     uint32_t                     num_layers      = KIMI_NUM_LAYERS;
     const __nv_bfloat16*         embed_table     = nullptr;

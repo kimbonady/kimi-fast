@@ -258,6 +258,10 @@ struct PackV6OwnedHandle {
     PackV6Box* box = nullptr;
 };
 
+uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle) {
+    return handle && handle->box ? handle->box->pack.header.manifest_xxh64 : 0;
+}
+
 void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
     if (!handle) return;
     delete handle->box;

@@ -322,7 +322,7 @@ static bool ast_jet_match(const Z2bSeg* segs,uint32_t n,uint32_t K,const KimiSte
                            uint32_t rows,cudaStream_t stream,const Z2bGemvPlan* force) {
     const AstJetTag tag=ast_jet_tag();
     if(force || !state || !stream || stream!=tag.stream || state!=tag.state || rows!=tag.rows ||
-       (rows!=4u && rows!=6u && rows!=8u) || !n || n>Z2B_GEMV_MAX_SEGS) return false;
+       !l18::allowed_rows(rows, KIMI_L18_FINCH && tag.long_c1) || !n || n>Z2B_GEMV_MAX_SEGS) return false;
     uint32_t total=0;
     for(uint32_t i=0;i<n;++i) {
         const auto& w=segs[i].w;
@@ -337,7 +337,12 @@ static bool ast_jet_match(const Z2bSeg* segs,uint32_t n,uint32_t K,const KimiSte
                        K==7168u && (total==4160u || total==4288u) ? 2u :
                        K==3584u && (total==1184u || total==1216u) ? 4u :
                        K==2048u && total==7168u ? 8u : 0u;
+#if KIMI_AST_GLINT
+    const bool separate_gate=K==7168u && (total==2048u || total==2176u) && (KIMI_AST_JET_MASK&2u);
+    if(!separate_gate && !(bit & KIMI_AST_JET_MASK)) return false;
+#else
     if(!(bit & KIMI_AST_JET_MASK)) return false;
+#endif
     const auto pl=z2b_gemv_plan(segs,n,K);
     return pl.wn==2u && pl.ks==4u && !pl.reg;
 }

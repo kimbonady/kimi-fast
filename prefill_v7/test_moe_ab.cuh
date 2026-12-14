@@ -29,6 +29,7 @@ struct MoeAbCall {
     int32_t*             q14     = nullptr;
     uint32_t*            pass_ok = nullptr;  // [28]
     cudaEvent_t          ev_fc1  = nullptr;  // recorded on the stream right after the FC1 launches
+    uint32_t             turbo_fp8 = 0u;
 };
 
 struct MoeAbApi {
@@ -48,3 +49,5 @@ namespace moe_ab_reuse { MoeAbApi moe_ab_api(); }  // 1 / 0 / 0
 namespace moe_ab_rowt  { MoeAbApi moe_ab_api(); }  // 0 / 1 / 0
 namespace moe_ab_both  { MoeAbApi moe_ab_api(); }  // 1 / 1 / 0
 namespace moe_ab_lagg  { MoeAbApi moe_ab_api(); }  // 0 / 0 / 1
+
+namespace p18_reference { MoeAbApi moe_ab_api(); }

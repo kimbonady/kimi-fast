@@ -9,6 +9,8 @@
 #include "edv_special.h"
 #include "moe_fc1_btab.cuh"
 #include "kimi_ptx.cuh"
+#include "slab18.h"
+#include <type_traits>
 #include <cstdlib>
 
 namespace kimi {
@@ -2344,7 +2346,11 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
 // sign_out_mask != nullptr: partials are Post-WHT Down pre-transform values; each warp owns one 128-column
 // block (col = 256 * blockIdx.x + 128 * warp + 4 * lane) and finalizes it with signs.out * WHT128.
 #if KIMI_C1_SHORT_UNFUSED
+#if KIMI_B18_SLAB
+template<bool PadWireRows, int Phase = -1>
+#else
 template<bool PadWireRows>
+#endif
 #endif
 __global__ __launch_bounds__(64, 8)
 void kimi_moe_reduce_topk16_f32_kernel(
@@ -2357,19 +2363,34 @@ void kimi_moe_reduce_topk16_f32_kernel(
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     uint32_t row = blockIdx.y;
+#if KIMI_B18_SLAB
+    uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
+    uint64_t dst = uint64_t(row) * KIMI_ROUTED_HIDDEN + col;
+    if constexpr (Phase >= 0) {
+        static_assert(Phase <= 1 && PadWireRows);
+        col += Phase * slab18::half_cols;
+        dst = slab18::index(explicit_m, row, col);
+    }
+#endif
 #if KIMI_C1_SHORT_UNFUSED
     if constexpr (PadWireRows) {
         if (row >= M) {
             // Each CTA covers exactly 256 columns. Mirror the fused collective's inactive wire rows.
             pdl_wait();
+#if KIMI_B18_SLAB
+            *reinterpret_cast<float4*>(out_accum + dst) = make_float4(0.f, 0.f, 0.f, 0.f);
+#else
             reinterpret_cast<float4*>(out_accum)[uint64_t(row) * (KIMI_ROUTED_HIDDEN / 4u) +
                                                   blockIdx.x * 64u + threadIdx.x] = make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
             return;
         }
     }
 #endif
     if (row >= M) return;
+#if !KIMI_B18_SLAB
     uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
+#endif
     if (col >= KIMI_ROUTED_HIDDEN) return;
     pdl_wait();
     pdl_launch_dependents();
@@ -2389,7 +2410,11 @@ void kimi_moe_reduce_topk16_f32_kernel(
         postwht_signs128(v, sign_out_mask, col >> 7u);
         acc = make_float4(v[0], v[1], v[2], v[3]);
     }
+#if KIMI_B18_SLAB
+    *reinterpret_cast<float4*>(out_accum + dst) = acc;
+#else
     *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = acc;
+#endif
 }
 
 #if KIMI_MOE_DOWN_Q1417
@@ -2687,7 +2712,11 @@ __device__ __forceinline__ const uint8_t* ast_slab_weight(
 
 // One or two complete output blocks per CTA. v1 carries a whole OB for the
 // next task in registers. v2 loads exactly one. v3/v4 use cp.async (1/2 OB).
+#if KIMI_B18_SLAB
+template<bool COMPACT, bool USE_PDL, unsigned V, int Phase = -1>
+#else
 template<bool COMPACT, bool USE_PDL, unsigned V>
+#endif
 __global__ __maxnreg__(KIMI_AST_SLAB_REGS)
 void ast_slab_kernel(const uint32_t* __restrict__ down_btab,
                      const uint8_t* __restrict__ blobs,
@@ -2699,7 +2728,16 @@ void ast_slab_kernel(const uint32_t* __restrict__ down_btab,
     constexpr uint32_t chunks = 28u / OB;
     static_assert(KIMI_ROUTED_HIDDEN == 28u * 128u && KIMI_TOP_K == 16u && V >= 1u && V <= 4u);
     const uint32_t total_tasks = *d_num_groups * chunks;
-    if (blockIdx.x >= total_tasks) return;
+    uint32_t first = blockIdx.x;
+#if KIMI_B18_SLAB
+    if constexpr (Phase >= 0) {
+        // Exactly one OB per CTA. Remap the task before addressing weights,
+        // group state and absolute output columns. The last group may be padded.
+        static_assert(V == 2 && Phase <= 1 && chunks == 2 * slab18::blocks);
+        first = slab18::task(first, Phase);
+    }
+#endif
+    if (first >= total_tasks) return;
     const uint32_t tid = threadIdx.x, w = tid >> 5u, lane = tid & 31u;
     const auto wm = map_word_pair<3u>(lane);
     const uint64_t pol = l2_evict_first_policy();
@@ -2713,14 +2751,18 @@ void ast_slab_kernel(const uint32_t* __restrict__ down_btab,
         for (unsigned k=0; k<3; ++k)
             reg[k] = ld_evict_v4(wt + (k * 256u + tid) * 16u,pol);
     };
-    if constexpr (V <= 2u) preload(blockIdx.x);
+    if constexpr (V <= 2u) preload(first);
 
-    for (uint32_t task = blockIdx.x; task < total_tasks; task += gridDim.x) {
+    for (uint32_t task = first; task < total_tasks; task += gridDim.x) {
         const uint32_t slot = task / chunks, ob0 = (task % chunks) * OB;
         const auto* group = groups + slot;
         const uint32_t e = group->expert_id, nr = group->nr;
         const uint32_t next = task + gridDim.x;
+#if KIMI_B18_SLAB
+        const bool last = V != 1u || next >= total_tasks;
+#else
         const bool last = next >= total_tasks;
+#endif
         const auto* src = down_btab + slot * 2048u;
         if constexpr (V >= 3u) {
             const auto* wt = ast_slab_weight<COMPACT,OB>(blobs,groups,task);
@@ -2805,6 +2847,42 @@ void ast_slab_c1(
         ast_slab_launch<true,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
     else
         ast_slab_launch<false,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
+}
+#endif
+
+#if KIMI_B18_SLAB
+template<int Phase, bool Compact>
+static void slab18_part(const uint32_t* bt, const uint8_t* blobs, const ActiveExpertGroup* groups,
+                        const uint32_t* ng, uint32_t rows, cudaStream_t st, float* part,
+                        const MoeDecodeWht* wht, const uint32_t* ids, float* fold, const KimiStepState* state, bool calc) {
+    constexpr uint32_t cols = slab18::half_cols;
+    static_assert(KIMI_ROUTED_HIDDEN == 2u * cols && cols % 256u == 0u);
+    const uint32_t grid = rows * KIMI_TOP_K * slab18::blocks;
+    const bool pdl = calc && grid <= KIMI_PDL_MAX_MOE_TASKS;
+    if (pdl) {
+        latch_launch_error(launch_pdl(dim3(grid), dim3(256u), 0u, st, ast_slab_kernel<Compact,true,2,Phase>,
+                                      bt, blobs, groups, ng, part, wht->mags));
+    } else if (calc) {
+        ast_slab_kernel<Compact,false,2,Phase><<<grid,256u,0,st>>>(bt, blobs, groups, ng, part, wht->mags);
+        latch_launch_error(cudaPeekAtLastError());
+    }
+    moe_launch_opt_pdl(pdl, dim3(cols / 256u, rows), dim3(64u), st,
+                       kimi_moe_reduce_topk16_f32_kernel<true,Phase>, part, ids, fold, state, rows,
+                       moe_dec_postwht_mask(wht));
+}
+
+void slab18_down(const uint32_t* bt, const uint8_t* blobs, const ActiveExpertGroup* groups,
+                 const uint32_t* ng, uint32_t rows, cudaStream_t st, float* part,
+                 const MoeDecodeWht* wht, MoeLayout layout, const uint32_t* ids, float* fold,
+                 const KimiStepState* state, bool second, bool calc) {
+    auto run = [&](auto phase) {
+        if (layout == MoeLayout::Compact)
+            slab18_part<decltype(phase)::value,true>(bt, blobs, groups, ng, rows, st, part, wht, ids, fold, state, calc);
+        else
+            slab18_part<decltype(phase)::value,false>(bt, blobs, groups, ng, rows, st, part, wht, ids, fold, state, calc);
+    };
+    if (second) run(std::integral_constant<int,1>{});
+    else run(std::integral_constant<int,0>{});
 }
 #endif
 
