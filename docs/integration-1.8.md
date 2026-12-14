@@ -1,16 +1,18 @@
-# Offline 1.8 integration
+# 1.8 build switches and experiments
 
-The local branch `stack/v180-next` starts at the published v1.7.0 tag
-(`39ad29e`). It carries forward the changes from the RC170Q code tree
-`f81ab98e` to `a2409a7`. The v1.7.0 documentation and original pack are
-preserved. These 1.8 experiments still need hardware qualification.
-[Weightless GLP](glp.md)
-is opt-in at startup for both standard and Turbo. No direction file ships in this branch.
-The separate B18 experiments are compile-time options, all off by default.
+A plain `make` builds the `v1.8.0` profile, `KIMI_180_DEFAULTS`. The 13 flags it adds to the
+`v1.7.0` profile are listed in [internals.md](internals.md#default-build-switches).
+This page covers the other compile-time switches from the 1.8 cycle. They are experiments.
+They are off by default and are not part of the release profile.
+[Weightless GLP](glp.md) is a separate run-time option for both modes. It is off by default
+and no direction file ships with the release.
 
 ## Build and verification
 
 Use clean build directories and deploy a matching library and front on every rank.
+The examples on this page start from the `v1.7.0` profile, `KIMI_170_DEFAULTS`.
+The `v1.8.0` profile sets `KIMI_B18_POLICY=3` with `KIMI_B18_C4=1`, and `KIMI_B18_C4`
+requires policy 3, so other policy modes do not build on top of it.
 The second example exercises all four B18 patches and the 1.7 policy-file protocol together.
 It is intended for integration testing. Use isolated variants for timing.
 
@@ -45,8 +47,8 @@ done
 
 | Switch | Scope | First comparison |
 |---|---|---|
-| `KIMI_B18_POLICY` | Greedy verification. Modes 1 and 2 propose K=2 and K=3. Modes 3 and 6 use scored and round-robin allocation at the same cap. Mode 4 is adaptive. Mode 5 limits wide batches to 28 rows. | At C=16 compare 0, 6, 3 and 0 again. Repeat at C=8. |
-| `KIMI_B18_C4` | With policy 3, scope 1 enables BR3 at four or more decoders in standard mode only. Scope 2 includes Turbo. Zero preserves the original trial. Smaller batches use stock allocation and plan synchronization. | Run `python3 -B bench/test_b18_c4.py`. Check C=2,3 against stock and C=4,8,16 against BR3. |
+| `KIMI_B18_POLICY` | Greedy verification. Modes 1 and 2 propose K=2 and K=3. Modes 3 and 6 use scored and round-robin allocation at the same cap. Mode 4 is adaptive. Mode 5 limits wide batches to 28 rows. Mode 3 is in the release profile. | At C=16 compare 0, 6, 3 and 0 again. Repeat at C=8. |
+| `KIMI_B18_C4` | With policy 3, scope 1 enables BR3 at four or more decoders in standard mode only. Scope 2 includes Turbo. Zero applies policy 3 from two decoders. Smaller batches use stock allocation and plan synchronization. Scope 1 is in the release profile. | Run `python3 -B bench/test_b18_c4.py`. Check C=2,3 against stock and C=4,8,16 against BR3. |
 | `KIMI_B18_SLOTS` | Up to 16 compatible requests per draft launch, still limited to 16 draft rows and 64 pending taps. KV allocation stays fixed. | Compare 0 and 1 at C=16 and K=2. K=3 still requires two full groups before trimming. |
 | `KIMI_B18_PREFILL` | Fresh greedy 32–127-token prompts without prefix hits, interleaved with decode. | Compare short waves, mixed lengths and admission refusals. Record TTFT and longest decode gap. |
 | `KIMI_B18_ALTO` | Standard TP6, eligible greedy trees, graph sizes 8/10/12/16 or eager rows 17–48. | Check both hint windows with fixed trees. |
@@ -59,19 +61,14 @@ have separate directories, keyed further by the effective stack and local pack m
 The GLP allocation remains in the fixed RAM charge when KV sizing or Vision admission
 changes the page count.
 
-## Local evidence and outstanding work
+## Testing an experiment
 
-The two ARM64 CUDA 13 builds for sm_121a preserved all 585 named GPU code sections of
-the RTQ1 control byte for byte. The standard build adds a single projection kernel.
-The combined build also adds three FINCH kernels. These checks cover compiled code
-only. They do not measure scheduling, memory headroom or numerical parity on a GPU.
-
-First test with B18 disabled. Compare RC170Q against this build with GLP off, then
-compare GLP off against alpha zero independently for standard and Turbo. Check a
+Compare each experiment against a control built from the same tree without it.
+Check GLP off against alpha zero separately for standard and Turbo, and use a
 synthetic nonzero vector to detect missing or duplicated hooks. Exercise both prefill
 streams, page boundaries, cache restarts, vision, C=1, mixed prefill and C=2–16.
-Run the [GLP hardware checklist](glp.md#runtime-and-remaining-checks) before evaluating
-a model-specific vector. Qualify B18 changes independently before combining them.
+Run the [GLP checklist](glp.md#runtime-and-checks-before-use) before evaluating
+a model-specific vector. Test B18 changes one at a time before combining them.
 
 ## GLINT, an opt-in short C1 experiment
 
@@ -103,16 +100,16 @@ of each arm. Check that all six startup messages agree and enable the expected a
 Exercise widths 4, 6 and 8 with partial and full rows, compare BF16 projections,
 outputs and accepted paths, and include long-context and Turbo fallback checks.
 Only then compare uninstrumented arms 2 and 1 against matching controls before
-and after. Hardware performance and parity on this port are unverified.
+and after. GLINT has no measured performance or parity result.
 
-## Combined offline trial branch
+## Combined build
 
-The branch `stack/v180-trials` adds [shared K2](s18-shared.md), [two-wave SLAB](slab18.md),
-GLINT and [Turbo prefill](p18.md) on top of a02787e. All four are off by default.
-On `stack/v180-next` the host digest test enumerates 512 wire combinations, including unavailable
+[Shared K2](s18-shared.md), [two-wave SLAB](slab18.md) and GLINT are off by default.
+They can be combined with the [Turbo prefill](p18.md) switches in one build.
+The host digest test enumerates 512 wire combinations, including unavailable
 GLINT and the switches for both prefill and decode. The combined build is a
-link and compatibility test. It has no performance or numerical qualification.
-Benchmark individual branches with bracketed controls before combining any gains.
+link and compatibility test. It has no performance or numerical result.
+Benchmark each switch with bracketed controls before combining any gains.
 
 ```sh
 make -j3 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_AST_GLINT=2 -DKIMI_B18_ALTO=1 -DKIMI_B18_FINCH=1 -DKIMI_S18_SHARED=3 -DKIMI_B18_SLAB=1 -DKIMI_P18_ROUTER=1 -DKIMI_P18_FP8=3' build/libkimi_fast.so build/test_startup_digest_host

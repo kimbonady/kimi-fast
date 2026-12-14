@@ -1,12 +1,26 @@
-# Experimental GLP for Kimi K3.1 Pro
+# Weightless GLP for Kimi K3.1 Pro
 
-This branch applies a [Weightless GLP](https://github.com/msuiche/weightless) file at inference time.
-The checkpoint, packed weights and drafter files stay unchanged. There are no bundled directions.
-The published K3 GLP-92 file is a parser fixture here. Its effect on K3.1 Pro exlr8-k1p5 is unknown.
+Since `v1.8.0`, `kimi-fast` can apply a GLP file at inference time, in default mode and with `--turbo`.
+GLP (GGUF Layer Projection) is the steering-vector format of [Weightless](https://github.com/msuiche/weightless)
+by Matt Suiche. The format, the reader rules and the projection come from that project
+([credits](../CREDITS.md)). The reader in `src/kimi_glp.cpp` is written from its specification.
+No Weightless code is included.
+
+- **Opt-in.** GLP is off by default. Without the GLP flags no projection runs.
+- **No direction files ship.** This repository contains no GLP vectors. You supply the file.
+- **The vector is your responsibility.** A direction is specific to a model and checkpoint. Choosing,
+  deriving and evaluating a vector for your model is up to the operator.
+- **The published K3 vector was made for Kimi-K3.** It was not validated on Kimi-K3.1-Pro.
+  The tests here use it only to check the file parser.
+- **No measured effect.** This release makes no claim about how any vector changes refusals,
+  answer quality or speed. Measure that yourself before you rely on it.
+
+The checkpoint, packed weights and drafter files stay unchanged.
+Release check of the mechanism with alpha zero against GLP off: TBD(alpha-zero identity, default and `--turbo`).
 
 ## Offline checks
 
-Run from the root of this worktree. The reader and CPU reference use C++17.
+Run from the repository root. The reader and CPU reference use C++17.
 The optional lab test uses Python, NumPy and safetensors, and compiles a mock collector with the public C header.
 
 ```sh
@@ -22,7 +36,7 @@ The lab test checks exact directions from synthetic data, invalid records, and a
 
 ## Server configuration
 
-Build the library and Rust front from this branch together. GLP is off by default. To preview
+Build the library and Rust front from the same checkout. GLP is off by default. To preview
 the arguments for all six ranks locally, use the dry run below. The absolute path is on each node.
 The path, revision and example name below are placeholders.
 
@@ -55,7 +69,7 @@ bash scripts/cluster_6x.sh --dry-run start \
 Use a **dedicated** lab boot only during a separate test window. The collector has no HTTP listener.
 It runs a fresh v7 single-stream prefill at position zero for each example, outside scheduler lookup and
 publication. DSpark and steering are off. Each sample records the last prompt token after each of 93 layers.
-This branch does not collect mean activations or images.
+The collector does not collect mean activations or images.
 
 Prepare a private JSONL file on rank zero. Each line contains a unique `id` (letters, digits, underscore
 or hyphen), a `label` of `positive` or `negative`, and `tokens`, a list of token IDs from the exact chat
@@ -83,7 +97,7 @@ build/test_glp_reader_host --inspect ./candidate.gguf
 The example range is inclusive and zero-based. The exporter computes group means in FP64, normalizes
 the difference separately for each layer and writes FP32 directions. It refuses incomplete captures,
 mixed binary or checkpoint identities, duplicate token hashes, empty groups and zero differences.
-The example range and file alpha are experimental starting values.
+The example range and file alpha are starting values, not tuned settings.
 
 ## Selecting individual layers
 
@@ -129,7 +143,7 @@ divided by total proposed drafts. Tokens per step use the summed decode tokens a
 steps. A nonzero steering vector intentionally changes the model computation. Evaluate
 such runs separately from the alpha-zero identity control.
 
-## Runtime and remaining checks
+## Runtime and checks before use
 
 The CUDA kernel operates on a complete 7168-element BF16 AttnRes row after its FFN write. It subtracts
 `alpha * dot(row, d) * d` using an FP32 reduction before DSpark taps or the next normalization.
@@ -144,4 +158,4 @@ packed halves on the main stream. Padded graph rows use the device active count.
 3. Check rejection of inconsistent files and alpha across ranks, and cache isolation after restart.
 4. Evaluate a K3.1-specific candidate against stock, alpha zero and random directions. Measure unwanted refusals
    on benign prompts, held-out accuracy, tool-call syntax and task completion, DSpark accepted tokens per step,
-   time to first token, generation throughput and total elapsed time. Treat all changes as experimental until measured.
+   time to first token, generation throughput and total elapsed time. Treat any effect as unknown until you measure it.

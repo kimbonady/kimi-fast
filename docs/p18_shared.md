@@ -1,7 +1,7 @@
 # Partial shared K2 replicas for Turbo prefill
 
-Enable with `-DKIMI_P18_SHARED=1` on top of `KIMI_170_DEFAULTS`.
-The router prefix switch remains independent. Suggested paired build:
+`KIMI_P18_SHARED=1` is part of the `v1.8.0` profile, with `KIMI_P18_ROUTER=1` and `KIMI_P18_SHARED_CAP=92`.
+The router prefix switch remains independent. To build it alone on the `v1.7.0` profile:
 
 ```sh
 make -j2 'EXTRA_CXXFLAGS=$(KIMI_170_DEFAULTS) -DKIMI_P18_ROUTER=1 -DKIMI_P18_SHARED=1' build/libkimi_fast.so test-p18-build
@@ -50,8 +50,8 @@ admission. It cannot force allocation. Compare 0, 48, 0 with identical
 Turbo settings and then test uncapped. Verify [p18-shared] actual counts
 on all ranks. The existing [ast-prefix] shared field describes whether
 the full shared tier fit. A positive actual count with shared=0 is
-expected in this trial. Check the existing GPU test 8 in the default
+expected. Check the existing GPU test 8 in the default
 prefill test suite for exact fold parity. On TP6 compare cold and warm
 36K token IDs, checkpoint restore, quality and elapsed times, with the
 same chunk sizes and fallback flags. Require no new memory pressure,
-mismatches or inter-rank disagreement before enabling it by default.
+mismatches or inter-rank disagreement after any change to it.
