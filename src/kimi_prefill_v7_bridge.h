@@ -12,6 +12,15 @@
 //   - Chunk size M <= 4096 amortizing 947 MB/layer 896-expert Trellis k1p5 MoE 4x!
 #pragma once
 #include <algorithm>
+#ifndef KIMI_MC18
+#define KIMI_MC18 0
+#endif
+#if KIMI_MC18
+#include "gb10_carveout.h"
+#if !KIMI_P18_SHARED || !KIMI_P18_ROUTER || !KIMI_AST_PAGE_VOTE || KIMI_PREFILL_DOWN_OWNER_ROWS
+#error "MC18 needs the budgeted P18 peer layout"
+#endif
+#endif
 
 #include "prefill_down_owner.h"
 #include "kimi_glp_runtime.h"
@@ -137,6 +146,9 @@ struct PrefillReplicaLayer {
 };
 
 struct PrefillReplicaSet {
+#if KIMI_MC18
+    kimi::Gb10CarveoutBuf display{}; // owns only complete peer layers, outside HostNumaBuf
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
     bool down = false;
 #endif
@@ -156,6 +168,13 @@ struct PrefillReplicaSet {
 
 // The layout is agreed before choosing a tier because the fallback also issues per-layer collectives.
 struct PrefillReplicaLayout {
+#if KIMI_MC18
+    static constexpr uint32_t first_layers = 44u;
+    static constexpr uint64_t split_bytes(uint32_t ranks) {
+        return uint64_t(first_layers) * (ranks - 1u) * (REP_SH_BLOB_BYTES + REP_RT_BLOB_BYTES);
+    }
+    bool split = false;  // full shared and router geometry only
+#endif
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
     bool down = false;
     bool weights_v7 = false;

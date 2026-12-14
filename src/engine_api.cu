@@ -2806,6 +2806,15 @@ struct EngineInit {
         if (fits[2] && allow_prefix) fits[2] |= 2u;
 #if KIMI_P18_SHARED
         if (fits[2] && eng->turbo) fits[2] |= 4u;
+#if KIMI_MC18
+        // Bit 3 is an opt-in to a local storage change. Older ranks send
+        // zero here. Cache identity already includes the actual bound layers.
+        const uint64_t cold = layout.split_bytes(rk);
+        if (eng->turbo && fits[2] && layout.count > layout.first_layers &&
+            layout.count <= uint32_t(KIMI_AST_ROUTER_CAP) && layout.count <= uint32_t(KIMI_P18_SHARED_CAP) &&
+            need[0] > cold && layout.fits_retained(need[0] - cold) &&
+            kimi::gb10_carveout_align(cold) <= kimi::gb10_carveout_remaining_bytes()) fits[2] |= 8u;
+#endif
 #endif
 #endif
         for (int t = 0; t < 2; t++) {
@@ -2852,8 +2861,24 @@ struct EngineInit {
         }
 #endif
 #if KIMI_AST_ROUTER_PREFIX
+#if KIMI_MC18
+        if (all_fit[2] & 8u) {
+            auto split = layout;
+            split.split = true;
+            const auto rc = kimi_prefill_v7::build_prefill_replicas(eng->comm, &eng->comm_mem, eng->layers.data(),
+                split, true, eng->stream_main, eng->pf_replicas);
+            if (rc != KIMI_FAST_OK && rc != KIMI_FAST_ERR_OOM) {
+                delete eng;
+                return rc;
+            }
+            if (rc == KIMI_FAST_OK) all_fit[0] = all_fit[1] = 1u;
+            std::fprintf(stderr, "[mc18 r%u] rc=%d outside=%llu host=%llu limit=%llu\n", unsigned(cfg->rank),
+                int(rc), (unsigned long long)eng->pf_replicas.display.alloc_bytes,
+                (unsigned long long)eng->pf_replicas.buf.alloc_bytes, (unsigned long long)layout.max_retained);
+        }
+#endif
         const unsigned full_fits = all_fit[0];
-        if ((all_fit[2] & 2u) && all_fit[1]) {
+        if (!eng->pf_replicas.shared && (all_fit[2] & 2u) && all_fit[1]) {
             // Fixed-size bitwise AND over feasible prefix lengths. Preserve both RAM limits.
             uint8_t local[KIMI_NUM_LAYERS] = {}, agreed[KIMI_NUM_LAYERS] = {};
             for (uint32_t n = 1u; n <= layout.count && n <= uint32_t(KIMI_AST_ROUTER_CAP); ++n) {
