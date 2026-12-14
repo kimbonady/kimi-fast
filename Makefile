@@ -396,7 +396,19 @@ KIMI_170_DEFAULTS := \
     -DKIMI_AST_ALIAS_CAP=2048 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_STAGE_HEAD=1 \
     -DKIMI_AST_FLUX=51 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
     -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
+# Private qualification profile. Enable with make KIMI_180_TRIAL=1.
+# Explicit EXTRA_CXXFLAGS still replace the complete stack.
+KIMI_180_TRIAL ?= 0
+KIMI_180_FLAGS := $(KIMI_170_DEFAULTS) \
+    -DKIMI_L18_FINCH=1 -DKIMI_T18_RIDES=1 -DKIMI_TL18=1 -DKIMI_TM18=1 \
+    -DKIMI_P18_ROUTER=1 -DKIMI_P18_SHARED=1 -DKIMI_P18_SHARED_CAP=92 \
+    -DKIMI_P18_FP8=9 -DKIMI_MC18=1 -DKIMI_B18_POLICY=3 -DKIMI_B18_C4=1 -DKIMI_KDA18=1
+ifeq ($(KIMI_180_TRIAL),1)
 ifeq ($(KIMI_PREFILL_V7),0)
+$(error KIMI_180_TRIAL requires KIMI_PREFILL_V7)
+endif
+EXTRA_CXXFLAGS ?= $(KIMI_180_FLAGS)
+else ifeq ($(KIMI_PREFILL_V7),0)
 EXTRA_CXXFLAGS ?=
 else
 EXTRA_CXXFLAGS ?= $(KIMI_170_DEFAULTS)
@@ -537,7 +549,9 @@ ifeq ($(call kimi_switch_on,KIMI_WIDE_COPY_ADAPTIVE),1)
 $(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp
 endif
 src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
-src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h
+src/engine_batch.o src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h src/l18_finch.h
+src/engine_api.o: src/l18_finch.h
+src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
 src/kernels_z2b_mxfp8.o: src/b18_finch.cuh
@@ -761,6 +775,12 @@ build/test_prefill_down_owner_host: bench/test_prefill_down_owner_host.cpp src/p
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
 build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/slab18.h src/s18_shared.h spec_boost_v7/wide_copy_model.hpp include/kimi_prefix_images.h include/kimi_retained_memory.h src/startup_digest.h prefill_v7/dsa_dispatch.h src/edv_special.h include/kimi_fast.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h include/kimi_decode_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Isched_v7 -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
+
+.PHONY: test-host-l18
+test-host-l18: bench/test_l18_finch.cpp src/l18_finch.h | build
+	$(CXX) $(HOST_TEST_CXXFLAGS) $< -o build/test_l18_finch
+	./build/test_l18_finch
+test-host: test-host-l18 test-host-t18
 
 .PHONY: test-host-t18
 test-host-t18: bench/test_t18_host.cpp src/t18_rides.h src/t18_rides.cuh src/startup_digest.h | build
