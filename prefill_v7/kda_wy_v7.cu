@@ -120,8 +120,7 @@ bool KdaWyCheck::compare(const void* ref, const void* got, size_t n, cudaStream_
 bool KdaWyCheck::report(const char* phase) const {
     unsigned long long count = 0;
     bool ok = cudaMemcpy(&count, diff, sizeof(count), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (rank == 0 || count || !ok)
-        std::fprintf(stderr, "[kda-l2-check] rank=%u %s steps=%llu byte_mismatches=%llu read_ok=%d\n",
+    std::fprintf(stderr, "[kda-l2-check] rank=%u %s steps=%llu byte_mismatches=%llu read_ok=%d\n",
                      rank, phase, steps, count, int(ok));
     return ok;
 }
@@ -1980,6 +1979,11 @@ bool launch_kda_wy_prefill_v7(
         if (turbo_fp16 != 0u) {
 #if KIMI_KDA18
             if (ast_reuse) {
+#if KIMI_PREFILL_KDA_L2_CHECK
+                static thread_local bool seen = false;
+                if (!seen) std::fprintf(stderr, "[kda18-check] active rows=%u chunks=%u\n", M_sub, n_chk);
+                seen = true;
+#endif
                 kda18_intra_fp16_reuse_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
                     sc.rate_prep, sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
             } else

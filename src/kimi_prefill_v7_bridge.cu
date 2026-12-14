@@ -7386,7 +7386,8 @@ struct PrefillChunk {
         }
 #endif
 #if KIMI_PREFILL_KDA_L2_CHECK
-        if (++ws.kda_check.steps % 64 == 0 && !ws.kda_check.report("periodic"))
+        ++ws.kda_check.steps;
+        if (!ws.kda_check.report("periodic"))
             return fail_cuda("kda_check_read", args.num_layers);
 #endif
 #if KIMI_PREFILL_KDA_L2
