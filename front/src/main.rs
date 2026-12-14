@@ -33,6 +33,42 @@ fn main() {
     }
 }
 
+// cfg.max_context is a sizing hint. Only an explicit native pool can reduce
+// the sharded 2M floor. Never turn replicated auto sizing into a larger pool.
+fn configure_kv_pool(args: &Args) -> Result<(), String> {
+    const KEY: &str = "KIMI_FAST_KV_POOL_TOKENS";
+    if let Some(value) = std::env::var_os(KEY) {
+        let pool = value
+            .to_str()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|n| (2048..=4_194_304).contains(n))
+            .ok_or_else(|| format!("invalid {KEY}: expected 2048..=4194304"))?;
+        if pool < args.max_model_len {
+            return Err(format!("{KEY} must be at least --max-model-len"));
+        }
+        if args.kv_cache_explicit && pool != args.kv_cache_tokens {
+            eprintln!("kimi-serve: {KEY}={pool} overrides --kv-cache-tokens {}", args.kv_cache_tokens);
+        }
+        return Ok(());
+    }
+
+    // Match EngineInit's sharding decision, including the first-byte override.
+    let world = args.world_size();
+    let sharded = match std::env::var_os("KIMI_FAST_SHARDED_KV")
+        .as_deref()
+        .and_then(|v| v.as_encoded_bytes().first())
+    {
+        Some(b'0') => false,
+        Some(b'1') => world > 1,
+        _ => world == 6 && args.kv_cache_tokens >= 65_536,
+    };
+    if args.kv_cache_explicit && sharded && args.kv_cache_tokens < 2_097_152 {
+        // Safety: invoked once on the main thread before any worker threads spawn.
+        unsafe { std::env::set_var(KEY, args.kv_cache_tokens.to_string()) };
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args = match Args::parse_env_outcome()? {
         ParseOutcome::Run(args) => *args,
@@ -48,6 +84,7 @@ fn run() -> Result<(), String> {
         );
     }
 
+    configure_kv_pool(&args)?;
     // Forward optional draft/tree/NVMe-L2-cache configuration before `kimi_fast_init`.
     if let Some(draft) = &args.draft {
         // Safety: invoked once on the main thread before any worker threads spawn.
@@ -146,7 +183,7 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
 
-    let res = rt.block_on(serve_http(addr, state, args.kv_cache_tokens));
+    let res = rt.block_on(serve_http(addr, state));
     rt.shutdown_timeout(Duration::from_secs(5));
     res
 }
@@ -169,11 +206,7 @@ async fn write_overload_503(stream: TcpStream) {
     .await;
 }
 
-async fn serve_http(
-    addr: SocketAddr,
-    state: Arc<AppState>,
-    kv_cache_tokens: u32,
-) -> Result<(), String> {
+async fn serve_http(addr: SocketAddr, state: Arc<AppState>) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
@@ -187,11 +220,7 @@ async fn serve_http(
         "kimi-serve: listening on http://{addr} (model={}, max_model_len={}, kv_pool_tokens={}, max_concurrency={}, max_in_flight={}, batching={}, t_gt_0={})",
         state.model_id,
         state.max_model_len,
-        state
-            .engine
-            .caps
-            .kv_pool_tokens
-            .max(u64::from(kv_cache_tokens)),
+        state.engine.caps.kv_pool_tokens,
         state.engine.caps.max_concurrency,
         max_in_flight,
         state.engine.supports_batching(),

@@ -22,6 +22,7 @@ pub struct Args {
     pub verbs: String,
     pub max_model_len: u32,
     pub kv_cache_tokens: u32,
+    pub kv_cache_explicit: bool,
     pub max_batch_rows: u32,
     pub spec_len: usize,
     pub tree_budget: Option<u32>,
@@ -211,12 +212,16 @@ impl Args {
                 .unwrap_or("kimi-k3.1-pro")
                 .to_string()
         });
-        if max_model_len == 0 {
-            return Err("invalid --max-model-len: must be >= 1".into());
+        if !(1..=4_194_304).contains(&max_model_len) {
+            return Err("invalid --max-model-len: expected 1..=4194304".into());
         }
+        let kv_cache_explicit = kv_cache_tokens.is_some();
         let kv_cache_tokens = kv_cache_tokens.unwrap_or(max_model_len);
-        if kv_cache_tokens == 0 {
-            return Err("invalid --kv-cache-tokens: must be >= 1".into());
+        if kv_cache_explicit && !(2048..=4_194_304).contains(&kv_cache_tokens) {
+            return Err("invalid --kv-cache-tokens: expected 2048..=4194304".into());
+        }
+        if kv_cache_tokens < max_model_len {
+            return Err("--kv-cache-tokens must be at least --max-model-len".into());
         }
         let max_batch_rows = max_batch_rows.max(6);
         let spec_len = spec_len.clamp(1, crate::ffi::KIMI_MAX_DECODE_M);
@@ -233,6 +238,7 @@ impl Args {
             verbs,
             max_model_len,
             kv_cache_tokens,
+            kv_cache_explicit,
             max_batch_rows,
             spec_len,
             tree_budget,
@@ -275,7 +281,7 @@ fn usage() -> String {
         "  --peers <csv>             Comma-separated peer endpoints\n",
         "  --verbs <csv>             Comma-separated RDMA devs (default: rocep1s0f0:3,roceP2p1s0f0:3)\n",
         "  --max-model-len <n>       Maximum context length (default: 262144; up to 4194304)\n",
-        "  --kv-cache-tokens <n>     KV cache pool capacity in tokens (default: --max-model-len; up to 4194304)\n",
+        "  --kv-cache-tokens <n>     Shared KV pool request (2048..4194304, >= --max-model-len; default: engine auto)\n",
         "  --max-batch-rows <n>      Prefill chunk size (default: 1536)\n",
         "  --spec-len <n>            Speculative draft length 1..16 (default: 4)\n",
         "  --tree-budget <n>         Optional DSpark tree budget\n",
@@ -385,6 +391,25 @@ mod tests {
         .unwrap();
         assert_eq!(args.max_model_len, 1_048_576);
         assert_eq!(args.kv_cache_tokens, 4_194_304);
+    }
+
+    #[test]
+    fn kv_pool_must_fit_the_context_and_native_range() {
+        let parse = |len: &str, pool: &str| {
+            Args::parse_from(&[
+                "--model".into(),
+                "/tmp/model".into(),
+                "--max-model-len".into(),
+                len.into(),
+                "--kv-cache-tokens".into(),
+                pool.into(),
+            ])
+        };
+        assert!(parse("1", "2048").is_ok());
+        assert!(parse("1", "2047").is_err());
+        assert!(parse("1048576", "1048575").is_err());
+        assert!(parse("1048576", "4194305").is_err());
+        assert!(parse("4194305", "4194305").is_err());
     }
 
     #[test]

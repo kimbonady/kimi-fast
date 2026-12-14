@@ -64,6 +64,9 @@ static const uint32_t SCRIPT_LEN = sizeof(SCRIPT) / sizeof(SCRIPT[0]);
 
 int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     if (!cfg || !out_handle) return -1;
+    const char* expect = getenv("MOCK_EXPECT_POOL");
+    const char* pool = getenv("KIMI_FAST_KV_POOL_TOKENS");
+    if (expect && strcmp(expect, pool ? pool : "auto")) return -75;
     MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
     if (!h) return -2;
     h->rank = cfg->rank;
@@ -203,6 +206,50 @@ fn mock_tokenizer_json() -> Value {
 
 fn mock_tokenizer() -> KimiTokenizer {
     KimiTokenizer::from_bytes(&serde_json::to_vec(&mock_tokenizer_json()).unwrap()).unwrap()
+}
+
+#[test]
+fn kv_pool_reaches_native_init_only_for_explicit_sharded_reductions() {
+    // A follower exits after mock init. No sockets or process-global env mutation.
+    let dir = std::env::temp_dir().join(format!("kimi_kv_init_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = build_mock_lib(&dir);
+    for (cli, native, sharded, expected) in [
+        (None, None, None, "auto"),
+        (Some("2097152"), None, None, "auto"),
+        (Some("2621440"), None, None, "auto"),
+        (Some("1835008"), None, None, "1835008"),
+        (Some("1835008"), None, Some("0"), "auto"),
+        (Some("1835008"), None, Some("1"), "1835008"),
+        (Some("2097152"), Some("1835008"), None, "1835008"),
+        (Some("1835008"), Some("1048575"), None, "reject"),
+        (None, Some("1835008bad"), None, "reject"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kimi-serve"));
+        cmd.arg("--model").arg(&dir).arg("--lib").arg(&lib)
+            .args(["--rank", "1", "--peers", "a,b,c,d,e,f", "--max-model-len", "1048576"])
+            .env_remove("KIMI_FAST_KV_POOL_TOKENS")
+            .env_remove("KIMI_FAST_SHARDED_KV")
+            .env("MOCK_EXPECT_POOL", expected);
+        if let Some(v) = cli {
+            cmd.args(["--kv-cache-tokens", v]);
+        }
+        if let Some(v) = native {
+            cmd.env("KIMI_FAST_KV_POOL_TOKENS", v);
+        }
+        if let Some(v) = sharded {
+            cmd.env("KIMI_FAST_SHARDED_KV", v);
+        }
+        let output = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), expected != "reject", "{cmd:?}: {err}");
+        if expected == "reject" {
+            assert!(err.contains("KIMI_FAST_KV_POOL_TOKENS"), "{err}");
+        } else if native.is_some() {
+            assert!(err.contains("overrides --kv-cache-tokens"), "{err}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1609,7 +1656,7 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
     let model_hi = tmp.join("larger_model");
     std::fs::create_dir_all(&model_hi).unwrap();
     let lib_hi = KimiFastLib::load(Some(lib_path)).unwrap();
-    let engine_hi = FastEngine::open(
+    let mut engine_hi = FastEngine::open(
         lib_hi,
         &InitParams {
             rank: 0,
@@ -1627,6 +1674,9 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
         },
     )
     .unwrap();
+    // Simulate the planner fitting fewer tokens than requested. The HTTP
+    // context limit and pool gauge must each use their own native cap.
+    engine_hi.caps.kv_pool_tokens = 1_835_008;
     let state_hi = Arc::new(AppState::new(
         "kimi-k3.1-pro".into(),
         2_097_152,
@@ -1634,6 +1684,8 @@ async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
         engine_hi,
         mock_batch_tokenizer(),
     ));
+    assert!(state_hi.metrics.render_prometheus().lines()
+        .any(|line| line == "vllm:kv_cache_size_tokens 1835008"));
     let (st_hi, models_hi_body) =
         read_body(dispatch(Method::GET, "/v1/models", b"", state_hi).await).await;
     assert_eq!(st_hi, StatusCode::OK);

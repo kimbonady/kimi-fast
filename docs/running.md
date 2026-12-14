@@ -472,9 +472,11 @@ RANK=0
 | Flag | Recommended | Meaning |
 |---|---|---|
 | `--max-model-len` | `1048576` | The context cap for one request. CLI default is `262144` |
-| `--kv-cache-tokens` | `2097152` | The shared KV pool for all running requests and cached prompts. Defaults to `--max-model-len` |
+| `--kv-cache-tokens` | `2097152` | The shared KV pool request. Omit for automatic engine sizing |
 
-- The two are enforced independently: a request can never exceed `--max-model-len`, whatever the pool size.
+- An explicit pool must be in `2048..4194304` and at least `--max-model-len`. The latter caps each request even when the pool is larger.
+- On sharded TP6, omitting the pool uses at least 2,097,152 tokens before memory planning. For a smaller pool with the same 1M request cap, set `CLUSTER_KV_TOKENS=1835008` or pass `--max-model-len 1048576 --kv-cache-tokens 1835008` on all ranks. This also selects the engine's smaller-pool graph and batch draft settings. Replicated KV retains native auto sizing.
+- An existing `KIMI_FAST_KV_POOL_TOKENS` takes precedence and must fit the request cap. The server warns on conflicting sizes. The RAM planner can reduce capacity further. Check the startup log and `vllm:kv_cache_size_tokens` on `/metrics` for the resulting pool.
 - With the recommended profile you get `C=1..16` continuous batching and a 256-token prefix cache.
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
