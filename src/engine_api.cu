@@ -2809,10 +2809,17 @@ struct EngineInit {
 #if KIMI_MC18
         // Bit 3 is an opt-in to a local storage change. Older ranks send
         // zero here. Cache identity already includes the actual bound layers.
-        const uint64_t cold = layout.split_bytes(rk);
+        auto split = layout;
+        split.split = true;
+        constexpr uint64_t blob = kimi_prefill_v7::REP_SH_BLOB_BYTES + kimi_prefill_v7::REP_RT_BLOB_BYTES;
+        constexpr uint64_t page = KIMI_HUGEPAGE_ALIGN;
+        const auto rounded = [](uint64_t n) { return (n + page - 1u) & ~(page - 1u); };
+        const uint64_t stage = rounded(blob) + rounded(rk * blob);
+        split.max_retained = layout.max_retained > stage ? layout.max_retained - stage : 0u;
+        const uint64_t cold = split.split_bytes(rk);
         if (eng->turbo && fits[2] && layout.count > layout.first_layers &&
             layout.count <= uint32_t(KIMI_AST_ROUTER_CAP) && layout.count <= uint32_t(KIMI_P18_SHARED_CAP) &&
-            need[0] > cold && layout.fits_retained(need[0] - cold) &&
+            need[0] > cold && split.fits_retained(need[0] - cold) &&
             kimi::gb10_carveout_align(cold) <= kimi::gb10_carveout_remaining_bytes()) fits[2] |= 8u;
 #endif
 #endif
@@ -2863,8 +2870,6 @@ struct EngineInit {
 #if KIMI_AST_ROUTER_PREFIX
 #if KIMI_MC18
         if (all_fit[2] & 8u) {
-            auto split = layout;
-            split.split = true;
             const auto rc = kimi_prefill_v7::build_prefill_replicas(eng->comm, &eng->comm_mem, eng->layers.data(),
                 split, true, eng->stream_main, eng->pf_replicas);
             if (rc != KIMI_FAST_OK && rc != KIMI_FAST_ERR_OOM) {
@@ -2874,7 +2879,7 @@ struct EngineInit {
             if (rc == KIMI_FAST_OK) all_fit[0] = all_fit[1] = 1u;
             std::fprintf(stderr, "[mc18 r%u] rc=%d outside=%llu host=%llu limit=%llu\n", unsigned(cfg->rank),
                 int(rc), (unsigned long long)eng->pf_replicas.display.alloc_bytes,
-                (unsigned long long)eng->pf_replicas.buf.alloc_bytes, (unsigned long long)layout.max_retained);
+                (unsigned long long)eng->pf_replicas.buf.alloc_bytes, (unsigned long long)split.max_retained);
         }
 #endif
         const unsigned full_fits = all_fit[0];
