@@ -10,14 +10,32 @@ No Weightless code is included.
 - **No direction files ship.** This repository contains no GLP vectors. You supply the file.
 - **The vector is your responsibility.** A direction is specific to a model and checkpoint. Choosing,
   deriving and evaluating a vector for your model is up to the operator.
-- **The published K3 vector was made for Kimi-K3.** It was not validated on Kimi-K3.1-Pro.
-  The tests here use it only to check the file parser.
-- **No measured effect.** This release makes no claim about how any vector changes refusals,
-  answer quality or speed. Measure that yourself before you rely on it.
+- **The published K3 vector was made for Kimi-K3**, not for Kimi-K3.1-Pro. We ran it on K3.1-Pro
+  only to measure speed and task results (below).
+- **No claim about refusals.** We did not measure how a vector changes refusals. Check that yourself.
 
 The checkpoint, packed weights and drafter files stay unchanged.
-Release check of the mechanism with alpha zero against GLP off, in default mode: all 32 quick outputs
-and 30 guard answers matched, and the tool-call checks passed. `--turbo` was not checked.
+
+## Release measurements
+
+With alpha zero in default mode, all 32 quick outputs and 30 guard answers matched GLP off,
+and the tool-call checks passed. `--turbo` was not checked at alpha zero.
+
+With the published Kimi-K3 vector
+[`GLP-92-L1-92-a1.0`](https://huggingface.co/msuiche/Kimi-K3-abliterated-cyber-GLP-92-L1-92-a1.0)
+at alpha 1, one run each, against the same build without GLP:
+
+| | Default, off | Default, GLP | `--turbo`, off | `--turbo`, GLP |
+|---|---:|---:|---:|---:|
+| Quality guard | 30/30 | 30/30 | 30/30 | 30/30 |
+| Tool calls, HTTP and streaming | 8/8, 8/8 | 8/8, 8/8 | 8/8, 8/8 | 8/8, 8/8 |
+| Quick, median tok/s | 38.50 | 38.82 | 46.63 | 45.54 |
+| Short prose, median tok/s | 38.67 | 37.27 | 44.56 | 43.51 |
+| RealMark lane 1, exact tasks | 15/16 | 15/16 | 15/16 | TBD |
+| RealMark lane 1, wall time, s | 455.7 | 461.4 | 419.0 | TBD |
+
+GLP costs about 2 to 4% of decode speed, mostly because DSpark drafts are accepted a little less often.
+The answers differ from GLP off, as expected.
 
 ## Offline checks
 
