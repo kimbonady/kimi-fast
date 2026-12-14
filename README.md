@@ -26,11 +26,7 @@ OpenAI API.
 - **1M tokens** of context per request (shared BF16 KV pool: 1.8M tokens in default mode, 2M with `--turbo`)
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - **Image input**: PNG and JPEG in chat messages, read by the model's own vision encoder (see "Image input" below)
-- A prefix cache that also reuses the partly filled last page of a finished turn, and cached pages with images
-- A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
-- Reproducible greedy output for a request that runs alone, under the conditions in
-  [docs/quality.md](docs/quality.md#4-reproducibility)
-- Optional [Weightless GLP](docs/glp.md) activation projection in both modes, off by default
+- **Optional ablit** (abliteration without changing the weights): a [Weightless GLP](docs/glp.md) vector applied at runtime, in both modes, off by default
 
 ## 🎛️ Two modes
 
@@ -55,8 +51,8 @@ Tool-call checks: 8/8 over HTTP and 8/8 over streaming in both modes. See [measu
 - **`--turbo`.** Faster one-stream steps, more overlap at long context, follow-up prompts merged
   into one prefill pass, more router and shared weights replicated for prefill when memory allows,
   and less scratch memory in the FP16 KDA prefill.
-- **Weightless GLP.** An optional activation projection for both modes. It is off by default and ships
-  without direction files. See [docs/glp.md](docs/glp.md).
+- **Ablit (Weightless GLP).** Optional abliteration at runtime, without changing the weights,
+  in both modes. It is off by default and ships without vectors. See [docs/glp.md](docs/glp.md).
 
 Against `v1.7.0` on the same cluster: cold prefill 984 → 1028 tok/s by default and 904 → 1035 tok/s
 with `--turbo`, and 16 requests at once 97 → 104 tok/s by default. One-stream speed is about the same,
