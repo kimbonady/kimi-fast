@@ -20,6 +20,13 @@ static_assert((KIMI_PREFILL_KDA_SMEM_OPT) == 0 || (KIMI_PREFILL_KDA_SMEM_OPT) ==
 #ifndef KIMI_AST_KDA_REUSE
 #define KIMI_AST_KDA_REUSE 0
 #endif
+#ifndef KIMI_KDA18
+#define KIMI_KDA18 0
+#endif
+static_assert(KIMI_KDA18 == 0 || KIMI_KDA18 == 1, "KIMI_KDA18 must be 0 or 1");
+#if KIMI_KDA18 && (!KIMI_AST_KDA_REUSE || !KIMI_TURBO_KDA_FP16)
+#error "KIMI_KDA18 requires KIMI_AST_KDA_REUSE and KIMI_TURBO_KDA_FP16"
+#endif
 #if KIMI_AST_KDA_REUSE
 #if !KIMI_PREFILL_KDA_SMEM_OPT || !KIMI_PREFILL_KDA_L2
 #error "KIMI_AST_KDA_REUSE requires the optimized intra and the L2 schedule"
@@ -1771,6 +1778,10 @@ static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
 
 }  // namespace
 
+bool kda_wy_v7_turbo_reuse() {
+    return KIMI_KDA18 != 0;
+}
+
 uint32_t kda_wy_v7_turbo_fp16_variant() {
     return (KIMI_TURBO_KDA_FP16 != 0) ? 1u : 0u;
 }
@@ -1924,9 +1935,9 @@ bool launch_kda_wy_prefill_v7(
     const uint32_t stop = range.end ? range.end : M;
     if (!kda_wy_range_valid(range, M, use_inter48, ckpts)) return false;
 #if KIMI_AST_KDA_REUSE
-    // Keep explicit reference requests (384), recurrence-only and turbo on their original paths.
+    // Explicit reference requests (384) and recurrence-only retain their original paths.
     // Slabs only split full 64-row chunks between checkpoints. Each inter48 carry is FP32.
-    const bool ast_reuse = use_inter48 && turbo_fp16 == 0u && range.slab == 192u;
+    const bool ast_reuse = use_inter48 && (turbo_fp16 == 0u || KIMI_KDA18) && range.slab == 192u;
     if (ast_reuse) {
         sc.k_dec = sc.k_prep;
         sc.q_dec = sc.q_prep;
@@ -1934,7 +1945,8 @@ bool launch_kda_wy_prefill_v7(
         sc.w_buf = sc.g_log;
         sc.y_tmp = storage.y_tmp;  // q_prep now lives through all three value slices
     }
-    const uint32_t slab = ast_reuse ? KIMI_AST_KDA_ROWS : (use_inter48 ? range.slab : KDA_WY_MAX_SUB);
+    const uint32_t slab = (ast_reuse && !turbo_fp16) ? KIMI_AST_KDA_ROWS
+                                                     : (use_inter48 ? range.slab : KDA_WY_MAX_SUB);
 #else
     const uint32_t slab = use_inter48 ? range.slab : KDA_WY_MAX_SUB;
 #endif
@@ -1966,6 +1978,12 @@ bool launch_kda_wy_prefill_v7(
 
 #if KIMI_TURBO_KDA_FP16
         if (turbo_fp16 != 0u) {
+#if KIMI_KDA18
+            if (ast_reuse) {
+                kda18_intra_fp16_reuse_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                    sc.rate_prep, sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+            } else
+#endif
             kda_wy_intra_fp16_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
                 sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
                 sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);

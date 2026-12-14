@@ -147,6 +147,7 @@ static_assert(KIMI_P18_SHARED == 0 || KIMI_P18_SHARED == 1);
 #if KIMI_P18_SHARED && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE || KIMI_PREFILL_DOWN_OWNER_ROWS)
 #error "Turbo partial shared K2 requires the page-rounded prefix layout without owner-Down"
 #endif
+constexpr uint32_t kStartupKda18 = 1u << 21u;  // Turbo FP16 reuse, digest copy only
 constexpr uint32_t kStartupSharedPrefix = 1u << 20u;  // digest copy of pf_v7_chunk_m only
 // sam_ready has no free bits. Use only the digest copy of the chunk size
 // (256..4096) for the two FC1 flags. The engine's chunk size is untouched.

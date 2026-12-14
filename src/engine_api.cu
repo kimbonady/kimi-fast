@@ -2346,6 +2346,10 @@ struct EngineInit {
             if (eng->turbo && eng->use_prefill_v7) {
                 const auto fp8 = eng->turbo_prefill_fp8() ? kimi_v7::moe_prefill_v7_fp8_schedule() : 0u;
                 kimi::startup_prefill_trials(local_d, fp8, KIMI_P18_ROUTER != 0);
+                if (eng->opt_kda_inter48 && kimi_v7::kda_wy_v7_turbo_reuse()) {
+                    local_d.pf_v7_chunk_m |= kimi::kStartupKda18;
+                    std::fprintf(stderr, "[kda18 r%u] Turbo FP16 reuse slab=192 enabled\n", cfg->rank);
+                }
 #if KIMI_P18_SHARED
                 local_d.pf_v7_chunk_m |= kimi::kStartupSharedPrefix;
 #endif

@@ -1717,6 +1717,22 @@ static void test_prefill_trials() {
     }
 }
 
+static void test_kda18_digest() {
+    auto base = turbo_build_digest(false);
+    // FJ votes including both bits of T18, TM18, TL18 and P18.
+    base.pf_v7_chunk_m = 4096u | (3u << 29u) | (1u << 24u) | (1u << 27u) | kimi::kStartupSharedPrefix;
+    for (unsigned mode = 0; mode < 10; ++mode) for (bool router : {false,true}) {
+        auto stock = base;
+        kimi::startup_prefill_trials(stock, mode, router);
+        auto trial = stock;
+        trial.pf_v7_chunk_m |= kimi::kStartupKda18;
+        CHECK(!kimi::startup_records_match(trial, stock), "KDA18 absent from boot vote");
+        CHECK(!same_fingerprint_input(trial, stock), "KDA18 reused stock cache");
+        CHECK((trial.pf_v7_chunk_m & ~kimi::kStartupKda18) == stock.pf_v7_chunk_m,
+              "KDA18 altered another trial or geometry");
+    }
+}
+
 static void test_p18_shared_digest() {
     auto base = turbo_build_digest(false);
     base.pf_v7_chunk_m = 4096;
@@ -1871,6 +1887,7 @@ int main() {
     test_dspark_prior();
     test_prefill_trials();
     test_p18_shared_digest();
+    test_kda18_digest();
     test_glp_startup_modes();
     test_glint_digest();
     test_combined_trials();
