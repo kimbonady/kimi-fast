@@ -1,11 +1,7 @@
 # kimi-fast ⚡
 
-> **Offline 1.8 integration branch.** See the [experiment matrix](docs/integration-1.8.md)
-> and [optional Weightless GLP](docs/glp.md). Both GLP and the batch experiments default
-> to off. The published figures below predate these experiments.
-
 **Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks.
-One stream reaches 38.2 tok/s in default mode and 46.3 tok/s with `--turbo`
+One stream reaches TBD(default quick median) tok/s in default mode and TBD(turbo quick median) tok/s with `--turbo`
 on the 30-prompt quick benchmark.**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
@@ -17,15 +13,15 @@ firecrab-io; the original drafter works too.
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
-**Current version · v1.7.0** ·
+**Current version · v1.8.0** ·
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [RealMark](docs/realmark.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
 ## ✨ What you get
 
-- **38.23 tok/s** median over 30 short requests with reasoning enabled, **0.47 s** to the first token
-- **38.52 tok/s** median for short prose and **38.05 tok/s** for 18 longer prose requests
-- **1022.8 tok/s** prompt processing for a cold, roughly 36,000-token input on the measured configuration
+- **TBD(default quick median) tok/s** median over 30 short requests with reasoning enabled, **TBD(default quick TTFT) s** to the first token
+- **TBD(default C=16 load) tok/s** in total with 16 requests at once
+- **TBD(default cold prefill) tok/s** prompt processing for a cold, roughly 36,000-token input on the measured configuration
 
 - **1M tokens** of context per request (`2M` shared BF16 KV pool)
 - OpenAI-compatible API with streaming, reasoning and tool calls
@@ -34,6 +30,7 @@ OpenAI API.
 - A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
 - Reproducible greedy output for a request that runs alone, under the conditions in
   [docs/quality.md](docs/quality.md#4-reproducibility)
+- Optional [Weightless GLP](docs/glp.md) activation projection in both modes, off by default
 
 ## 🎛️ Two modes
 
@@ -41,15 +38,27 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens (adaptively since `v1.6.0`), uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Verification** | Full target model | Opt-in approximations can change the output |
-| **Speed, one stream** | 38.23 tok/s | 46.34 tok/s |
+| **Speed, one stream** | TBD(default quick median) tok/s | TBD(turbo quick median) tok/s |
 
 **Default** is lossless. The full model checks every draft token, and the compressed weights decode to exactly the
 same bytes. The precision the engine runs at is written down in the [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. Both modes passed the 30-question guard and the tool-call checks.
-On one RealMark lane each completed 16 tasks. Character-exact results were 15/16 in default mode
-and 15/16 in Turbo. Both runs returned `valid=false` because of task 8. These counts are
-diagnostic only. See [measurements and limitations](docs/benchmarks.md#v170-measurements).
+**`--turbo`** is opt-in and lossy. 30-question quality guard: TBD(guard result, both modes).
+Tool-call checks: TBD(tool-call result, both modes). See [measurements and limitations](docs/benchmarks.md#v180-measurements).
+
+## 🆕 New in v1.8.0
+
+- **Default mode.** One-stream verify steps of 1 to 8 rows at long context use the faster projection
+  kernels. With four or more requests at once, the verify budget goes to the most likely draft rows.
+  Each rank counts only the memory it still has to allocate when it votes on router replicas.
+  An explicitly smaller KV pool is now honoured.
+- **`--turbo`.** Faster one-stream steps, more overlap at long context, follow-up prompts merged
+  into one prefill pass, more router and shared weights replicated for prefill when memory allows,
+  and less scratch memory in the FP16 KDA prefill.
+- **Weightless GLP.** An optional activation projection for both modes. It is off by default and ships
+  without direction files. See [docs/glp.md](docs/glp.md).
+
+See the [changelog](CHANGELOG.md#v180-2026-12-14) for details.
 
 ## 📊 Numbers
 
@@ -59,15 +68,20 @@ The longer prose test allows up to 4,096 tokens per request.
 
 | One stream | Default | `--turbo` |
 |---|---:|---:|
-| 30 short requests, median tok/s | 38.23 | 46.34 |
-| First token, median ms | 467.4 | 498.6 |
-| Short prose, median tok/s | 38.52 | 44.11 |
-| Longer prose, median tok/s | 38.05 | Unmeasured |
+| 30 short requests, median tok/s | TBD(default quick median) | TBD(turbo quick median) |
+| First token, median ms | TBD(default quick TTFT) | TBD(turbo quick TTFT) |
+| Short prose, median tok/s | TBD(default prose median) | TBD(turbo prose median) |
+| Longer prose, median tok/s | TBD(default long prose median) | TBD(turbo long prose median) |
 
-A cold prompt of roughly 36,000 tokens took 35.22 s to the first token in default mode.
-With the prefix in RAM that took 0.53 s. The amount of free memory at startup affects how
-many router layers can be replicated and can change these times.
-See [benchmarks](docs/benchmarks.md#v170-measurements) for the method and earlier results.
+| Many streams, total tok/s | Default | `--turbo` |
+|---|---:|---:|
+| 4 requests at once | TBD(default C=4 load) | TBD(turbo C=4 load) |
+| 16 requests at once | TBD(default C=16 load) | TBD(turbo C=16 load) |
+
+A cold prompt of roughly 36,000 tokens took TBD(default cold TTFT) s to the first token in default mode
+and TBD(turbo cold TTFT) s with `--turbo`. With the prefix in RAM that took TBD(default cached TTFT) s.
+The amount of free memory at startup affects how many router layers can be replicated and can change these times.
+See [benchmarks](docs/benchmarks.md#v180-measurements) for the method and earlier results.
 
 ## 🚀 Quick start
 
@@ -170,6 +184,7 @@ base64 -w0 image.png | jq -Rs '{messages:[{role:"user",content:[{type:"image_url
 | [docs/architecture.md](docs/architecture.md) | How the engine is put together |
 | [docs/quality.md](docs/quality.md) | What precision the engine runs at and how exactness is verified |
 | [docs/internals.md](docs/internals.md) | What the default mode and `--turbo` do under the hood |
+| [docs/glp.md](docs/glp.md) | Optional Weightless GLP activation projection |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## 🙏 Credits and license
@@ -180,5 +195,6 @@ their upstream licenses.
 This engine stands on other people's work: **Kimi-K3.1-Pro** by Moonshot AI, the **`exlr8-k1p5`** checkpoint by
 Kindling AI & Tessera, the **DSpark** drafter by Inferact & Red Hat AI Speculators, and its **`exlr8-k1p5`-tuned
 version** by firecrab-io (`@nakotobuse` on X). Several kernels of the default mode and of `--turbo`, the image encoder kernels and the compact MLA mirror were
-written by **Neon**. The full list
+written by **Neon**. The optional GLP support reads the steering-vector format of
+[Weightless](https://github.com/msuiche/weightless) by Matt Suiche. The full list
 is in [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE).

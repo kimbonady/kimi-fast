@@ -6,12 +6,90 @@ release.
 | | |
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
-| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.7.0`, `v1.6.0`, `v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
+| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.8.0`, `v1.7.0`, `v1.6.0`, `v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
 | **Versions** | **`kimi-fast v1.6.0`**, measured on the release build **`23f770d`**, with the release candidate **`b3254c3`** and **`af23458`** where noted (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` on all 6 nodes, sha256 checked before every boot; image input with `vision.kimi` on rank 0). **`v1.5.2`** was measured on its final release code and **`v1.5.1`** on commit **`9527655`** (same procedure) |
 | **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
+
+## v1.8.0 measurements
+
+Measured on TBD(dates) on six DGX Sparks with the k1p5 DSpark drafter.
+The measured code has Git tree TBD(tree id) before the release documentation.
+All ranks ran the same library and server, built with a plain `make`.
+We used the in-memory prefix cache. The control is `v1.7.0` on the same cluster: TBD(control boots and order).
+
+### Build
+
+The release library is built from the same code and flags as the qualification build,
+`make KIMI_180_TRIAL=1` at commit `eb8c94a`. Both were built with nvcc 13.0.88 and g++ 13.3
+for `sm_121a` in the same ARM64 container. The two libraries have byte-identical CPU code and data
+(all 31 ELF sections except the build ID and the device code container). The 38 embedded GPU images
+have byte-identical code in all 2,124 kernel sections and identical SASS. They differ only in source
+file timestamps in the debug line tables. Neither build log has a compiler warning or a register spill.
+
+### Single stream
+
+`speedbench` 0.3.0 quick, temperature zero, low reasoning effort, 160 tokens,
+30 measured requests and two repeat checks.
+
+| Build | Median tok/s | Geometric mean tok/s | Median first token, ms |
+|---|---:|---:|---:|
+| `v1.7.0` default | TBD | TBD | TBD |
+| `v1.8.0` default | TBD | TBD | TBD |
+| `v1.7.0 --turbo` | TBD | TBD | TBD |
+| `v1.8.0 --turbo` | TBD | TBD | TBD |
+
+| Category | `v1.7.0` default | `v1.8.0` default | `v1.7.0 --turbo` | `v1.8.0 --turbo` |
+|---|---:|---:|---:|---:|
+| prose | TBD | TBD | TBD | TBD |
+| code | TBD | TBD | TBD | TBD |
+| agentic | TBD | TBD | TBD | TBD |
+| structured | TBD | TBD | TBD | TBD |
+| multilingual | TBD | TBD | TBD | TBD |
+| longctx | TBD | TBD | TBD | TBD |
+
+Longer prose, up to 4,096 tokens for each of 18 requests: TBD(default and Turbo median decode tok/s, outputs matched).
+
+### Several requests at once
+
+One 60-second `speedbench load` window at each concurrency, up to 256 output tokens per request.
+
+| Concurrent requests | `v1.7.0` default tok/s | `v1.8.0` default tok/s | `v1.7.0 --turbo` tok/s | `v1.8.0 --turbo` tok/s |
+|---|---:|---:|---:|---:|
+| 2 | TBD | TBD | TBD | TBD |
+| 4 | TBD | TBD | TBD | TBD |
+| 8 | TBD | TBD | TBD | TBD |
+| 16 | TBD | TBD | TBD | TBD |
+
+Median first token at each level: TBD. Failures: TBD.
+
+### Cold and cached prefill
+
+`speedbench longctx` with about 36,000-token prompts, two cold requests and one cached repeat of each.
+
+| Start | Router layers | Prefill tok/s | Cold TTFT, s | Cached TTFT, s | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| `v1.7.0` default | TBD | TBD | TBD | TBD | TBD |
+| `v1.8.0` default | TBD | TBD | TBD | TBD | TBD |
+| `v1.7.0 --turbo` | TBD | TBD | TBD | TBD | TBD |
+| `v1.8.0 --turbo` | TBD | TBD | TBD | TBD | TBD |
+
+Turbo follow-up turns after a cached prefix (merged prefill): TBD(TTFT and merge counts).
+
+### Verification
+
+| Check | Default | `--turbo` |
+|---|---:|---:|
+| Quality guard | TBD | TBD |
+| Quick outputs equal to `v1.7.0` | TBD | TBD |
+| Tool names and arguments, HTTP | TBD | TBD |
+| Tool names and arguments, streaming | TBD | TBD |
+| Needles at about 32K and 127K tokens | TBD | TBD |
+| RealMark lane 1, tasks completed / character-exact | TBD | TBD |
+| RealMark reported `valid` | TBD | TBD |
+| GLP alpha zero against GLP off | TBD | TBD |
 
 ## v1.7.0 measurements
 
