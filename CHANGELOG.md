@@ -73,11 +73,13 @@ Default mode:
   Two or three requests keep the v1.7.0 behaviour. Against v1.7.0, the total rate went from
   64.11 to 69.08 tok/s at C=4 and from 97.45 to 104.02 tok/s at C=16, with the same outputs.
 - **Router replicas.** When the ranks vote on how many router layers to replicate, each rank now counts
-  only the KDA memory it still has to allocate. More layers can fit on the same memory.
+  only the KDA and batch memory it still has to allocate. More layers can fit on the same memory.
   The startup log reports the count. The release starts replicated all 92 layers in both modes
   (v1.7.0 on the same cluster: 21 of 92 by default, none with `--turbo`).
-- **KV pool.** An explicitly smaller sharded KV pool, from `--kv-cache-tokens` or
-  `KIMI_FAST_KV_POOL_TOKENS`, is now honoured. Automatic sizing is unchanged. See
+- **KV pool.** `scripts/cluster_6x.sh` now starts default mode with a 1,835,008-token pool
+  (`--turbo` keeps 2,097,152). With the full pool only 33 of 92 router layers fit and cold prefill
+  stays near 986 tok/s. The request limit is still 1M tokens. An explicitly smaller pool, from
+  `--kv-cache-tokens` or `KIMI_FAST_KV_POOL_TOKENS`, is now honoured. See
   [running.md](docs/running.md#what-the-size-flags-mean).
 
 `--turbo`:

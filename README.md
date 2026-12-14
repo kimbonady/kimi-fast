@@ -23,7 +23,7 @@ OpenAI API.
 - **104.02 tok/s** in total with 16 requests at once
 - **1027.9 tok/s** prompt processing for a cold, roughly 36,000-token input on the measured configuration
 
-- **1M tokens** of context per request (`2M` shared BF16 KV pool)
+- **1M tokens** of context per request (shared BF16 KV pool: 1.8M tokens in default mode, 2M with `--turbo`)
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - **Image input**: PNG and JPEG in chat messages, read by the model's own vision encoder (see "Image input" below)
 - A prefix cache that also reuses the partly filled last page of a finished turn, and cached pages with images
@@ -58,6 +58,10 @@ Tool-call checks: 8/8 over HTTP and 8/8 over streaming in both modes. See [measu
 - **Weightless GLP.** An optional activation projection for both modes. It is off by default and ships
   without direction files. See [docs/glp.md](docs/glp.md).
 
+Against `v1.7.0` on the same cluster: cold prefill 984 → 1028 tok/s by default and 904 → 1035 tok/s
+with `--turbo`, and 16 requests at once 97 → 104 tok/s by default. One-stream speed is about the same,
+and the outputs matched `v1.7.0` in both modes.
+
 See the [changelog](CHANGELOG.md#v180-2026-12-14) for details.
 
 ## 📊 Numbers
@@ -82,7 +86,6 @@ In the many-stream test all requests start together and the table shows their to
 
 A cold prompt of roughly 36,000 tokens took 35.05 s to the first token in default mode
 and 34.79 s with `--turbo`. With the prefix in RAM that took 0.52 s.
-The amount of free memory at startup affects how many router layers can be replicated and can change these times.
 See [benchmarks](docs/benchmarks.md#v180-measurements) for the method and earlier results.
 
 ## 🚀 Quick start

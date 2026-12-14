@@ -24,12 +24,9 @@ Each value is one run.
 
 ### Build
 
-The release library is built from the same code and flags as the qualification build,
-`make KIMI_180_TRIAL=1` at commit `eb8c94a`. Both were built with nvcc 13.0.88 and g++ 13.3
-for `sm_121a` in the same ARM64 container. The two libraries have byte-identical CPU code and data
-(all 31 ELF sections except the build ID and the device code container). The 38 embedded GPU images
-have byte-identical code in all 2,124 kernel sections and identical SASS. They differ only in source
-file timestamps in the debug line tables. Neither build log has a compiler warning or a register spill.
+The release library was built with a plain `make` at commit `c627cf9`, with nvcc 13.0.88 and g++ 13.3
+for `sm_121a` in an ARM64 container. The build log has no compiler warning or register spill.
+The next commit only changes the launcher's default KV pool.
 
 ### Single stream
 
