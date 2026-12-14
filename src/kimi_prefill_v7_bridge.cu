@@ -5448,12 +5448,16 @@ struct PrefillChunk {
         constexpr size_t state_bytes = KIMI_HEADS_TP6 * KIMI_HEAD_DIM * KIMI_HEAD_DIM * sizeof(float);
         auto& ref = ws.kda_check;
         if (range.begin == 0) {
+            kimi_v7::KdaWyRange control{0, 0, kimi_v7::KDA_WY_MAX_SUB};
+#if KIMI_KDA18
+            if (args.kda_turbo_fp16 && kda_inter48_ovr && !args.kda_wy_reference)
+                control = {0, 0, 192u, true};
+#endif
             ref.ck.n = ck.n;
             for (uint32_t i = 0; i < ck.n; ++i) ref.ck.rows[i] = ck.rows[i];
             if (cudaMemcpyAsync(ref.state, state, state_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
                 cudaMemcpyAsync(ref.hist, ch, 3 * hist * 2, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                !launch(ref.state, ref.hist, ref.out, ref.fp8, ref.scales, ref.ck,
-                        {0, 0, kimi_v7::KDA_WY_MAX_SUB})) return false;
+                !launch(ref.state, ref.hist, ref.out, ref.fp8, ref.scales, ref.ck, control)) return false;
         }
 #endif
         if (args.kda_wy_reference) range.slab = kimi_v7::KDA_WY_MAX_SUB;

@@ -1936,7 +1936,11 @@ bool launch_kda_wy_prefill_v7(
 #if KIMI_AST_KDA_REUSE
     // Explicit reference requests (384) and recurrence-only retain their original paths.
     // Slabs only split full 64-row chunks between checkpoints. Each inter48 carry is FP32.
-    const bool ast_reuse = use_inter48 && (turbo_fp16 == 0u || KIMI_KDA18) && range.slab == 192u;
+    const bool ast_reuse = use_inter48 && (turbo_fp16 == 0u || KIMI_KDA18) && range.slab == 192u
+#if KIMI_PREFILL_KDA_L2_CHECK && KIMI_KDA18
+        && !range.md_turbo_control
+#endif
+        ;
     if (ast_reuse) {
         sc.k_dec = sc.k_prep;
         sc.q_dec = sc.q_prep;
