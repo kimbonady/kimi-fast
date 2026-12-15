@@ -307,8 +307,8 @@ make -j"$(nproc)"
 (cd front && cargo build --release --locked)
 ```
 
-To build the `v1.7.0` profile instead, run `make clean` and then `make KIMI_PROFILE=170`.
-`KIMI_180_TRIAL=1`, which selected the 1.8 profile before the release, is still accepted and changes nothing.
+The `v1.7.0` profile (`make KIMI_PROFILE=170`) and the `KIMI_180_TRIAL` alias are gone.
+Build the `v1.7.0` tag to reproduce that release.
 
 Use the same library and front on all six ranks. For a build experiment, clean first and include
 `$(KIMI_180_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only

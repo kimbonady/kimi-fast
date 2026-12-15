@@ -572,9 +572,7 @@ The top-level Makefile combines two sets of build settings in `v1.8.0`.
   It holds the 24 flags of the `v1.7.0` profile, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
   The `v1.7.0` flags select the projection and KDA kernels, the routed expert layout, the draft proposal and
   verification schedules, the RAM cache page bindings and the router memory plan.
-  `make KIMI_PROFILE=170` passes `KIMI_170_DEFAULTS` only.
-  Use [a clean build](running.md#release-build-settings) to switch profiles.
-  `KIMI_PREFILL_V7=0` omits both profiles. Passing `EXTRA_CXXFLAGS=` also omits them.
+  `KIMI_PREFILL_V7=0` omits the profile. Passing `EXTRA_CXXFLAGS=` also omits it.
   Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
 
 The 14 flags added in `v1.8.0`. Each switch is off in its own header, so `-D<NAME>=0` after the

@@ -382,13 +382,16 @@ P151_HEUR_FLAGS := -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24 -DKIMI_B
                    -DKIMI_BATCH_DRAFT_TRIM=1 -DKIMI_HORIZON_CONF_FLOOR=1 -DKIMI_DSPARK_CTX_WITH_TIP=1 \
                    -DKIMI_LONE_DECODER_FAST_PATH=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
-# Release profiles. Pass the complete set to every sub-build through SUB_EXTRA.
+# Release profile. Pass the complete set to every sub-build through SUB_EXTRA.
 # A plain top-level make selects the v1.8.0 profile, KIMI_180_DEFAULTS.
-# make KIMI_PROFILE=170 selects the v1.7.0 profile, KIMI_170_DEFAULTS.
 # Explicit EXTRA_CXXFLAGS still select an independent experiment and replace
-# the whole profile, including a build with no extra flags. To keep a profile
+# the whole profile, including a build with no extra flags. To keep the profile
 # with an additional flag, use make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DNAME=1'.
-# KIMI_PREFILL_V7=0 omits both profiles.
+# KIMI_PREFILL_V7=0 omits the profile.
+# The v1.7.0 profile (KIMI_PROFILE=170) and the KIMI_180_TRIAL alias are gone.
+ifneq ($(filter-out 180,$(KIMI_PROFILE)),)
+$(error KIMI_PROFILE=$(KIMI_PROFILE) is no longer supported. Build the v1.7.0 tag for the v1.7.0 profile)
+endif
 KIMI_170_DEFAULTS := \
     -DKIMI_AST_QPART=2 -DKIMI_AST_CPAIR=1 -DKIMI_AST_CFOLD=1 \
     -DKIMI_AST_DOWN_DZIP=1 -DKIMI_AST_ZPACK=1 -DKIMI_AST_KDA_REUSE=1 \
@@ -398,39 +401,16 @@ KIMI_170_DEFAULTS := \
     -DKIMI_AST_ALIAS_CAP=2048 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_STAGE_HEAD=1 \
     -DKIMI_AST_FLUX=51 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
     -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
-# v1.8.0: the v1.7.0 profile plus 14 flags (docs/internals.md, "Default build switches").
+# v1.8.0: the v1.7.0 flags plus 14 flags (docs/internals.md, "Default build switches").
 KIMI_180_DEFAULTS := $(KIMI_170_DEFAULTS) \
     -DKIMI_L18_FINCH=1 -DKIMI_T18_RIDES=1 -DKIMI_TL18=1 -DKIMI_TM18=1 \
     -DKIMI_P18_ROUTER=1 -DKIMI_P18_SHARED=1 -DKIMI_P18_SHARED_CAP=92 \
     -DKIMI_P18_FP8=9 -DKIMI_MC18=1 -DKIMI_B18_POLICY=3 -DKIMI_B18_C4=1 -DKIMI_KDA18=1 \
     -DKIMI_C18_CREDIT=1 -DKIMI_C18_ARENA=1
-# Name of the same set during qualification, kept for existing scripts.
-KIMI_180_FLAGS := $(KIMI_180_DEFAULTS)
-KIMI_PROFILE ?= 180
-# KIMI_180_TRIAL=1 selected the 1.8 set before it became the default. It is
-# still accepted and changes nothing. Any other value stops the build.
-ifneq ($(filter-out 1,$(KIMI_180_TRIAL)),)
-$(error KIMI_180_TRIAL=$(KIMI_180_TRIAL) is no longer used. Use KIMI_PROFILE=170 for the v1.7.0 profile)
-endif
-ifeq ($(KIMI_180_TRIAL),1)
-ifneq ($(KIMI_PROFILE),180)
-$(error KIMI_180_TRIAL=1 conflicts with KIMI_PROFILE=$(KIMI_PROFILE))
-endif
-ifeq ($(KIMI_PREFILL_V7),0)
-$(error KIMI_180_TRIAL requires KIMI_PREFILL_V7)
-endif
-endif
-ifeq ($(KIMI_PROFILE),180)
-KIMI_PROFILE_FLAGS := $(KIMI_180_DEFAULTS)
-else ifeq ($(KIMI_PROFILE),170)
-KIMI_PROFILE_FLAGS := $(KIMI_170_DEFAULTS)
-else
-$(error KIMI_PROFILE must be 180 or 170, not $(KIMI_PROFILE))
-endif
 ifeq ($(KIMI_PREFILL_V7),0)
 EXTRA_CXXFLAGS ?=
 else
-EXTRA_CXXFLAGS ?= $(KIMI_PROFILE_FLAGS)
+EXTRA_CXXFLAGS ?= $(KIMI_180_DEFAULTS)
 endif
 # $(call kimi_switch_on,NAME) is 1 when switch NAME is on in this build, from EXTRA_CXXFLAGS and the switch's default
 # (KIMI_DEFAULT_ON_SWITCHES): kimi_switches.mk. Used only to add switch-specific test targets.
