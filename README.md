@@ -32,7 +32,7 @@ OpenAI API.
 
 | | Default | `--turbo` |
 |---|---|---|
-| **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens (adaptively since `v1.6.0`), uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
+| **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens (adaptively), uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Verification** | Full target model | Opt-in approximations can change the output |
 | **Speed, one stream** | 38.50 tok/s | 46.63 tok/s |
 
@@ -53,10 +53,6 @@ Tool-call checks: 8/8 over HTTP and 8/8 over streaming in both modes. See [measu
   and less scratch memory in the FP16 KDA prefill.
 - **Ablit (Weightless GLP).** Optional abliteration at runtime, without changing the weights,
   in both modes. It is off by default and ships without vectors. See [docs/glp.md](docs/glp.md).
-
-Against `v1.7.0` on the same cluster: cold prefill 984 → 1028 tok/s by default and 904 → 1035 tok/s
-with `--turbo`, and 16 requests at once 97 → 104 tok/s by default. One-stream speed is about the same,
-and the outputs matched `v1.7.0` in both modes.
 
 See the [changelog](CHANGELOG.md#v180-2026-12-14) for details.
 
