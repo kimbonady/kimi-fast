@@ -56,8 +56,7 @@ bool ab_run(const MoeAbCall& c, cudaStream_t stream) {
 }  // namespace
 
 MoeAbApi moe_ab_api() {
-    return MoeAbApi{KIMI_MOE_AB_STR(KIMI_MOE_AB_NS), uint32_t(KIMI_PREFILL_TILE_REUSE),
-                    uint32_t(KIMI_PREFILL_DOWN_TRANSPOSED), uint32_t(KIMI_PREFILL_DOWN_LOCAL_AGG),
+    return MoeAbApi{KIMI_MOE_AB_STR(KIMI_MOE_AB_NS), uint32_t(KIMI_PREFILL_DOWN_TRANSPOSED),
                     &ab_alloc, &ab_free, &ab_run, &ab_btab, &ab_btab_bytes};
 }
 

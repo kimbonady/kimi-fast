@@ -942,7 +942,7 @@ void test_policy_file_agreement() {
                 fp_crc(turbo), wire_crc(pf), wire_crc(tpf));
 }
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
 void test_edv_special() {
     const std::vector<uint32_t> ids{7, 42, 900};
     auto d = turbo_build_digest(false);
@@ -1647,13 +1647,7 @@ static void test_switch_bits() {
     // This build's value is the composition of the switches it was compiled with.
     const uint32_t v = SCHED_V7_DECISION_POLICY_VERSION;
     const uint32_t expect_bits =
-        ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) |
-        ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | ((KIMI_DSPARK_CTX_WITH_TIP) ? (1u << 11) : 0u) |
-        ((KIMI_LONE_DECODER_FAST_PATH) ? (1u << 12) : 0u) | ((KIMI_TREE_D2_SIBLING) ? (1u << 13) : 0u) |
-        ((KIMI_TREE_DEEP_CHAIN) ? (1u << 14) : 0u) |
-        ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? (1u << 15) : 0u) |
         ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16)) |
-        ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
         ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
     // Bit 31 is the v1.6.1 turbo control policy, set by startup_apply_control_policy, never by a build switch.
@@ -1913,7 +1907,7 @@ int main() {
     test_dsa_dispatch_record();
     test_control_policy();
     test_policy_file_agreement();
-#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
     test_edv_special();
 #endif
     test_prefill_comm_digest();

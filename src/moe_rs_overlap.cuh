@@ -7,38 +7,6 @@
 
 namespace kimi_prefill_v7 {
 
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-static __global__ void store_down_failure(float* vote, bool failed) {
-    *vote = failed ? 1.f : 0.f;
-}
-
-template<class Slots>
-uint32_t send_down_check_vote(Slots& slots, const CommV5DevMem* mem, float* vote, bool local_ok, cudaStream_t st) {
-    uint32_t slot = 0u;
-    if (!slots.collect_clean_slots(slots.sc_live_mask, 1u, &slot)) {
-        slots.fire_pf_barrier(st);
-        slots.collect_clean_slots(slots.sc_live_mask, 1u, &slot);
-    }
-    store_down_failure<<<1, 1, 0, st>>>(vote, !local_ok);
-    kimi_comm_v5_prefill_scatter_send_f32(mem, vote, 1u, 1u, slot, st);
-    return slot;
-}
-
-template<class Slots>
-void finish_down_check_vote(Slots& slots, const CommV5DevMem* mem, float* vote, uint32_t slot, cudaStream_t st) {
-    kimi_comm_v5_prefill_gather_wait_f32(mem, vote, 1u, 1u, slot, st);
-    slots.sc_live_mask = 0u;
-    slots.ga_live_mask = 1u << slot;
-    slots.pf_slot_cur = (slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
-}
-
-template<class Slots>
-void vote_down_check(Slots& slots, const CommV5DevMem* mem, float* vote, bool local_ok, cudaStream_t st) {
-    const uint32_t slot = send_down_check_vote(slots, mem, vote, local_ok, st);
-    kimi_comm_v5_prefill_owner_reduce_send_f32(mem, nullptr, 1u, 1u, slot, st);
-    finish_down_check_vote(slots, mem, vote, slot, st);
-}
-#endif
 
 #if KIMI_AST_ZPACK
 extern "C" void kimi_ast_postwht_zip_send_split(
@@ -82,12 +50,6 @@ struct MoeRsOverlapState {
     const kimi_v7::MoeV7SignMeta* postwht = nullptr;
 #if KIMI_AST_ZPACK
     const uint32_t* zip_sums = nullptr;
-#endif
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-    // Test hook (KIMI_PREFILL_SUPERCHUNK_CHECK): sees the reduced owner rows in finish() before routed normalization.
-    using ReducedFn = void (*)(void*, const float* owner_rows, uint32_t rows, cudaStream_t);
-    void*               reduced_ctx  = nullptr;
-    ReducedFn           reduced_fn   = nullptr;
 #endif
 
     void send_slice(uint32_t col0, uint32_t cols, uint32_t slot, cudaStream_t cst) const {
@@ -240,9 +202,6 @@ struct MoeRsOverlapState {
         *sc_live_mask = (1u << prev_slot) |
                        (has_prev2 ? (1u << prev2_slot) : 0u);
         *ga_live_mask = 0u;
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-        if (reduced_fn) reduced_fn(reduced_ctx, owner_rt, my_rt_rows, st);
-#endif
         if (my_rt_rows > 0u) {
             kimi::launch_routed_norm_quant(
                 owner_rt, norm, owner_fp8, owner_sc,

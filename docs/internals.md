@@ -392,9 +392,7 @@ tile.
 - One exception to row-for-row equality with narrow steps: a step runs DSA when committed + rows > 2048. A row whose
   candidates all fit the 2048-key list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA step
   and in position order in a step without DSA. Within about 64 tokens below 2048 such a row gets other bits in a
-  wide step than in narrow steps (and in narrow steps of 16 rows than of one row). `KIMI_WIDE_DECODE_ROWEXACT=1`
-  (default 0) puts those merged rows in position order in the sharded decode passes; `build/test_wide_rowexact`
-  compares the MLA layer ops of a wide step with 16-row and one-row steps, row by row.
+  wide step than in narrow steps (and in narrow steps of 16 rows than of one row).
 
 ### Who uses how many rows
 
@@ -639,7 +637,7 @@ With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens
 context it cut the step by `3.4 ms`). Both bounds of the window are part of the startup agreement, and the ranks vote
 on the memory plan before they allocate the scheduler.
 
-Chain `1` of the fused decode kernels (`KIMI_STATIC_ROW_FUSE_FB`) stays at `0`: it is slower on steps of `8` or more
+Chain `1` of the fused decode kernels is not built: it was slower on steps of `8` or more
 rows. `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX` defaulted to `0` in `v1.5.2`
 ([running.md](running.md#release-build-settings)) and default to `1` since the `v1.6.0` prefix-cache fixes.
 `kimi-serve` accepts a prefix hit that ends inside a page, which only `KIMI_PARTIAL_TIP_CACHE` produces, and resumes

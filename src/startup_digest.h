@@ -6,7 +6,7 @@
 // take identically belongs in the agreement. The wide-copy model shares sam_bypass via a compact hash.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
-// with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
+// with the retired KIMI_SHORT_SUFFIX_DECODE_PASS bit also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
 #include "../sched/sched_policy_version.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_decode_dynk.h"
@@ -20,13 +20,6 @@
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
-
-// Exchange TP query heads and merge owner-local FP32 MLA partials in narrow C=1 sharded decode.
-#ifndef KIMI_MLA_RANK_PARTIAL_LSE
-#define KIMI_MLA_RANK_PARTIAL_LSE 0
-#endif
-static_assert(KIMI_MLA_RANK_PARTIAL_LSE == 0 || KIMI_MLA_RANK_PARTIAL_LSE == 1,
-              "KIMI_MLA_RANK_PARTIAL_LSE must be 0 or 1");
 
 namespace kimi {
 
@@ -144,7 +137,7 @@ static_assert(KIMI_P18_ROUTER == 0 || KIMI_P18_ROUTER == 1);
 #define KIMI_P18_SHARED 0
 #endif
 static_assert(KIMI_P18_SHARED == 0 || KIMI_P18_SHARED == 1);
-#if KIMI_P18_SHARED && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE || KIMI_PREFILL_DOWN_OWNER_ROWS)
+#if KIMI_P18_SHARED && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
 #error "Turbo partial shared K2 requires the page-rounded prefix layout without owner-Down"
 #endif
 constexpr uint32_t kStartupKda18 = 1u << 21u;  // Turbo FP16 reuse, digest copy only
@@ -290,6 +283,7 @@ static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide |
 // in kStartupSwitchFingerprintMask changes stored KV / KDA state, so startup_digest_fingerprint_input copies it to the
 // same bit of the fingerprint copy's mla_mirror_window word; every other bit is
 // startup-only. 0 in a build with all of these switches off, which keeps the all-off NVMe fingerprint.
+// Bits 3..8, 11, 13 and 14 belonged to build switches removed after v1.8.0 (named below). They stay reserved.
 //   bit 0  KIMI_C1_SHORT_UNFUSED_CHECK    second routed collective on the same slot (wire only)
 //   bit 1  KIMI_MLA_LOCAL_MIRROR          other AUX collective sequence; rows read byte-identical (wire only)
 //   bit 2  KIMI_MLA_LOCAL_MIRROR_CHECK    the mirror's reference read (wire only)
