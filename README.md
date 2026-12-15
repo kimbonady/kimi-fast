@@ -180,12 +180,14 @@ base64 -w0 image.png | jq -Rs '{messages:[{role:"user",content:[{type:"image_url
 | file | contents |
 |---|---|
 | [docs/running.md](docs/running.md) | Building, launching, flags and repeating the benchmarks |
-| [docs/benchmarks.md](docs/benchmarks.md) | Every table, the method and comparisons between versions |
+| [docs/benchmarks.md](docs/benchmarks.md) | The `v1.8.0` tables, the method and the comparison with `v1.7.0` |
+| [docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md) | The tables of every earlier release |
 | [docs/realmark.md](docs/realmark.md) | Long-context agentic quality and multi-lane RealMark runs (default and `--turbo`) |
 | [docs/architecture.md](docs/architecture.md) | How the engine is put together |
 | [docs/quality.md](docs/quality.md) | What precision the engine runs at and how exactness is verified |
 | [docs/internals.md](docs/internals.md) | What the default mode and `--turbo` do under the hood |
 | [docs/glp.md](docs/glp.md) | Optional Weightless GLP activation projection |
+| [docs/notes/](docs/notes/) | Working notes on experiments and build switches |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## 🙏 Credits and license

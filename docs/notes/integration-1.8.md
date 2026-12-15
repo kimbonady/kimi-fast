@@ -1,10 +1,10 @@
 # 1.8 build switches and experiments
 
 A plain `make` builds the `v1.8.0` profile, `KIMI_180_DEFAULTS`. The 14 flags it adds to the
-`v1.7.0` profile are listed in [internals.md](internals.md#default-build-switches).
+`v1.7.0` profile are listed in [internals.md](../internals.md#default-build-switches).
 This page covers the other compile-time switches from the 1.8 cycle. They are experiments.
 They are off by default and are not part of the release profile.
-[Weightless GLP](glp.md) is a separate run-time option for both modes. It is off by default
+[Weightless GLP](../glp.md) is a separate run-time option for both modes. It is off by default
 and no direction file ships with the release.
 
 ## Build and verification
@@ -67,7 +67,7 @@ Compare each experiment against a control built from the same tree without it.
 Check GLP off against alpha zero separately for standard and Turbo, and use a
 synthetic nonzero vector to detect missing or duplicated hooks. Exercise both prefill
 streams, page boundaries, cache restarts, vision, C=1, mixed prefill and C=2–16.
-Run the [GLP checklist](glp.md#runtime-and-checks-before-use) before evaluating
+Run the [GLP checklist](../glp.md#runtime-and-checks-before-use) before evaluating
 a model-specific vector. Test B18 changes one at a time before combining them.
 
 ## GLINT, an opt-in short C1 experiment

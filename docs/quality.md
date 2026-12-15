@@ -87,7 +87,7 @@ Measured directly on the 6× DGX Spark cluster (separate from the `results/` `sp
 In `v1.7.0` a different draft tree can lead to the same committed tokens. Default mode still requires
 the full target model to verify each proposed token. The short-context policy uses measured costs for
 each verification width. It can change the number of steps and the placement of an accepted token in
-the tree. See the [paired checks](benchmarks.md#v170-measurements) for output and internal state coverage.
+the tree. See the [paired checks](notes/benchmarks-history.md#v170-measurements) for output and internal state coverage.
 
 A reused RAM prefix now keeps each KDA state paired with the physical KV pages of the same evaluation.
 Previously a matching token prefix could point to a different copy after eviction. This fix can change
@@ -124,7 +124,7 @@ whether a copy is verified as one wide step depends only on those tokens
   output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. So outputs
   are reproducible for a build, not across builds whose drafting or kernels differ. With the same drafter, `v1.5.1`
   matched `v1.5.0` on `30/30` quick prompts. `v1.5.2` changed the wide verify kernels and matched `v1.5.1` on `27/30`
-  ([release results](benchmarks.md#v152-results)). `v1.6.0` default outputs were not compared with `v1.5.2` token by
+  ([release results](notes/benchmarks-history.md#v152-results)). `v1.6.0` default outputs were not compared with `v1.5.2` token by
   token; its own same-boot repeat matched on `30/30`.
 - **Pool pressure.** When the KV pool cannot reserve a full step, the `C=1` verify cap is lowered for that step.
 - **Sampling.** With `temperature > 0`, a request without `seed` draws a fresh seed, so repeated requests sample
@@ -141,7 +141,7 @@ attention on tensor cores and prefill KDA in FP16 ([internals.md](internals.md#-
 Row `0` of every verify step keeps full routing, but the accepted draft tokens and the bonus token come from
 approximate rows, so `--turbo` output can differ from the default mode.
 
-The [`v1.7.0` comparison](benchmarks.md#v170-measurements) separates finished tasks from character-exact
+The [`v1.7.0` comparison](notes/benchmarks-history.md#v170-measurements) separates finished tasks from character-exact
 results and reports the validity flag returned by RealMark. A finished task can have a character error.
 For the tool-call reproducer we check both the letter O and digit 0 with reasoning disabled.
 
@@ -161,7 +161,7 @@ the switch, such as the first token of the answer. In `v1.6.0` development, a bu
 each draft row's experts gave an empty answer after the end-of-thinking token on one of the `30` quality questions
 (`29/30`). `KIMI_TURBO_EDV_SPECIAL_GUARD` (default on) therefore keeps the full top-16 experts and their gates for
 those rows, under both EDV and expert pruning. With the guard every tested setting passed `30/30`
-([benchmarks.md](benchmarks.md#v160-results)). The guard does not prove that a pruned row can never change an
+([benchmarks.md](notes/benchmarks-history.md#v160-results)). The guard does not prove that a pruned row can never change an
 answer elsewhere. It covers the one failure we observed, whose exact cause (which row, which logits) was not traced.
 
 **What went wrong in `v1.6.0 --turbo`, and the tool-call gate.** The guard itself caused a regression in `v1.6.0`.

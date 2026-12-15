@@ -3,7 +3,7 @@
 **These cards are the `v1.4.0` measurement. The full RealMark suite was not re-run for `v1.5.0`, `v1.5.1`, `v1.5.2`
 or `v1.6.0`.** The single-lane RealMark runs of the later releases (`v1.6.0`: `979.1` points default, `991.5` points at
 `42.1 tok/s` in `461.3 s` with `--turbo` on `23f770d`; `v1.5.2`: `948.2` and `972.9`) are in
-[benchmarks.md](benchmarks.md#v160-results) and the [changelog](../CHANGELOG.md).
+[benchmarks.md](notes/benchmarks-history.md#v160-results) and the [changelog](../CHANGELOG.md).
 
 Long-context agentic quality and multi-lane throughput measured with
 [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`) on the unified

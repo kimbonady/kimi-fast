@@ -359,7 +359,7 @@ IDs at startup, so `--turbo` needs those IDs at init (`kimi_fast_init_edv_specia
 RealMark lane 1 in `--turbo`, guard on: off `972.9` points (`472.2 s`); fixed `80 / 75 / 70 / 60%`
 `971.4 / 979.6 / 981.7 / 982.0`; adaptive `993.5` (`460.2 s`), `992.1` (`460.9 s`) on the release candidate and
 `985.3` (`464.9 s`) on `af23458`. Quality
-check `30/30` at every setting. Full table: [benchmarks.md](benchmarks.md#v160-results).
+check `30/30` at every setting. Full table: [benchmarks.md](notes/benchmarks-history.md#v160-results).
 
 ---
 
@@ -380,7 +380,7 @@ tile.
   with decode and prefill rows, which used to fall back to the prefill kernels.
 - `KIMI_WIDE_DECODE_FAST` was off in `v1.5.1` because the steady-state probe showed fewer tokens per step at 2
   streams. That drop came from one prompt of the probe's old two-prompt set; in `v1.5.2`, `speedbench load` gained
-  `+1.6%` to `+11.3%` total tok/s at 1 to 16 streams ([benchmarks.md](benchmarks.md#v152-results)).
+  `+1.6%` to `+11.3%` total tok/s at 1 to 16 streams ([benchmarks.md](notes/benchmarks-history.md#v152-results)).
 - The shared expert MLP applies each weight tile to every 8-row group.
 - The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
 - The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
@@ -589,12 +589,12 @@ profile turns it off again. All six ranks must agree on them at startup.
 | `KIMI_T18_RIDES=1` | `--turbo` | Short one-stream steps use a W6 expert Down with programmatic dependent launch and a BF16 router grid |
 | `KIMI_TL18=1` | `--turbo` | One-stream long-context steps overlap the MLA projections with DSA scoring and the remote KV gather |
 | `KIMI_TM18=1` | `--turbo` | A follow-up of 257 to 1,536 tokens after a cached prefix of at least 2,048 tokens runs as one merged prefill pass when its checks pass. Otherwise it falls back to the earlier plan |
-| `KIMI_P18_ROUTER=1`, `KIMI_P18_SHARED=1`, `KIMI_P18_SHARED_CAP=92` | `--turbo` | Prefill replicates the router prefix and shared expert weights, with a page-bounded shared prefix when memory is short ([details](p18_shared.md)) |
+| `KIMI_P18_ROUTER=1`, `KIMI_P18_SHARED=1`, `KIMI_P18_SHARED_CAP=92` | `--turbo` | Prefill replicates the router prefix and shared expert weights, with a page-bounded shared prefix when memory is short ([details](notes/p18_shared.md)) |
 | `KIMI_MC18=1` | `--turbo` | Full prefill replicas can also use the cacheable GB10 reserve and budgeted host memory |
-| `KIMI_P18_FP8=9` | `--turbo` | The FP8 expert prefill converts compressed weights to E4M3 directly and fuses the activation preparation ([details](p18.md)) |
+| `KIMI_P18_FP8=9` | `--turbo` | The FP8 expert prefill converts compressed weights to E4M3 directly and fuses the activation preparation ([details](notes/p18.md)) |
 | `KIMI_KDA18=1` | `--turbo` | The FP16 KDA prefill reuses chunk-local scratch memory |
 
-Other switches from the 1.8 cycle stay off and are described in [1.8 build switches and experiments](integration-1.8.md).
+Other switches from the 1.8 cycle stay off and are described in [1.8 build switches and experiments](notes/integration-1.8.md).
 
 The [switch reference](v151-switches.md) covers the earlier startup and cache settings.
 
