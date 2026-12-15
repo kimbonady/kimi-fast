@@ -3,7 +3,7 @@
 #include "../src/vision_memory.h"
 #if KIMI_VISION
 #include "../src/vision_patch_plan.h"
-#include "../comm_v5/vision_upload.h"
+#include "../comm/vision_upload.h"
 #include <atomic>
 #include <thread>
 #include <cstring>

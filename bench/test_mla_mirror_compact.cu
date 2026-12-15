@@ -4,7 +4,7 @@
 // GPU fill/append/read kernels across 24 MLA layers x 32,768 tokens x 576 BF16, and verifies 0 differing bits.
 #include "../src/mla_local_mirror.h"
 #include "../src/remote_kv_cache.h"
-#include "../sched_v7/sched_page.h"
+#include "../sched/sched_page.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

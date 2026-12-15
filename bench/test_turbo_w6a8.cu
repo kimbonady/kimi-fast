@@ -125,7 +125,7 @@ bool launched(bool ok, const char* what, const std::string& detail = "") {
 
 // ---------------------------------------------------------------------------------------------
 // pack_v6 rank file: manifest parse + pread of single tensors (no VMM load of the 99 GB pack).
-// Mirrors of the pack_v6/kimi_pack_v6.h PODs (that header's KIMI_* constants clash with kimi_fast.h macros).
+// Mirrors of the pack/kimi_pack_v6.h PODs (that header's KIMI_* constants clash with kimi_fast.h macros).
 // ---------------------------------------------------------------------------------------------
 namespace kimi_v6 {
 constexpr uint64_t PACK_V6_MAGIC = 0x36564B50494D494Bull;  // "KIMIPKV6"

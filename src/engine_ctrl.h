@@ -2,7 +2,7 @@
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_vision_switch.h"
 #include "mla_local_mirror.h"
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm/kimi_comm_v5.h"
 #include <cstdint>
 
 namespace kimi::ctrl {

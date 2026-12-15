@@ -30,16 +30,16 @@
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
-#include "../ctx_v6/kimi_ctx_v6.h"
-#include "../comm_v5/prefill_comm_opt.h"
-#include "../comm_v5/router_rows.h"
-#include "../kernels_v5/moe_prefill_full.cuh"
-#include "../prefill_v7/dense_mxfp8_v7.cuh"
-#include "../prefill_v7/kda_wy_v7.cuh"
-#include "../prefill_v7/dsa_tc_prefill_v7.cuh"
-#include "../prefill_v7/flash_mla_unabsorbed_v7.cuh"
-#include "../prefill_v7/shared_k2_prefill_v7.cuh"
-#include "../prefill_v7/moe_prefill_v7.cuh"
+#include "../ctx/kimi_ctx_v6.h"
+#include "../comm/prefill_comm_opt.h"
+#include "../comm/router_rows.h"
+#include "../kernels/moe_prefill_full.cuh"
+#include "../prefill/dense_mxfp8_v7.cuh"
+#include "../prefill/kda_wy_v7.cuh"
+#include "../prefill/dsa_tc_prefill_v7.cuh"
+#include "../prefill/flash_mla_unabsorbed_v7.cuh"
+#include "../prefill/shared_k2_prefill_v7.cuh"
+#include "../prefill/moe_prefill_v7.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -592,7 +592,7 @@ struct PrefillV7RunArgs {
     // --turbo only: single-pass FP16 KDA WY prefill (KIMI_TURBO_KDA_FP16). 0 = exact split-FP16.
     uint32_t                     kda_turbo_fp16        = 0u;
 
-    // Interior KDA checkpoints of this chunk (one-pass C=1 prefill plan, sched_v7/prefill_plan.h). After
+    // Interior KDA checkpoints of this chunk (one-pass C=1 prefill plan, sched/prefill_plan.h). After
     // kda_ckpt_rows[i] rows every KDA layer j copies its recurrent state to kda_ckpt_state[i] + j * kKdaCkptStateFloats
     // and its conv history to kda_ckpt_conv[i] + j * kKdaCkptConvElems (one scheduler KDA slot per checkpoint), as a
     // chunk ending there would leave them (kimi_v7::KdaWyCheckpoints). 0 = none.

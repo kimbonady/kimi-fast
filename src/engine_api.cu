@@ -24,14 +24,14 @@
 #include "d2_sibling.h"
 #include "dspark_passes.h"
 #include "b18_policy.h"
-#include "../sched_v7/sched_internal.h"
-#include "../sched_v7/prefill_pick.h"
-#include "../sched_v7/restore_ancestors.h"
+#include "../sched/sched_internal.h"
+#include "../sched/prefill_pick.h"
+#include "../sched/restore_ancestors.h"
 #include "batch_step_control.h"
 #if KIMI_VISION
 #include "vision_transport.h"
 #endif
-#include "../sched_v7/prefill_plan.h"
+#include "../sched/prefill_plan.h"
 #if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO == 1
 #include "tm18_check.h"
 #endif
@@ -42,10 +42,10 @@ static_assert(int32_t(SCHED_ERR_KV_CAP) == KIMI_BATCH_ERR_KV_CAP, "acquire passe
 #include <cstddef>
 #include <memory>
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
-#include "../sched_v7/packed_roots.h"
+#include "../sched/packed_roots.h"
 #endif
 #if KIMI_DSPARK_CTX_WITH_TIP
-#include "../sched_v7/draft_tip.hpp"
+#include "../sched/draft_tip.hpp"
 #include "../dspark_tree/tip_window.hpp"
 #endif
 
@@ -6247,7 +6247,7 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
     return KIMI_BATCH_OK;
 }
 
-// One prefill pass per follow-up turn (sched_v7/prefill_plan.h). A merged pass runs the chunks the plan would run
+// One prefill pass per follow-up turn (sched/prefill_plan.h). A merged pass runs the chunks the plan would run
 // from its start as one forward pass, takes their KDA checkpoints inside the pass, and is published only after every
 // rank agreed it ran with no row-coupled fallback; otherwise it is redone with the chunk plan. So every state it
 // publishes is the one the chunk plan publishes.
@@ -6782,7 +6782,7 @@ struct BatchInjectionScope {
 #endif
 
 // Fast-path C=1 Prefill (prefill_v7 / sharded_v8 + exact 256-tok Radix Prefix Cache registration!)
-// One call runs the prompt's chunks (sched_v7/prefill_plan.h) up to and including the next one that ends on a page
+// One call runs the prompt's chunks (sched/prefill_plan.h) up to and including the next one that ends on a page
 // boundary (every chunk but a prompt's last does), agrees the outcome on every rank, then returns with the sequence
 // still prefilling, so the caller can admit, cancel or probe between chunks. `run` is the record the previous step
 // left (KimiEngine::C1PrefillRun); when it names `sid` and the working-state stamp is still the one that run left,
@@ -8153,7 +8153,7 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     return rc;
 }
 
-// One concurrent prefill slice. The candidate the rule chooses (sched_v7/prefill_pick.h) runs; when its reservation is
+// One concurrent prefill slice. The candidate the rule chooses (sched/prefill_pick.h) runs; when its reservation is
 // refused before any forward (KIMI_BATCH_ERR_ADMISSION, agreed on every rank, nothing changed), the next candidate by
 // the same rule is tried in the same step, so the order of attempts is the same on every rank. ADMISSION is returned
 // only when every candidate was refused. After a slice ran, the waits and deferrals are charged, refused candidates
@@ -8565,7 +8565,7 @@ static int32_t exec_batch_step_group(uint32_t total_active,
             n_short_pf = 0u;
         }
 #endif
-        // The prefill slice goes to the shortest remaining prompt unless one is overdue (sched_v7/prefill_pick.h): a
+        // The prefill slice goes to the shortest remaining prompt unless one is overdue (sched/prefill_pick.h): a
         // pure function of per-sequence state that is identical on every rank, whatever order active_seqs lists.
         const bool any_long_pf = n_pf > 0u;
         // Build burst subset: all decoding peers plus round-robin short-prompt / short-tail peers

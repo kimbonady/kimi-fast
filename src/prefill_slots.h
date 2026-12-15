@@ -1,5 +1,5 @@
 #pragma once
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm/kimi_comm_v5.h"
 
 namespace kimi_prefill_v7 {
 

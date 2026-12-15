@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 #include "kimi_dspark_shortlist.h"
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm/kimi_comm_v5.h"
 
 namespace kimi {
 

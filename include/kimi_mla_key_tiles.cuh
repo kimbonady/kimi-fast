@@ -1,5 +1,5 @@
 // kimi_mla_key_tiles.cuh — tiled key loop shared by the absorbed MLA attention kernels
-// (ctx_v6/tree_mla_paged.cu, src/kernels_kda_mla.cu).
+// (ctx/tree_mla_paged.cu, src/kernels_kda_mla.cu).
 //
 // The per-key loop of these kernels stages one 576-dim key in shared memory between two CTA barriers. The tiled
 // loop below stages TILE_KEYS keys per barrier pair instead: their raw BF16 rows are copied with 16-byte

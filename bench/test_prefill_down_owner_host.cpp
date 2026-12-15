@@ -1,6 +1,6 @@
 // Fixed TP6 weight, segmented GEMM output and owner-row gather bounds.
 #include "../src/prefill_down_owner.h"
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm/kimi_comm_v5.h"
 #include <cassert>
 #include <cstdio>
 

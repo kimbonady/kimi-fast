@@ -12,7 +12,7 @@ Three decode-path items were examined. Two are implemented with byte-for-byte pa
 
 ## 1. Tree-KDA: 48-CTA depth-first walk with fused o_norm
 
-**Files:** `include/kimi_kda_tree_dfs.cuh` (new), `src/kernels_kda_mla.cu` (`kimi_kda_tree_dfs_decode_kernel`, `launch_kda_tree_log_decode`), and `sched_v7/batched_kda_swap.cu` (`batch_tree_forward`).
+**Files:** `include/kimi_kda_tree_dfs.cuh` (new), `src/kernels_kda_mla.cu` (`kimi_kda_tree_dfs_decode_kernel`, `launch_kda_tree_log_decode`), and `sched/batched_kda_swap.cu` (`batch_tree_forward`).
 
 ### Where the time went (ptxas, `sm_121a`)
 - `kimi_kda_tree_log_decode_kernel` uses 76 registers and 44,448 B of SMEM, so two CTAs fit on one SM. The 64-CTA grid therefore already ran as a single wave, with two CTAs on 16 of the SMs. The *1.33-wave tail* is not the cost.
@@ -107,7 +107,7 @@ The 204 GB/s figure is the measured `mla_d` effective bandwidth (878 MB in 4.30 
 
 ```bash
 make build/test_kda_ares_parity && ./build/test_kda_ares_parity   # 0-ULP vs Paths64 / Legacy + graph timings
-make -C sched_v7 test_sched_v7 && ./sched_v7/test_sched_v7       # batched tree path vs scalar split-V recurrence
+make -C sched test_sched_v7 && ./sched/test_sched_v7       # batched tree path vs scalar split-V recurrence
 make test-unit                                                    # full Tier-1 GPU unit suite
 ```
 

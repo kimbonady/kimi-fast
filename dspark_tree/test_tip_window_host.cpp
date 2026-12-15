@@ -1,5 +1,5 @@
 #include "tip_window.hpp"
-#include "../sched_v7/draft_tip.hpp"
+#include "../sched/draft_tip.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -27,7 +27,7 @@ static void test_pinned_checkpoint() {
 }
 
 int main() {
-    // The tip switch adds its own decision-policy bit (sched_v7/sched_policy_version.h) to the other switches' version.
+    // The tip switch adds its own decision-policy bit (sched/sched_policy_version.h) to the other switches' version.
     static_assert(SCHED_V7_DECISION_POLICY_VERSION ==
                   SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE,
                                           (SCHED_V7_POLICY_SWITCH_BITS & ~SCHED_V7_POLICY_BIT_CTX_WITH_TIP)) +

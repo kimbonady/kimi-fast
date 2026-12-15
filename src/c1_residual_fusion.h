@@ -3,7 +3,7 @@
 #include <type_traits>
 #ifdef __CUDACC__
 #include "kimi_kernels.cuh"
-#include "../comm_v5/comm_decode_v5.cuh"
+#include "../comm/comm_decode_v5.cuh"
 #endif
 
 // Select only the attention and dense-FFN residual epilogues for C=1 sharded decode.

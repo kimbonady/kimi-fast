@@ -1,5 +1,5 @@
 // kimi_comm_v5_ext.cu — 0-Spill Kimi Collectives on comm_v5's Exact Parity/Epoch/Slot Protocol
-#include "../sched_v7/sched_page.h"
+#include "../sched/sched_page.h"
 #include <cstdlib>
 #include <type_traits>
 #include "longctx_collectives.cuh"
@@ -9,7 +9,7 @@
 #endif
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_ptx.cuh"
-#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../comm/comm_ptx_v5.cuh"
 
 namespace kimi {
 namespace {

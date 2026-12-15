@@ -1,7 +1,7 @@
 #pragma once
 #include "kimi_dspark_shortlist.h"
 #include "kimi_fast.h"
-#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../comm/comm_ptx_v5.cuh"
 #include <cstddef>
 
 namespace kimi::shortlist {

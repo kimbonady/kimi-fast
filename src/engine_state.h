@@ -29,22 +29,22 @@
 #include "../dspark_tree/deep_chain.hpp"
 #endif
 #include "kimi_spec_boost_v7.h"
-#include "../spec_boost_v7/c1_draft_prime.hpp"
-#include "../spec_boost_v7/copy_index.hpp"
-#include "../spec_boost_v7/seq_irls.hpp"
-#include "../spec_boost_v7/seq_sam.hpp"
-#include "../spec_boost_v7/session_history.hpp"
-#include "../kernels_v5/kda_mla_v5.cuh"
-#include "../kernels_v5/moe_prefill_full.cuh"
-#include "../ctx_v6/kimi_ctx_v6.h"
-#include "../comm_v5/kimi_comm_v5.h"
-#include "../comm_v5/comm_ptx_v5.cuh"
-#include "../sched_v7/sched_v7.h"
+#include "../spec_boost/c1_draft_prime.hpp"
+#include "../spec_boost/copy_index.hpp"
+#include "../spec_boost/seq_irls.hpp"
+#include "../spec_boost/seq_sam.hpp"
+#include "../spec_boost/session_history.hpp"
+#include "../kernels/kda_mla_v5.cuh"
+#include "../kernels/moe_prefill_full.cuh"
+#include "../ctx/kimi_ctx_v6.h"
+#include "../comm/kimi_comm_v5.h"
+#include "../comm/comm_ptx_v5.cuh"
+#include "../sched/sched_v7.h"
 #include "tm18.h"
 #if KIMI_WIDE_COPY_ADAPTIVE
-#include "../spec_boost_v7/wide_copy_policy.hpp"
+#include "../spec_boost/wide_copy_policy.hpp"
 #endif
-#include "../nvme_cache_v8/kimi_nvme_cache.h"
+#include "../nvme_cache/kimi_nvme_cache.h"
 #ifdef KIMI_HAS_PREFILL_V7
 #include "kimi_prefill_v7_bridge.h"
 #if KIMI_VISION
@@ -137,7 +137,7 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawC1ResumeDraft)>>::v
 static constexpr bool kC1ResumeDraft = kRawC1ResumeDraft != 0;
 
 // C=1 SAM history convention (compile time, `-DKIMI_SAM_COMMITTED_HISTORY=0|1`, default 1). 1: the session history
-// holds exactly the committed tokens (spec_boost_v7/session_history.hpp); one-row steps append their root, a return
+// holds exactly the committed tokens (spec_boost/session_history.hpp); one-row steps append their root, a return
 // to C=1 rebuilds without the pending root, and SAM queries always append the root. 0: the older history (the
 // rebuild ingests the pending root, one-row steps append nothing, queries skip a root equal to the last token).
 // Changes draft proposals, so StartupDigest spec_dyn_m bit 31 (masked from the NVMe fingerprint).
@@ -151,7 +151,7 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawSamCommittedHistory
               "KIMI_SAM_COMMITTED_HISTORY must be the integer constant 0 or 1");
 static constexpr bool kSamCommittedHistory = kRawSamCommittedHistory != 0;
 
-// Per-sequence SAM copy drafting (compile time, `-DKIMI_BATCH_SAM_DRAFT=0|1`, default 1; spec_boost_v7/seq_sam.hpp).
+// Per-sequence SAM copy drafting (compile time, `-DKIMI_BATCH_SAM_DRAFT=0|1`, default 1; spec_boost/seq_sam.hpp).
 // 1: every scheduler sequence owns a SAM / skeleton-SAM index of its committed tokens. Batched steps (C=2..16) fuse
 // its continuation into the sequence's DSpark tree with the C=1 scoring at the rows the step allotted it, and the
 // C=1 path reads and feeds the same index, so a return to C=1 no longer rebuilds the session from the whole history.
@@ -172,9 +172,9 @@ static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHi
 static_assert((spec_boost::kSeqSamSkeletonMinWindow != 0u) == (KIMI_BATCH_SAM_SKELETON_FLOOR != 0),
               "KIMI_BATCH_SAM_SKELETON_FLOOR differs between sched_v7.h and seq_sam.hpp");
 
-// Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched_v7/sched_v7.h): 1 verifies a copy as
+// Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched/sched_v7.h): 1 verifies a copy as
 // a wide 17..64-row step only once the committed tail follows its source for spec_boost::copy_gate_min_match tokens
-// (spec_boost_v7/copy_index.hpp); 0 bets on every proposal as before. Changes the verify shapes every rank executes,
+// (spec_boost/copy_index.hpp); 0 bets on every proposal as before. Changes the verify shapes every rank executes,
 // so SCHED_V7_DECISION_POLICY_VERSION differs between the settings.
 constexpr auto kRawWideCopyGate = (KIMI_WIDE_COPY_GATE);
 static_assert(std::is_integral<std::remove_cv_t<decltype(kRawWideCopyGate)>>::value &&
@@ -360,7 +360,7 @@ struct BatchSeqMeta {
     uint64_t              c1_prefill_rows = 0u;  // rows dispatched, including any redone pass
 #endif
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
-    // every rank; sched_v7/prefill_pick.h).
+    // every rank; sched/prefill_pick.h).
     uint32_t              pf_waited = 0u;
     // Served concurrent prefill slices left before a refused prefill candidate ranks with the others again.
     uint32_t              pf_deferred = 0u;
@@ -886,7 +886,7 @@ void launch_c1_commit_staged_kv_to_sched(
 #endif
     );
 
-// Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
+// Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched/prefill_plan.h): after `rows[i]`
 // rows of the pass, the recurrent state and conv history of every KDA layer are copied into scheduler KDA slot
 // `slots[i]`, reserved before the pass on every rank.
 struct PrefillKdaCkpts {
@@ -966,7 +966,7 @@ struct KimiEngine {
     static constexpr int32_t opt_decode_split_shared = 1;
     static constexpr float spec_dyn_m4_conf = 0.35f;
     static constexpr float spec_dyn_m8_conf = 0.80f;
-    // C=1 adaptive verify horizon (spec_boost_v7/spec_horizon.hpp); never exceeds row_cap. turbo_edv (edv_max_u > 0,
+    // C=1 adaptive verify horizon (spec_boost/spec_horizon.hpp); never exceeds row_cap. turbo_edv (edv_max_u > 0,
     // --turbo only) prices rows with the Foveated-EDV cost profile; false keeps the default policy unchanged.
     // kv_len (the step's context) selects the cost band with KIMI_HORIZON_CTX_BANDS; unused otherwise.
     static uint32_t choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,

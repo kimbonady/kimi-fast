@@ -64,6 +64,8 @@ Cleanup before `v1.8.1`. The release library has the same device code as `v1.8.0
 - `make KIMI_PROFILE=170` and `KIMI_180_TRIAL` are gone. A plain `make` builds the release configuration.
 - Twelve build flags of the `v1.7.0` profile are no longer switches. Their code is always built.
 - Working notes and the benchmark tables of earlier releases moved to `docs/notes/`.
+- The component directories lost their version suffix: `comm/`, `ctx/`, `prefill/`, `sched/`, `nvme_cache/`,
+  `spec_boost/`, `kernels/`, `pack/`, `vision/`. File and symbol names are unchanged.
 
 ---
 

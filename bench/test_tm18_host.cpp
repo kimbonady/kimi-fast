@@ -7,8 +7,8 @@
 #include <vector>
 #include "kimi_fast.h"
 #include "startup_digest.h"
-#include "../sched_v7/prefill_plan.h"
-#include "../sched_v7/sched_page.h"
+#include "../sched/prefill_plan.h"
+#include "../sched/sched_page.h"
 #define KIMI_PREFILL_ONE_PASS 1
 #include "tm18.h"
 

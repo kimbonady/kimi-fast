@@ -147,7 +147,7 @@ cluster starts in about 20 s. The default lossless weight compression also needs
 Packing is optional to run the engine, but **every published number was measured on packed weights**. Without them
 the engine keeps plain MXFP8 (no Z2B) and you are not running the measured configuration.
 
-Build `kimi_pack_v6` once on the [build](#3-build) node (`cd ~/kimi-fast-src && make -C pack_v6 -j$(nproc)`), copy `pack_v6/kimi_pack_v6` to the other five nodes (e.g. `~/bin/kimi_pack_v6`), then run it once on each node with its own rank:
+Build `kimi_pack_v6` once on the [build](#3-build) node (`cd ~/kimi-fast-src && make -C pack -j$(nproc)`), copy `pack/kimi_pack_v6` to the other five nodes (e.g. `~/bin/kimi_pack_v6`), then run it once on each node with its own rank:
 
 ```bash
 mkdir -p ~/models/kimi-pack-v6

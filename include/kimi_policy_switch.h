@@ -10,7 +10,7 @@
 //                      --step-trace; src/kimi_trace.h, scripts/step_trace_dump.py). Off unless the path is given;
 //                      decisions never read it, so it needs no startup agreement.
 //   KIMI_HORIZON_CTX_BANDS  C=1 verify horizon priced by context band, with an optional J-only mode that may verify up
-//                      to 16 rows (survey AD-3 + AD-4; spec_boost_v7/spec_horizon.hpp, the horizon.band* keys of
+//                      to 16 rows (survey AD-3 + AD-4; spec_boost/spec_horizon.hpp, the horizon.band* keys of
 //                      src/kimi_policy.h). Needs KIMI_POLICY_FILE: the band table is part of the policy record.
 #ifndef KIMI_POLICY_FILE
 #define KIMI_POLICY_FILE 0

@@ -14,7 +14,7 @@ static_assert(8ull * KIMI_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
 #if KIMI_L2_PF_WIDE
 #include "decode_l2_weights.cuh"
 #endif
-#include "../comm_v5/comm_decode_v5.cuh"
+#include "../comm/comm_decode_v5.cuh"
 #include "kimi_z2b_mxfp8_cuda.h"
 extern "C" void kimi_ast_ar_bf16_fused_add_residual(
     const CommV5DevMem* mem,

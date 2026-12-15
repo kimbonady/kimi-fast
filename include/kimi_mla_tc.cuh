@@ -1,5 +1,5 @@
 // kimi_mla_tc.cuh — Tensor-Core (BF16 m16n8k16) tiled attention core for absorbed MLA
-// (ctx_v6/tree_mla_paged.cu, src/kernels_kda_mla.cu). Active only with KIMI_TURBO_MLA_TC=1 and --turbo.
+// (ctx/tree_mla_paged.cu, src/kernels_kda_mla.cu). Active only with KIMI_TURBO_MLA_TC=1 and --turbo.
 //
 // Each 256-thread CTA (8 warps) handles all 16 local heads of one query row and one split of keys [k0, k1):
 //   - Double-buffered 16-key tiles (576 BF16 = 72 uint4 chunks per key) are staged into SMEM via 16-byte

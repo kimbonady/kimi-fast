@@ -37,7 +37,7 @@ test with the host stubs in both configurations.
 ```sh
 for f in 0 1; do
   clang++ -std=c++17 -D__host__= -D__device__= -DKIMI_B18_SLOTS=$f \
-    -Ispec_boost_v7/host_stubs -Iinclude -O1 -fsanitize=address,undefined \
+    -Ispec_boost/host_stubs -Iinclude -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all bench/test_b18_slots_host.cpp -o build/test_b18_slots_$f &&
     build/test_b18_slots_$f || exit 1
 done

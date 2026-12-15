@@ -1,7 +1,7 @@
 // Trim ancestor-closed prefixes of admitted, SAM-fused decode trees.
 #pragma once
 #include "kimi_dspark_tree.h"
-#include "../sched_v7/sched_v7.h"
+#include "../sched/sched_v7.h"
 
 namespace kimi {
 

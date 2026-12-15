@@ -1,5 +1,5 @@
 // kimi_mla_smem.cuh — shared-memory layout of the key latent staged by the absorbed MLA attention kernels
-// (ctx_v6/tree_mla_paged.cu, src/kernels_kda_mla.cu).
+// (ctx/tree_mla_paged.cu, src/kernels_kda_mla.cu).
 //
 // These kernels convert one 576-dim key to FP32 in shared memory per iteration and lane l of every warp then
 // reads latent floats [16l, 16l + 16) as four 16-byte loads at word l * pitch + 4j. A 16-byte load is served

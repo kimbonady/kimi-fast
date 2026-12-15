@@ -1,5 +1,5 @@
 #pragma once
-#include "../sched_v7/sched_v7.h"
+#include "../sched/sched_v7.h"
 #include "../include/kimi_fast_batch.h"
 
 namespace kimi::ctrl {

@@ -7,13 +7,13 @@
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
-#include "../sched_v7/sched_policy_version.h"
+#include "../sched/sched_policy_version.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_decode_dynk.h"
-#include "../spec_boost_v7/wide_copy_model.hpp"
+#include "../spec_boost/wide_copy_model.hpp"
 #include "../include/kimi_wide_copy_switch.h"
-#include "../prefill_v7/moe_down_plan.h"
-#include "../prefill_v7/dsa_dispatch.h"
+#include "../prefill/moe_down_plan.h"
+#include "../prefill/dsa_dispatch.h"
 #include "profile_schedule.h"
 #include <cstddef>
 #include <cstdint>

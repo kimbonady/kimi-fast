@@ -1,4 +1,4 @@
-# kimi_switches.mk — switch helpers shared by ../Makefile and prefill_v7/Makefile.
+# kimi_switches.mk — switch helpers shared by ../Makefile and prefill/Makefile.
 #
 # KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1, then the
 # v1.5.2 additions from KIMI_L2_PF_WIDE on, the v1.6.0 additions from KIMI_REPL_HEAD_DEMOTE on, then the v1.7.0

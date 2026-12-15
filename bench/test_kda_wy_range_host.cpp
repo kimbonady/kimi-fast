@@ -1,4 +1,4 @@
-#include "../prefill_v7/kda_wy_v7.cuh"
+#include "../prefill/kda_wy_v7.cuh"
 
 using namespace kimi_v7;
 

@@ -10,7 +10,7 @@
 //      ran before it, and a sequence that shared the engine with another one keeps its own estimator.
 //   3. Engine-wide scope (the old behaviour) is not reproducible in this model: earlier traffic changes the widths.
 //   4. A request shorter than one refit interval runs entirely on the warm prior.
-//   5. The engine's estimator table (spec_boost_v7/seq_irls.hpp): scheduler sequences get their own slot, acquire
+//   5. The engine's estimator table (spec_boost/seq_irls.hpp): scheduler sequences get their own slot, acquire
 //      resets a reused slot to the prior, and only single-session callers or the engine-wide build get null.
 //   6. Prior selection by prompt length: up to DSPARK_WARM_SHORT_PROMPT_TOKENS (16,384 in the default build) prompt
 //      tokens select the short-prompt prior and one token more the default one in a KIMI_IRLS_SHORT_PRIOR=1 build (the

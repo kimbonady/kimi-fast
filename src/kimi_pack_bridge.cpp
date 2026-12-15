@@ -1,5 +1,5 @@
 // kimi_pack_bridge.cpp — Strictly Isolated Translation Unit Bridging pack_v6::LoadedPackV6 -> kimi::LoadedLayer
-#include "../pack_v6/kimi_pack_v6.h"
+#include "../pack/kimi_pack_v6.h"
 // Carefully isolate kimi_v6 helpers before including kimi_fast.h macros!
 #include <cuda.h>
 #include <cuda_runtime.h>

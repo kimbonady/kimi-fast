@@ -16,7 +16,7 @@
 #include "remote_kv_cache.h"
 #include "longctx_ctrl.h"
 #include "mla_local_mirror.h"
-#include "../comm_v5/prefill_reservation.h"
+#include "../comm/prefill_reservation.h"
 
 #include <algorithm>
 #include <array>

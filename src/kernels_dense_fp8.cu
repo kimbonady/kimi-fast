@@ -7,11 +7,11 @@
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
 #include "kimi_turbo.cuh"
-#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../comm/comm_ptx_v5.cuh"
 #include <algorithm>
 #include <cstdio>
 #ifdef KIMI_HAS_PREFILL_V7
-#include "../prefill_v7/dense_mxfp8_v7.cuh"
+#include "../prefill/dense_mxfp8_v7.cuh"
 #endif
 
 namespace kimi {
