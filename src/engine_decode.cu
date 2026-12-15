@@ -106,9 +106,7 @@ bool KimiEngine::init_attn_windows(decode_l2::Plan* device) {
             const bool sharded = layout >= base_layouts;
             plan = decode_l2::attention_plan(layers[l], cfg.rank, sharded, weights_v7_repacked,
                                              DECODE_L2_PREFETCH_BYTES);
-#if KIMI_AST_ALTO
             if (layout != 0u) plan.configure_short();
-#endif
             attn_windows[layout][l] = plan.windows(device + layout * KIMI_NUM_LAYERS + l);
         }
     }
@@ -193,7 +191,6 @@ bool KimiEngine::short_check_report(bool release, bool launched) {
 // MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling), run_dynamic_ctx_v6_pass
 // and the C1 sharded pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
 // policy.routed == false keeps the unfused routed c_ms chain (reduce -> AR -> norm/quant) at every row count.
-#if KIMI_AST_DEC_SLAB
 #if !KIMI_C1_SHORT_UNFUSED
 #error "SLAB C1 requires the short FP32 verify path"
 #endif
@@ -208,7 +205,6 @@ void slab18_norm(const float* x, const __nv_bfloat16* norm, uint8_t* q, uint8_t*
 void ast_slab_c1(
     const uint32_t* bt,const uint8_t* blobs,const ActiveExpertGroup* groups,
     const uint32_t* ng,uint32_t mg,cudaStream_t st,float* part,const MoeDecodeWht* wht,MoeLayout layout);
-#endif
 
 void
 KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
@@ -293,7 +289,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         launch_moe_tp6_k1p5_fc1_fused(
             down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, down_btab, st, fc1_mode, L.moe_layout, moe_partials, rows);
-#if KIMI_AST_DEC_SLAB
         if(ast_static && short_decode && !prof && !turbo && !cms_bf16 &&
            !weights_v7_repacked && use_sh_ov && cfg.world_size==6u && d_state &&
            (rows==4u || rows==6u || rows==8u) && max_groups==rows*KIMI_TOP_K &&
@@ -306,7 +301,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
                         moe_groups,d_num_groups,max_groups,st,moe_partials,moe_wht,L.moe_layout);
 #endif
         } else
-#endif
         launch_moe_tp6_k1p5_down_quadob(
             down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, moe_accum, st,
@@ -347,13 +341,11 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         attn_windows[glint_layout][l + 1u].ms.assign(pf_up, pf_up_b);
     else
 #endif
-#if KIMI_AST_ALTO
     // Use exactly the cursor set chosen for c_up by the caller.
     if (l+1u<num_layers && pf_next_attn_b==decode_l2::second_window &&
         pf_next_attn==attn_windows[1][l+1u].up.ptr)
         attn_windows[1][l+1u].ms.assign(pf_up,pf_up_b);
     else
-#endif
     if (const auto* windows = moe_lookahead(l, rows)) windows->ms.assign(pf_up, pf_up_b);
     else
 #endif
@@ -658,11 +650,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         uint32_t    pf_next_attn_b = 0u;
 #if KIMI_L2_PF_WIDE
         next_decode_window(l, with_head, max_m, pf_next_attn, pf_next_attn_b);
-#if KIMI_AST_ALTO
         if (ast_jet_short && pf_next_attn_b==decode_l2::second_window &&
             l+1u<num_layers && attn_windows[1][l+1u].up.ptr)
             attn_windows[1][l+1u].up.assign(pf_next_attn, pf_next_attn_b);
-#endif
 #if KIMI_AST_GLINT
         if (glide && !L.is_dense_ffn && l + 1u < num_layers && layers[l + 1u].is_mla)
             attn_windows[glint_layout][l + 1u].up.assign(pf_next_attn, pf_next_attn_b);
@@ -740,7 +730,6 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             // Join immediately after QB so this covers both paths.
             if(glide) ast_glint::join(*this,st);
 #endif
-#if KIMI_AST_TIDE
 #if !KIMI_STATIC_ROW_FUSE
 #error "TIDE requires the fused MLA append"
 #endif
@@ -749,7 +738,6 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                                 pool.d_mla_pages, tkv, kv_cap, mla_part_acc, mla_part_ml, mla_out_lat,
                                 L.wuv_packed, qkvg_out, attn_out, attn_fp8, attn_sc, d_state, max_m, st);
             if (!tidal) {
-#endif
             launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, max_m, st, L.wuk_stride_rows);
 
 #if !KIMI_STATIC_ROW_FUSE
@@ -778,9 +766,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 launch_mla_unabsorb_v_gate_quant(mla_out_lat, L.kv_b_bf16, qkvg_out,
                                                  attn_out, attn_fp8, attn_sc, d_state, max_m, st);
             }
-#if KIMI_AST_TIDE
             }
-#endif
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MLA_ATTN); e_cur = e_nxt; }
             mla_idx++;
         }

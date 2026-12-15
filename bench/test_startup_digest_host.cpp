@@ -805,7 +805,7 @@ void test_dsa_dispatch_record() {
     CHECK(record.limits.two_stage == KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS &&
           record.limits.prune_keys == KIMI_PREFILL_DSA_PRUNE_MIN_KEYS &&
           record.limits.prune_slab == KIMI_PREFILL_DSA_SLAB_PRUNE_MIN &&
-          record.check == (KIMI_PREFILL_DSA_THRESH_CHECK | (KIMI_AST_QPART << 1)),
+          record.check == (KIMI_PREFILL_DSA_THRESH_CHECK | (2 << 1)),
           "compiled thresholds differ from the wire");
     for (unsigned qpart = 0u; qpart <= 2u; ++qpart) {
         for (unsigned check = 0u; check <= 1u; ++check) {

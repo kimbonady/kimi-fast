@@ -1797,13 +1797,8 @@ struct KimiEngine {
     void check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
                                uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
 #endif
-#if KIMI_AST_ALTO
-    static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
     static_assert(KIMI_L2_PF_BYTES==(8u<<20));
     static constexpr unsigned base_layouts = 2u;  // 0 is unchanged
-#else
-    static constexpr unsigned base_layouts = 1u;
-#endif
 #if KIMI_AST_GLINT
     // Batch ALTO still selects layout 1 with full-width QA and KVA.
     static constexpr unsigned glint_layout = base_layouts;

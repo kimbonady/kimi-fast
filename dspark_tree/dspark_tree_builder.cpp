@@ -312,12 +312,10 @@ struct DSparkTreeCtx {
     }
 };
 
-#if KIMI_AST_STAGE_CREDIT
 #include "ast_resident_head.h"
 uint64_t kimi::dspark::resident_head_bytes(const DSparkTreeCtx* c,uint32_t expected) {
     return packed_head_payload(c,expected);
 }
-#endif
 
 // Rank-local health check: free on the happy path, fail-closed (peers wake) on any local error.
 static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus status) {

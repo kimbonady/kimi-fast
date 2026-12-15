@@ -1928,15 +1928,10 @@ void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, fl
 
 // Self-contained C1 Post-WHT Down experiment. Leaves the 256-column baseline
 // in place for Q14, fallback, long rows, standalone reductions and disabled builds.
-#ifndef KIMI_AST_DEC_SLAB
-#define KIMI_AST_DEC_SLAB 0
-#endif
 #ifndef KIMI_AST_SLAB_REGS
 #define KIMI_AST_SLAB_REGS 64
 #endif
-static_assert(KIMI_AST_DEC_SLAB >= 0 && KIMI_AST_DEC_SLAB <= 4);
 
-#if KIMI_AST_DEC_SLAB
 template<bool COMPACT, unsigned OB>
 __device__ __forceinline__ const uint8_t* ast_slab_weight(
     const uint8_t* blobs, const ActiveExpertGroup* groups, uint32_t task) {
@@ -2071,20 +2066,17 @@ static void ast_slab_launch(bool use_pdl, uint32_t max_groups, cudaStream_t stre
         latch_launch_error(cudaPeekAtLastError());
     }
 }
-#endif
 
-#if KIMI_AST_DEC_SLAB
 void ast_slab_c1(
     const uint32_t* bt,const uint8_t* blobs,const ActiveExpertGroup* groups,
     const uint32_t* ng,uint32_t mg,cudaStream_t st,float* part,const MoeDecodeWht* wht,MoeLayout layout)
 {
     const bool pdl=mg*14u<=KIMI_PDL_MAX_MOE_TASKS;
     if(layout==MoeLayout::Compact)
-        ast_slab_launch<true,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
+        ast_slab_launch<true,2>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
     else
-        ast_slab_launch<false,KIMI_AST_DEC_SLAB>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
+        ast_slab_launch<false,2>(pdl,mg,st,bt,blobs,groups,ng,part,wht->mags);
 }
-#endif
 
 #if KIMI_B18_SLAB
 template<int Phase, bool Compact>

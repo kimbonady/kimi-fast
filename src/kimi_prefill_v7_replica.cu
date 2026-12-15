@@ -123,10 +123,8 @@ struct RepGather {
         }
 #endif
         cudaError_t rc = out.buf.alloc_cuda(host);
-#if KIMI_AST_PAGE_VOTE
         if(rc==cudaSuccess && out.buf.alloc_bytes>layout.max_retained)
             return KIMI_FAST_ERR_OOM; // Existing unanimous cleanup before the first transfer.
-#endif
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_src, blob);
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_dst, size_t(rk) * blob);
         return allocation_status(rc);

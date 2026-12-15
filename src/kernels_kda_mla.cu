@@ -6,9 +6,7 @@
 #include "kimi_mla_key_tiles.cuh"
 #include "kimi_mla_tc.cuh"
 #include <atomic>
-#if KIMI_AST_TIDE
 #include <type_traits>
-#endif
 #include <cstdint>
 #include <float.h>
 #include <math.h>
@@ -2290,9 +2288,7 @@ void launch_mla_unabsorb_v_coalesced_state(
                         out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
 }
 
-#if KIMI_AST_TIDE
 #include "ast_tide.cuh"
-#endif
 
 void launch_mla_kv_norm_append(
     const __nv_bfloat16* kv_a_out, const __nv_bfloat16* kv_norm_w,

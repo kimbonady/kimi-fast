@@ -11,9 +11,7 @@
 #include "short_routed.cuh"
 #include "spec_horizon.hpp"
 #include "ast_rate.h"
-#if KIMI_AST_STAGE_CREDIT
 #include "ast_resident_head.h"
-#endif
 #include "../include/kimi_policy_switch.h"
 #if KIMI_POLICY_FILE
 #include "kimi_policy.h"
@@ -988,13 +986,11 @@ struct EngineInit {
     using Charge = kimi::mla_mirror::RamPlan;
     uint64_t ram_plan_lazy{};     // planned bytes allocated after the replica vote (workspaces, graphs, draft head)
 
-#if KIMI_AST_STAGE_CREDIT
     uint64_t planned_head{};
 #if KIMI_C18_CREDIT
     kimi::c18::Charges c18{};
 #if KIMI_C18_ARENA
     uint64_t c18_transport{};
-#endif
 #endif
 #endif
     int mesh_plan_vote = KIMI_MLA_LOCAL_MIRROR && kimi::mla_mirror::custom_window;
@@ -1835,13 +1831,11 @@ struct EngineInit {
                     mirror_prefill_budget = {est_pf_v7, est_pf_ws};
 #endif
                 ram_plan_lazy = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
-#if KIMI_AST_STAGE_CREDIT
                 planned_head = draft_head_bytes;
 #if KIMI_C18_CREDIT
                 c18 = {est_pf_ws, est_wide};
 #if KIMI_C18_ARENA
                 c18_transport = est_rkv;
-#endif
 #endif
 #endif
 #if KIMI_VISION
@@ -2005,10 +1999,7 @@ struct EngineInit {
 #endif
             local_d.sam_ready |= 51u<<8u;   // FLUX schedule 51
             local_d.sam_ready |= 15u<<20u;  // WEFT 15
-#if KIMI_AST_ALTO
-            static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
-            local_d.sam_ready |= uint32_t(KIMI_AST_ALTO)<<26u;
-#endif
+            local_d.sam_ready |= 2u<<26u;   // ALTO 2
 #if KIMI_B18_ALTO || KIMI_B18_FINCH
             local_d.sam_ready |= kimi::b18::vote;
 #endif
@@ -2022,11 +2013,8 @@ struct EngineInit {
             const uint32_t pf_peer_mb       = eng->rdma_enabled
                 ? (eng->comm_mem.prefill_peer_bytes >> 20u)
                 : (COMM_V5_DEFAULT_PREFILL_PEER >> 20u);
-#if KIMI_AST_TIDE
             // sam_ready bit 0 remains the runtime state, 1..4 select this MLA graph.
-            static_assert(KIMI_AST_TIDE >= 10 && KIMI_AST_TIDE <= 12);
-            local_d.sam_ready |= uint32_t(KIMI_AST_TIDE) << 1u;
-#endif
+            local_d.sam_ready |= 11u << 1u;  // TIDE 11
 #if KIMI_B18_SLOTS
             // A different grouping issues different collectives. Keep the experiment's disk key separate.
             local_d.sam_ready |= 1u << 24u;
@@ -2513,7 +2501,6 @@ struct EngineInit {
             return layout_rc;
         }
         uint64_t need[2] = {layout.peer_bytes(rk, true), layout.peer_bytes(rk, false)};
-#if KIMI_AST_STAGE_CREDIT
         // The global RAM plan still charges the entire head. This is only
         // the additional memory yet to be allocated after MemAvailable.
         const uint64_t packed = kimi::dspark::resident_head_bytes(eng->dspark_ctx,eng->vocab_count);
@@ -2534,13 +2521,10 @@ struct EngineInit {
         vote_lazy = due;
 #endif
 #endif
-#else
-        const uint64_t vote_lazy = ram_plan_lazy;
-#endif
         uint64_t avail = 0;
         const cudaError_t headroom_rc = kimi::host_mem_available_bytes(avail);
         constexpr uint64_t margin = 2ull << 30;
-#if KIMI_AST_STAGE_CREDIT && KIMI_AST_CREDIT_CHECK
+#if KIMI_AST_CREDIT_CHECK
         std::fprintf(stderr,
             "[ast-credit r%u] vocab=%u reserved=%llu packed=%llu original=%llu remaining=%llu available=%llu "
             "full=%llu shared=%llu total=%llu ceiling=%llu floor=%llu\n",
@@ -2550,18 +2534,14 @@ struct EngineInit {
             (unsigned long long)eng->ram_plan.total(),(unsigned long long)eng->ram_plan.ceiling,
             (unsigned long long)margin);
 #endif
-#if KIMI_AST_PAGE_VOTE
         layout.max_retained=ram_plan_ok && headroom_rc==cudaSuccess ?
             layout.remaining(eng->ram_plan.ceiling,eng->ram_plan.total(),avail,vote_lazy,margin):0ull;
-#endif
         // Vote on query success alongside both tiers so every rank sees a query fault.
         uint8_t fits[3] = {0u, 0u, uint8_t(headroom_rc == cudaSuccess)};
         uint8_t all_fit[3] = {};
-#if KIMI_AST_ROUTER_PREFIX
 #ifndef KIMI_AST_ROUTER_CAP
 #define KIMI_AST_ROUTER_CAP KIMI_NUM_LAYERS
 #endif
-        static_assert(KIMI_AST_ROUTER_PREFIX==1);
         static_assert(KIMI_AST_ROUTER_CAP >= 0 && KIMI_AST_ROUTER_CAP <= KIMI_NUM_LAYERS);
         // Bit 0 keeps the existing query result. Bit 1 requires unanimous support.
         const bool allow_prefix = !eng->turbo || KIMI_P18_ROUTER;
@@ -2585,14 +2565,8 @@ struct EngineInit {
             kimi::gb10_carveout_align(cold) <= kimi::gb10_carveout_remaining_bytes()) fits[2] |= 8u;
 #endif
 #endif
-#endif
         for (int t = 0; t < 2; t++) {
-#if KIMI_AST_PAGE_VOTE
             fits[t] = layout.fits_retained(need[t]) ? 1u : 0u;
-#else
-            fits[t] = (need[t] > 0ull && ram_plan_ok && eng->ram_plan.total() + need[t] <= eng->ram_plan.ceiling &&
-                       avail >= need[t] + vote_lazy + margin) ? 1u : 0u;
-#endif
         }
 #if KIMI_P18_SHARED
         // An optional qualification cap can only reduce the feasible set.
@@ -2606,7 +2580,6 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }
-#if KIMI_AST_ROUTER_PREFIX
 #if KIMI_MC18
         if (all_fit[2] & 8u) {
             const auto rc = kimi_prefill_v7::build_prefill_replicas(eng->comm, &eng->comm_mem, eng->layers.data(),
@@ -2627,12 +2600,7 @@ struct EngineInit {
             uint8_t local[KIMI_NUM_LAYERS] = {}, agreed[KIMI_NUM_LAYERS] = {};
             for (uint32_t n = 1u; n <= layout.count && n <= uint32_t(KIMI_AST_ROUTER_CAP); ++n) {
                 const uint64_t bytes = need[1] + uint64_t(n) * (rk - 1u) * kimi_prefill_v7::REP_RT_BLOB_BYTES;
-#if KIMI_AST_PAGE_VOTE
                 local[n-1u] = layout.fits_retained(bytes) ? 1u : 0u;
-#else
-                local[n-1u] = ram_plan_ok && eng->ram_plan.total() + bytes <= eng->ram_plan.ceiling &&
-                              avail >= bytes + vote_lazy + margin;
-#endif
             }
             if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local, agreed, sizeof(local))) {
                 delete eng;
@@ -2644,7 +2612,6 @@ struct EngineInit {
             // Keep the post-vote allocation and accounting on exactly the same geometry.
             if(all_fit[0])need[0] = layout.peer_bytes(rk,true);
         }
-#endif
         for (int t = 0; t < 2 && !eng->pf_replicas.shared; t++) {
             if (all_fit[t] == 0u) continue;
             const KimiFastStatus rc = kimi_prefill_v7::build_prefill_replicas(
@@ -2683,7 +2650,6 @@ struct EngineInit {
         }
 #endif
         eng->ram_plan.set(Charge::replicas, eng->pf_replicas.buf.alloc_bytes);
-#if KIMI_AST_ROUTER_PREFIX
         if (allow_prefix) {
             unsigned actual=0;
             for(unsigned i=0;i<layout.count;i++){
@@ -2700,12 +2666,8 @@ struct EngineInit {
                 (unsigned long long)(!eng->pf_replicas.shared?0ull:need[eng->pf_replicas.router?0:1]),
                 (unsigned long long)eng->pf_replicas.buf.alloc_bytes);
         }
-#endif
-#if KIMI_AST_ROUTER_PREFIX
         all_fit[0] = uint8_t(full_fits);  // preserve historical printed fit, not the experimental cap
-#endif
         if (cfg->rank == 0u) {
-#if KIMI_AST_ROUTER_PREFIX
 #if KIMI_P18_SHARED
             if (eng->pf_replicas.shared && !all_fit[1]) return KIMI_FAST_OK;  // partial tier logged above
 #endif
@@ -2716,7 +2678,6 @@ struct EngineInit {
                     double(avail)/double(1ull<<30),full_fits,unsigned(all_fit[1]));
                 return KIMI_FAST_OK;
             }
-#endif
             const int t = eng->pf_replicas.router ? 0 : 1;
             std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
                          "MemAvailable %.2f GiB; fit all/shared=%u/%u)\n",

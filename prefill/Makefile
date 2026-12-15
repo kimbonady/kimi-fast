@@ -10,10 +10,6 @@ CODE      ?= sm_121a
 NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels \
              --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler "-fPIC -Wall -Wextra" -lineinfo
 # Build-time switches of the library objects (the top-level Makefile passes its EXTRA_CXXFLAGS), e.g.
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TRANSPOSED=0
-#   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 MoE Down issues each Q14.17 red.add row as one 128 B token-row
-#                                  segment via a 4,352 B SMEM stage per half; default 1
-# It is byte-identical to 0 (moe_prefill_v7.cu). test_prefill_v7 test 13 builds both settings itself.
 # Extra flags for every object and the test binary (e.g. -DKIMI_TURBO_PREFILL_FP8=1,
 # or -DKIMI_TURBO_KDA_FP16=1: single-pass FP16 --turbo KDA WY prefill, kda_wy_v7.cu; see ../Makefile); a change
 # rebuilds them (build/extra_cxxflags.stamp).
@@ -69,13 +65,7 @@ build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/
 
 build/kda_wy_v7.o: kda_wy_fp16.cuh
 
-# moe_prefill_v7.cu once per KIMI_PREFILL_DOWN_TRANSPOSED setting, each in its own namespace (test_moe_ab.cu), for test 13.
-MOE_AB_OBJS := build/moe_ab_off.o build/moe_ab_rowt.o
-build/moe_ab_off.o:   AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_off   -DKIMI_PREFILL_DOWN_TRANSPOSED=0
-build/moe_ab_rowt.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_rowt  -DKIMI_PREFILL_DOWN_TRANSPOSED=1
-$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh p18_fp8_direct.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
-	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
-
+MOE_AB_OBJS :=
 build/dsa_tc_prefill_v7.o: ../sched/sched_page.h
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build

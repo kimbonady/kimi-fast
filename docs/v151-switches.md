@@ -8,12 +8,12 @@ keeps its `v151` name because other documents link to it. The Makefile describes
 [internals.md](internals.md#default-build-switches) explains the default ones.
 
 **Default on.** `KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk` lists the switches whose header default is `1`. A
-plain `make` builds them; `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off (the `v1.5.0`
-configuration, for A/B runs).
+plain `make` builds them. `KIMI_C1_SHORT_UNFUSED`, `KIMI_STATIC_ROW_FUSE` and `KIMI_PREFILL_DSA_THRESH` must stay
+on since the `v1.7.0` kernels need them: the build stops at `0`.
 
 - Since `v1.5.1`: `KIMI_MLA_SMEM_PITCH17`, `KIMI_MLA_KEY_TILES`, `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE`,
   `KIMI_UNION_BITMAP`, `KIMI_KDA_LINEAR_FAST`, `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED`,
-  `KIMI_DSPARK_EPILOGUE_FUSED`, `KIMI_PREFILL_DOWN_TRANSPOSED`, `KIMI_KDA_DECODE_OPT`, `KIMI_PREFILL_KDA_SMEM_OPT`,
+  `KIMI_DSPARK_EPILOGUE_FUSED`, `KIMI_KDA_DECODE_OPT`, `KIMI_PREFILL_KDA_SMEM_OPT`,
   `KIMI_C1_RESIDUAL_FUSED`, `KIMI_C1_SHORT_UNFUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_DSA_GLOBAL_THRESHOLD`,
   `KIMI_LONGCTX_CTRL_SLIM`, `KIMI_MLA_LOCAL_MIRROR`, `KIMI_IRLS_SHORT_PRIOR`, and for `--turbo` only
   `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV`, `KIMI_TURBO_PREFILL_FP8`, `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC`,
@@ -44,7 +44,7 @@ configuration, for A/B runs).
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
   `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
   with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
-  `v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
+  `v1.6.0`).
 
 **Default off.** Every other switch, including, new in `v1.7.0` and still being measured,
 `KIMI_POLICY_FILE`, `KIMI_STEP_TRACE` and `KIMI_HORIZON_CTX_BANDS` (`work/o-policy`,

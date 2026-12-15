@@ -102,12 +102,6 @@ enum MoeDownPlan : uint32_t {
     MOE_DOWN_PLAN_10_10_8 = 2u,  // {10, 10, 8}: 3 passes, one fewer btab re-read, 20 MiB slices (A/B probe)
 };
 
-#ifndef KIMI_AST_ZPACK
-#define KIMI_AST_ZPACK 0
-#endif
-#if KIMI_AST_ZPACK && !KIMI_AST_DOWN_DZIP
-#error "Use this variant of KIMI_AST_ZPACK with DZIP on the main stream only"
-#endif
 
 struct MoeDownPassCallbacks {
     void (*on_fc1_done)(void* user, cudaStream_t stream) = nullptr;
@@ -122,11 +116,9 @@ struct MoeDownPassCallbacks {
     void (*pack_postwht)(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
                          const MoeV7SignMeta* meta, cudaStream_t stream) = nullptr;
     bool     zero_whole_accum = false;  // A/B reference only: one full memset instead of per-pass L2-resident slices
-#if KIMI_AST_ZPACK
     // Opt-in synchronous pack. Non-null only on a consumer that understands ZIP sums.
     // The device payload is valid on this stream until the next Down pass starts.
     const uint32_t** ast_zip_slot = nullptr;
-#endif
 };
 
 // Full layout: bitwise sign verification of the layer's expert scales. Compact layout (kimi_moe_compact_scales.h):

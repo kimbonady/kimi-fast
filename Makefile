@@ -21,8 +21,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # plain `make` builds the measured release configuration (v1.5.2 adds KIMI_L2_PF_WIDE, KIMI_WIDE_DECODE_FAST,
 # KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS, KIMI_PREFILL_KDA_L2 and the MLA mirror window 2304..16384; v1.6.0 the
 # compact two-tier mirror to 32768 and the kimi_switches.mk list from KIMI_REPL_HEAD_DEMOTE on; v1.7.0
-# KIMI_PREFILL_COMM_OPT); each one is turned
-# off with -D<NAME>=0, all of them with make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration).
+# KIMI_PREFILL_COMM_OPT); each one is turned off with -D<NAME>=0, except KIMI_C1_SHORT_UNFUSED,
+# KIMI_STATIC_ROW_FUSE and KIMI_PREFILL_DSA_THRESH, which the v1.7.0 kernels need (the build stops at 0).
 # Their entries below give the =0 form.
 #   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=0 (default 1: exact decode lookahead in c_ms and c_up; no StartupDigest bit)
 #        KIMI_L2_PF_BYTES sets the window ceiling in bytes (8 MiB default, 128-byte multiples up to 12 MiB).
@@ -128,8 +128,6 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        Dispatch+Pre-WHT + factored Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for
 #        small-N segments, and decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe
 #        fingerprint, so the default build keys NVMe entries of its own; build/test_wide_decode_ab)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TRANSPOSED=0 (prefill MoE Down issues Q14.17 updates as 128 B token-row
-#        segments; byte-identical outputs, so no StartupDigest bit; default 1; prefill/Makefile, test_prefill_v7 test 13)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_SMEM_OPT=0 (exact 0-ULP prefill KDA intra-chunk kernel with 49,152 B SMEM
 #        instead of 93,440 B so 2 CTAs/SM fit instead of 1; stages G in CTA-private w_dst and removes bk_reg[32];
 #        byte-identical outputs, no StartupDigest bit; default 1; prefill/kda_wy_intra_exact_opt.cuh,
@@ -222,17 +220,13 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # the whole profile, including a build with no extra flags. To keep the profile
 # with an additional flag, use make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DNAME=1'.
 # KIMI_PREFILL_V7=0 omits the profile.
-# KIMI_170_DEFAULTS holds the v1.7.0 flags that are still switches. The other 12 are fixed in the code.
+# KIMI_170_DEFAULTS holds the one v1.7.0 flag that is still a switch. The other 23 are fixed in the code.
 # The v1.7.0 profile (KIMI_PROFILE=170) and the KIMI_180_TRIAL alias are gone.
 ifneq ($(filter-out 180,$(KIMI_PROFILE)),)
 $(error KIMI_PROFILE=$(KIMI_PROFILE) is no longer supported. Build the v1.7.0 tag for the v1.7.0 profile)
 endif
-KIMI_170_DEFAULTS := \
-    -DKIMI_AST_QPART=2 -DKIMI_AST_CPAIR=1 -DKIMI_AST_CFOLD=1 \
-    -DKIMI_AST_DOWN_DZIP=1 -DKIMI_AST_ZPACK=1 -DKIMI_AST_KDA_REUSE=1 \
-    -DKIMI_AST_DEC_SLAB=2 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
-    -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
-# v1.8.0: the v1.7.0 flags plus 14 flags (docs/internals.md, "Default build switches").
+KIMI_170_DEFAULTS := -DKIMI_AST_KDA_REUSE=1
+# v1.8.0: the v1.7.0 flag plus 14 flags (docs/internals.md, "Default build switches").
 KIMI_180_DEFAULTS := $(KIMI_170_DEFAULTS) \
     -DKIMI_L18_FINCH=1 -DKIMI_T18_RIDES=1 -DKIMI_TL18=1 -DKIMI_TM18=1 \
     -DKIMI_P18_ROUTER=1 -DKIMI_P18_SHARED=1 -DKIMI_P18_SHARED_CAP=92 \
@@ -566,7 +560,7 @@ test-host: test-host-l18 test-host-t18
 
 .PHONY: test-host-c18
 test-host-c18: bench/test_c18_host.cpp src/c18_credit.h dspark_tree/ast_resident_head.h | build
-	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_C18_CREDIT=1 -DKIMI_AST_STAGE_CREDIT=1 -DKIMI_AST_PAGE_VOTE=1 $< -o build/test_c18_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_C18_CREDIT=1 $< -o build/test_c18_host
 	./build/test_c18_host
 test-host: test-host-c18
 

@@ -21,10 +21,6 @@
 
 namespace kimi_prefill_v7 {
 
-#ifndef KIMI_AST_QPART
-#define KIMI_AST_QPART 0
-#endif
-#if KIMI_AST_QPART == 2
 // Logical positions are below 49152. UINT_MAX is the mask value. The
 // BF16 all-gather below transports opaque bytes, with no arithmetic.
 static __global__ void ast_qpos_pack(const uint32_t* src, uint16_t* dst, uint32_t n) {
@@ -37,7 +33,6 @@ static __global__ void ast_qpos_expand(const uint16_t* src, uint32_t* dst, uint3
         dst[i] = p == 0xffffu ? 0xffffffffu : p;
     }
 }
-#endif
 
 
 namespace {
@@ -3799,7 +3794,6 @@ struct PrefillChunk {
         return ast_maybe_project_q(xq, xs, gem, cache.num_segs, m_rows, cache.K);
     }
 
-#if KIMI_AST_QPART
     // Each query is independent after the K table has been gathered. Share
     // work in rows, use the same local TC + exact top-k and gather only the
     // selected logical positions. Do not mix with packed or callback paths.
@@ -3810,7 +3804,6 @@ struct PrefillChunk {
             args.comm_mem && args.comm_mem->prefill_peer_bytes >= KIMI_IDX_KEEP * 4u
             ;
     }
-#endif
 
     void compute_mla_dispatch(const kimi::LoadedLayer& L, uint32_t kv_start_pos, uint32_t full_m,
                               bool& need_dsa, bool& use_sharded_bulk, bool& use_sharded_2stage) {
@@ -3862,9 +3855,7 @@ struct PrefillChunk {
         // masks pos >= prefix_len, and the append writes every new contiguous row.
         // Preserve the historical callback whenever the full two-stage path is ineligible.
         if (use_sharded_2stage && !legacy_dsa && (sub_tot_kv <= dsa_policy.two_stage
-#if KIMI_AST_QPART
             || ast_query_split(full_m, sub_tot_kv)
-#endif
             ) &&
             sub_tot_kv <= ws.sh_tmp_cap && sub_tot_kv <= ws.sh_tmp_dsa_cap
             ) {
@@ -3875,7 +3866,7 @@ struct PrefillChunk {
             can_bulk(std::min({kimi_v7::legacy_dsa_dispatch.two_stage, ws.sh_tmp_cap, ws.sh_tmp_dsa_cap})))
             use_sharded_bulk = true;
 #endif
-#if KIMI_AST_QPART && !KIMI_PREFILL_DSA_THRESH_CHECK
+#if !KIMI_PREFILL_DSA_THRESH_CHECK
         // Every call selecting MLA computes the dispatch anew, including
         // ping-pong H0 and H1. Never omit any rows of a sub-tile or a reference.
         ast_qproject = false;
@@ -4985,7 +4976,6 @@ struct PrefillChunk {
 
             const uint32_t dsa_slab = ws.cfg.dsa_slab_m;
             uint32_t q_begin = dense_m, q_end = tile.sub_m;
-#if KIMI_AST_QPART
             const uint32_t q_total = tile.sub_m - dense_m;
             const bool split_queries = use_sharded_bulk && q_total >= 1024u &&
                                        ast_query_split(tile.sub_m, tile.sub_tot_kv);
@@ -4993,7 +4983,6 @@ struct PrefillChunk {
                 q_begin += kimi_comm_v5_owner_row_begin(sp_rank, q_total, collectives.sp_ranks);
                 q_end = q_begin + kimi_comm_v5_owner_row_count(sp_rank, q_total, collectives.sp_ranks);
             }
-#endif
             for (uint32_t q0 = q_begin; q0 < q_end; q0 += dsa_slab) {
                 uint32_t qm = std::min<uint32_t>(dsa_slab, q_end - q0);
                 uint32_t slab_start_pos = tile.kv_start_pos + q0;
@@ -5018,19 +5007,17 @@ struct PrefillChunk {
                 }
             }
 
-#if KIMI_AST_QPART
             if (split_queries) {
 #if KIMI_PREFILL_DSA_THRESH_CHECK
                 if (!sp_rank && tile.mla_idx == 0u)
                     std::fprintf(stderr, "[ast-qpart] q=%u end=%u wire=%u\n",
-                                 q_total, tile.sub_tot_kv, KIMI_AST_QPART == 2 ? 16u : 32u);
+                                 q_total, tile.sub_tot_kv, 16u);
 #endif
                 auto* local = ws.dsa_topk_pos + size_t(q_begin) * KIMI_IDX_KEEP;
                 auto* global = ws.dsa_topk_pos + size_t(dense_m) * KIMI_IDX_KEEP;
                 // The collective stages the local slice before writing any rows.
                 // Multi-wave gathers cover disjoint offsets on each owner.
                 tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
-#if KIMI_AST_QPART == 2
                     // idx_q has finished scoring on this rank and will be regenerated
                     // for the next MLA layer. Capacity >= 4096 BF16 words per input row.
                     static_assert(KIMI_IDX_HEADS * KIMI_IDX_DIM >= KIMI_IDX_KEEP);
@@ -5043,13 +5030,11 @@ struct PrefillChunk {
                         ast_qpos_expand<<<256, 256, 0, st>>>(packed, global, q_total * KIMI_IDX_KEEP);
                         return;
                     }
-#endif
                     collectives.comm_sp_ag_bf16(reinterpret_cast<const __nv_bfloat16*>(local), nullptr, nullptr,
                         reinterpret_cast<__nv_bfloat16*>(global), nullptr, nullptr, q_total, 2u * KIMI_IDX_KEEP, st);
                 });
                 if (cudaGetLastError() != cudaSuccess) return fail_cuda("dsa_owner_gather", l);
             }
-#endif
             if (tile.use_absorbed_sparse) {
                 prof_mla_path = use_sharded_bulk ? "1s_abs" : "loc_abs";
                 uint32_t abs_slab = std::min<uint32_t>(tile.abs_max_m, 2048u);

@@ -130,16 +130,10 @@ inline uint32_t startup_copy_policy_bits(uint32_t cap, const spec_boost::WideCop
 #define KIMI_P18_ROUTER 0
 #endif
 static_assert(KIMI_P18_ROUTER == 0 || KIMI_P18_ROUTER == 1);
-#if KIMI_P18_ROUTER && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
-#error "Turbo partial replication requires the prefix vote and page accounting"
-#endif
 #ifndef KIMI_P18_SHARED
 #define KIMI_P18_SHARED 0
 #endif
 static_assert(KIMI_P18_SHARED == 0 || KIMI_P18_SHARED == 1);
-#if KIMI_P18_SHARED && (!KIMI_AST_ROUTER_PREFIX || !KIMI_AST_PAGE_VOTE)
-#error "Turbo partial shared K2 requires the page-rounded prefix layout without owner-Down"
-#endif
 constexpr uint32_t kStartupKda18 = 1u << 21u;  // Turbo FP16 reuse, digest copy only
 constexpr uint32_t kStartupSharedPrefix = 1u << 20u;  // digest copy of pf_v7_chunk_m only
 // sam_ready has no free bits. Use only the digest copy of the chunk size
@@ -410,15 +404,11 @@ struct StartupDsaDispatch {
     uint32_t check;
 };
 static_assert(sizeof(StartupDsaDispatch) == 16 && std::has_unique_object_representations<StartupDsaDispatch>::value);
-#ifndef KIMI_AST_QPART
-#define KIMI_AST_QPART 0
-#endif
-static_assert(KIMI_AST_QPART >= 0 && KIMI_AST_QPART <= 2);
-static_assert(!KIMI_AST_QPART || KIMI_PREFILL_DSA_THRESH);
+static_assert(KIMI_PREFILL_DSA_THRESH, "the query partition needs the DSA thresholds");
 // Query ownership changes the order and dimensions of wire operations. Keep it
 // in the rank agreement, outside the cache key, alongside the selector check.
 constexpr StartupDsaDispatch startup_dsa_dispatch{kimi_v7::prefill_dsa_dispatch,
-    KIMI_PREFILL_DSA_THRESH_CHECK | (KIMI_AST_QPART << 1)};
+    KIMI_PREFILL_DSA_THRESH_CHECK | (2 << 1)};  // query partition 2
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt | kStartupSwitchEdvSpecial |
@@ -581,9 +571,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     // The logical FP8 values and scales are reconstructed exactly. Preserve
     // all unrelated bits, including the W4 arithmetic version if present.
     fp.sam_ready &= ~(15u << 20u);
-#if KIMI_AST_ALTO
     fp.sam_ready &= ~(3u << 26u);
-#endif
     // Order of independent memory operations. Keep the live tag,
     // the same numeric prefix key, and all unrelated bits.
     fp.sam_ready &= ~(255u << 8u);
@@ -592,9 +580,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
 #endif
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;
-#if KIMI_AST_TIDE
     fp.sam_ready &= ~(15u << 1u);  // identical MLA computation, short schedule only
-#endif
     fp.spec_depth_D   = k.spec_depth_D;
     fp.spec_beam_passes = startup_digest_spec_passes(1u, 0u, 1000u);
     fp.spec_dyn_m8_bits = (d.switch_flags & kStartupSwitchEdvSpecial) ? k.edv_special_hash : 0x3f800000u;

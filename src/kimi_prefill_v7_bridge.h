@@ -17,7 +17,7 @@
 #endif
 #if KIMI_MC18
 #include "gb10_carveout.h"
-#if !KIMI_P18_SHARED || !KIMI_P18_ROUTER || !KIMI_AST_PAGE_VOTE
+#if !KIMI_P18_SHARED || !KIMI_P18_ROUTER
 #error "MC18 needs the budgeted P18 peer layout"
 #endif
 #endif
@@ -160,10 +160,6 @@ struct PrefillReplicaLayout {
 
     // Retain full shared shards everywhere and router shards only on an agreed prefix.
     uint32_t router_prefix = KIMI_NUM_LAYERS;
-#if KIMI_AST_PAGE_VOTE
-#if !KIMI_AST_ROUTER_PREFIX
-#error "Page vote requires the unified router-prefix layout"
-#endif
     // Only the engine vote supplies a limit. Direct callers retain their
     // existing behavior unless they explicitly supply a budget.
     uint64_t max_retained = ~uint64_t(0);
@@ -180,7 +176,6 @@ struct PrefillReplicaLayout {
         // actual VMM granularity is larger, allocate() checks it again.
         return n && n<=(max_retained & ~(g-1u));
     }
-#endif
     uint64_t retained_bytes(uint32_t n, uint32_t ranks) const {
         const uint64_t kept = n < router_prefix ? n : router_prefix;
         return (uint64_t(n) * REP_SH_BLOB_BYTES + kept * REP_RT_BLOB_BYTES) * (ranks - 1u);
