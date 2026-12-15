@@ -100,5 +100,5 @@ static bool b18_finch_pack(Z2bSegPack& pack, const Z2bSeg* segs, unsigned count,
                           k == 3584 && (n==1184 || n==1216) ? 4u :
                           k == 2048 && n==7168 ? 8u : 0u;
     const auto plan = z2b_gemv_plan(segs,count,k);
-    return (mask & KIMI_AST_JET_MASK) && plan.wn == 2 && plan.ks == 4 && !plan.reg;
+    return mask && plan.wn == 2 && plan.ks == 4 && !plan.reg;
 }

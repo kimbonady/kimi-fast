@@ -1,4 +1,4 @@
-# kimi_switches.mk — switch helpers shared by ../Makefile and prefill_v7/Makefile.
+# kimi_switches.mk — switch helpers shared by ../Makefile and prefill/Makefile.
 #
 # KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1, then the
 # v1.5.2 additions from KIMI_L2_PF_WIDE on, the v1.6.0 additions from KIMI_REPL_HEAD_DEMOTE on, then the v1.7.0
@@ -10,8 +10,8 @@
 # Each stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
 # "Default build switches"; docs/v151-switches.md for the startup agreement). The --turbo switches among them
 # (KIMI_TURBO_*) act only with --turbo.
-# The release profiles in ../Makefile (KIMI_170_DEFAULTS, and KIMI_180_DEFAULTS for a plain make since v1.8.0) are
-# passed through EXTRA_CXXFLAGS. Their switches are off (or a value) in their headers, so they are not listed here;
+# The release profile in ../Makefile (KIMI_180_DEFAULTS, a plain make since v1.8.0) is
+# passed through EXTRA_CXXFLAGS. Its switches are off (or a value) in their headers, so they are not listed here;
 # kimi_switch_on still sees them in EXTRA_CXXFLAGS.
 KIMI_DEFAULT_ON_SWITCHES := \
 	KIMI_MLA_SMEM_PITCH17 KIMI_MLA_KEY_TILES KIMI_DSA_KEY_REGS KIMI_DSA_SCORE_TREE KIMI_UNION_BITMAP \

@@ -1,6 +1,6 @@
 // Six-rank C=1 prefill parity with real routed collectives and published scheduler checkpoints.
 #include "../src/engine_state.h"
-#include "../sched_v7/sched_internal.h"
+#include "../sched/sched_internal.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

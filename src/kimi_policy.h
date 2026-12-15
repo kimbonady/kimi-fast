@@ -14,13 +14,13 @@
 // build without KIMI_POLICY_FILE. Rank 0 echoes every value and the 64-bit FNV-1a hash of the record; the record
 // (fixed layout, little endian, no padding) is compared byte for byte after the startup digest, and a mismatch names
 // the differing knobs. The policy-file revision of the decision-policy version (+20 in its low byte,
-// sched_v7/sched_policy_version.h; bit 31 is the v1.6.1 turbo control policy) makes mixed builds fail at the digest.
+// sched/sched_policy_version.h; bit 31 is the v1.6.1 turbo control policy) makes mixed builds fail at the digest.
 //
 // Lossless knobs only change verify shape (horizon) or, under --turbo, the already-lossy draft routing level (dynk),
 // so the record stays out of the NVMe prefix-cache fingerprint.
 #include "../include/kimi_policy_switch.h"
 #include "../include/kimi_decode_dynk.h"
-#include "../spec_boost_v7/spec_horizon.hpp"
+#include "../spec_boost/spec_horizon.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -41,7 +41,7 @@ namespace kimi::policy {
 constexpr uint64_t kRecordMagic = 0x31304C50494D494Bull;  // "KIMIPL01" in memory order
 constexpr uint32_t kRecordVersion = 2u;  // 2: the horizon band section
 
-// C=1 verify horizon (spec_boost_v7/spec_horizon.hpp, KimiEngine::choose_verify_budget). Defaults: the compiled
+// C=1 verify horizon (spec_boost/spec_horizon.hpp, KimiEngine::choose_verify_budget). Defaults: the compiled
 // KIMI_HORIZON_* cost pairs, SpecHorizonPolicy{} and the engine's 0.35 / 0.80 confidence gates.
 struct HorizonParams {
     float    step_ms       = spec_boost::kHorizonStepMs;       // step cost at default_rows launched rows

@@ -3,8 +3,8 @@
 #include "../include/kimi_prefill_dynk.cuh"
 
 #if KIMI_TURBO_PREFILL_DYNK
-#include "../kernels_v5/moe_prefill_full.cuh"
-#include "../prefill_v7/moe_prefill_v7.cuh"
+#include "../kernels/moe_prefill_full.cuh"
+#include "../prefill/moe_prefill_v7.cuh"
 
 // Serving dispatch after the global router merge. Each chunk has a contiguous prefix of eligible rows.
 namespace kimi_v5 {

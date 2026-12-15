@@ -1,19 +1,19 @@
 // kimi_prefill_v7_bridge.cu — Complete High-Throughput M <= 4096 Prefill Engine Bridge
-#include "../sched_v7/sched_page.h"
+#include "../sched/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
 #include "prefill_moe_dispatch.cuh"
-#include "../prefill_v7/down_owner_rows.cuh"
+#include "../prefill/down_owner_rows.cuh"
 #include "moe_rs_overlap.cuh"
 #if KIMI_VISION
 #include "vision_broadcast.h"
 #endif
-#include "../prefill_v7/dsa_pack_shard.cuh"
+#include "../prefill/dsa_pack_shard.cuh"
 #if KIMI_DSA_PERSIST_BOUNDS
-#include "../sched_v7/prefill_plan.h"
+#include "../sched/prefill_plan.h"
 #endif
 #include "../include/kimi_comm_v5_ext.h"
-#include "../comm_v5/comm_prefill_v5.cuh"
-#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../comm/comm_prefill_v5.cuh"
+#include "../comm/comm_ptx_v5.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -3139,7 +3139,7 @@ struct PrefillChunk {
                 (args.dr_desc->top_k != 0u && args.dr_desc->top_k != KIMI_TOP_K)) {
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
-            // Canonical 6-rank TP6 down_proj descriptor layout (pack_v6/kimi_pack_v6.h:102, kimi_loader.cpp:718):
+            // Canonical 6-rank TP6 down_proj descriptor layout (pack/kimi_pack_v6.h:102, kimi_loader.cpp:718):
             //   4 * 608 + 2 * 576 = 3584
             if (args.comm_mem->ranks == 6u) {
                 for (uint32_t rk = 0u; rk < 6u; rk++) {
@@ -3210,7 +3210,7 @@ struct PrefillChunk {
                 if (tp6_sharded) {
                     const uint32_t r = args.comm_mem->rank;
                     if (args.comm_mem->ranks == 6u) {
-                        // Exact canonical TP6 sharding (pack_v6/kimi_pack_v6.h:102-118, kimi_loader.cpp:715-720,
+                        // Exact canonical TP6 sharding (pack/kimi_pack_v6.h:102-118, kimi_loader.cpp:715-720,
                         // kimi_comm_v5_ext.cu:245-246):
                         //   router: 4*150 + 2*148 = 896
                         //   down  : 4*608 + 2*576 = 3584

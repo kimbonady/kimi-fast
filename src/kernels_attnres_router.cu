@@ -82,12 +82,8 @@ __device__ __forceinline__ void preload_residual_norm(
     }
 }
 
-#if KIMI_AST_RIDES
 #define KIMI_AST_ATTN_DISPATCH(kernel) kernel<AstEarly>
 template <bool AstEarly>
-#else
-#define KIMI_AST_ATTN_DISPATCH(kernel) kernel
-#endif
 __global__ __launch_bounds__(AR_THREADS, 2)
 void kimi_attn_res_norm_kernel(
     const __nv_bfloat16* __restrict__ c0,
@@ -113,13 +109,9 @@ void kimi_attn_res_norm_kernel(
 {
     uint32_t m = d_state ? d_state->active_rows : explicit_m;
     const bool do_zero = (zero_bank_dst != nullptr && blockIdx.x < zero_rows);
-#if KIMI_AST_RIDES
     if constexpr (AstEarly) pdl_launch_dependents();
-#endif
     if (blockIdx.x >= m && !do_zero) {
-#if KIMI_AST_RIDES
         if constexpr (AstEarly) pdl_wait();
-#endif
         return;
     }
 
@@ -454,9 +446,7 @@ __device__ __forceinline__ void ar_store_quant(const float (&yl)[8], const float
     }
 }
 
-#if KIMI_AST_RIDES
 template <bool AstEarly>
-#endif
 __global__ __launch_bounds__(AR_CL_THREADS)
 void kimi_attn_res_norm_cluster_kernel(
     AttnResPtrs ptrs,
@@ -474,13 +464,9 @@ void kimi_attn_res_norm_cluster_kernel(
     namespace cg = cooperative_groups;
     const uint32_t m = d_state ? d_state->active_rows : explicit_m;
     const bool do_zero = (zero_bank_dst != nullptr && blockIdx.y < zero_rows);
-#if KIMI_AST_RIDES
     if constexpr (AstEarly) pdl_launch_dependents();
-#endif
     if (blockIdx.y >= m && !do_zero) {
-#if KIMI_AST_RIDES
         if constexpr (AstEarly) pdl_wait();
-#endif
         return;
     }  // uniform across the cluster (same blockIdx.y)
     cg::cluster_group cluster = cg::this_cluster();
@@ -1068,7 +1054,6 @@ __device__ __forceinline__ void warp_bitonic_sort32_desc(float& v, uint32_t& e, 
 }
 
 
-#if KIMI_AST_RIDES
 __global__ __launch_bounds__(256, 4)
 void kimi_router_local_topk16_kernel(
     const float* __restrict__ logits,     // [M, 896] (first router_count valid)
@@ -1103,13 +1088,11 @@ void ast_rides_block(const AttnResPtrs& ap,
     uint32_t m, cudaStream_t st, Fp8Seg dp, const __nv_bfloat16* wr,
     const float* bias, uint32_t offset,uint32_t count,RouterCand* top,float* scratch)
 {
-    const auto err=ar_latch(ar_launch<(KIMI_AST_RIDES>=4)>(ap,rn,rp,on,x,xq,xs,state,m,st,AttnResImpl::Auto,
+    const auto err=ar_latch(ar_launch<true>(ap,rn,rp,on,x,xq,xs,state,m,st,AttnResImpl::Auto,
                                       nullptr,0u));
     if(err!=cudaSuccess) return;
-    constexpr int sh=(KIMI_AST_RIDES==2 || KIMI_AST_RIDES==4) ? 0 : 8;
-    (void)ar_latch(ast_launch_rides<sh>(xq,xs,dp,x,wr,bias,offset,count,top,scratch,state,m,st));
+    (void)ar_latch(ast_launch_rides<0>(xq,xs,dp,x,wr,bias,offset,count,top,scratch,state,m,st));
 }
-#endif
 
 __global__ __launch_bounds__(256, 4)
 void kimi_router_local_topk16_kernel(

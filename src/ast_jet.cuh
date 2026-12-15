@@ -327,9 +327,7 @@ static bool ast_jet_match(const Z2bSeg* segs,uint32_t n,uint32_t K,const KimiSte
     for(uint32_t i=0;i<n;++i) {
         const auto& w=segs[i].w;
         if(w.max_slice_words>AST_JET_LIMIT || w.N>8192u) return false;
-#if KIMI_AST_WEFT
         if(!w.weft || z2b_mis(w.panels,15u) || z2b_mis(w.scale,3u)) return false;
-#endif
         total+=w.N;
     }
     // The usual Z2B registry may split off raw FA, B or WK tensors.
@@ -338,10 +336,10 @@ static bool ast_jet_match(const Z2bSeg* segs,uint32_t n,uint32_t K,const KimiSte
                        K==3584u && (total==1184u || total==1216u) ? 4u :
                        K==2048u && total==7168u ? 8u : 0u;
 #if KIMI_AST_GLINT
-    const bool separate_gate=K==7168u && (total==2048u || total==2176u) && (KIMI_AST_JET_MASK&2u);
-    if(!separate_gate && !(bit & KIMI_AST_JET_MASK)) return false;
+    const bool separate_gate=K==7168u && (total==2048u || total==2176u);
+    if(!separate_gate && !bit) return false;
 #else
-    if(!(bit & KIMI_AST_JET_MASK)) return false;
+    if(!bit) return false;
 #endif
     const auto pl=z2b_gemv_plan(segs,n,K);
     return pl.wn==2u && pl.ks==4u && !pl.reg;

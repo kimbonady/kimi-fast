@@ -17,7 +17,7 @@ static_assert(KIMI_LONGCTX_CTRL_SLIM_CHECK == 0 ||
 namespace kimi::longctx {
 // All ranks AND the existing one-byte arena readiness vote. Older senders contribute 0 or 1.
 // A failed reservation must clear every bit, including both optional transport capabilities.
-// Bits 1 / 2 of the byte belong to KIMI_DSA_GLOBAL_THRESHOLD (prefill_v7/dsa_threshold.h).
+// Bits 1 / 2 of the byte belong to KIMI_DSA_GLOBAL_THRESHOLD (prefill/dsa_threshold.h).
 constexpr uint8_t slim_bit = 8u, check_bit = 16u;
 constexpr uint8_t ready_vote(bool ready, bool sharded, bool check) {
     return ready ? uint8_t(1u | (sharded ? slim_bit : 0u) | (sharded && check ? check_bit : 0u)) : 0u;

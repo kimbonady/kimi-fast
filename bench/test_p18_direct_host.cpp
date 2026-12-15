@@ -45,7 +45,7 @@ static unsigned fp8(float f) {
 static uint32_t pf_cvt_e4m3x2(float lo, float hi) { return fp8(lo) | (fp8(hi) << 8); }
 #define __device__
 #define __forceinline__ inline
-#include "../prefill_v7/p18_fp8_direct.cuh"
+#include "../prefill/p18_fp8_direct.cuh"
 #undef __forceinline__
 #undef __device__
 

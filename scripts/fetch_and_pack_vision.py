@@ -32,7 +32,7 @@ DEFAULT_REPO = "moonshotai/Kimi-K3.1-Pro"
 DEFAULT_REV = "80aff651"
 INDEX_FILENAME = "model.safetensors.index.json"
 
-# PackV6 binary constants (must match pack_v6/kimi_pack_v6.h)
+# PackV6 binary constants (must match pack/kimi_pack_v6.h)
 PACK_V6_MAGIC = 0x36564B50494D494B  # "KIMIPKV6"
 PACK_V6_VERSION = 6
 PACK_V6_PRECISION_CONTRACT = 0x4B335031  # "K3P1"
@@ -80,7 +80,7 @@ def expected_vision_tensors() -> list[tuple[str, tuple[int, ...]]]:
 
 
 # ----------------------------------------------------------------------------
-# Exact XXH64 implementation matching pack_v6/kimi_packer_v6.cpp (seed=0)
+# Exact XXH64 implementation matching pack/kimi_packer_v6.cpp (seed=0)
 # Uses `xxhash` C extension when installed; pure-Python fallback otherwise.
 # ----------------------------------------------------------------------------
 _P1 = 0x9E3779B185EBCA87

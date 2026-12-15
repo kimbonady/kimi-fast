@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../include/kimi_fast.h"
-#include "../sched_v7/prefill_plan.h"
+#include "../sched/prefill_plan.h"
 
 namespace kimi {
 

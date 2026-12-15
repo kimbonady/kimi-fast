@@ -147,7 +147,7 @@ cluster starts in about 20 s. The default lossless weight compression also needs
 Packing is optional to run the engine, but **every published number was measured on packed weights**. Without them
 the engine keeps plain MXFP8 (no Z2B) and you are not running the measured configuration.
 
-Build `kimi_pack_v6` once on the [build](#3-build) node (`cd ~/kimi-fast-src && make -C pack_v6 -j$(nproc)`), copy `pack_v6/kimi_pack_v6` to the other five nodes (e.g. `~/bin/kimi_pack_v6`), then run it once on each node with its own rank:
+Build `kimi_pack_v6` once on the [build](#3-build) node (`cd ~/kimi-fast-src && make -C pack -j$(nproc)`), copy `pack/kimi_pack_v6` to the other five nodes (e.g. `~/bin/kimi_pack_v6`), then run it once on each node with its own rank:
 
 ```bash
 mkdir -p ~/models/kimi-pack-v6
@@ -307,8 +307,8 @@ make -j"$(nproc)"
 (cd front && cargo build --release --locked)
 ```
 
-To build the `v1.7.0` profile instead, run `make clean` and then `make KIMI_PROFILE=170`.
-`KIMI_180_TRIAL=1`, which selected the 1.8 profile before the release, is still accepted and changes nothing.
+The `v1.7.0` profile (`make KIMI_PROFILE=170`) and the `KIMI_180_TRIAL` alias are gone.
+Build the `v1.7.0` tag to reproduce that release.
 
 Use the same library and front on all six ranks. For a build experiment, clean first and include
 `$(KIMI_180_DEFAULTS)` in a single-quoted make argument to keep the profile. For example, a text-only
@@ -325,7 +325,7 @@ the same binaries. Check the actual layer count before comparing two machines.
 
 Since `v1.6.0` the three serving switches default to `1`. In `v1.5.2` they were opt-in because of the review
 findings below; five further review rounds fixed them for `v1.6.0`. With them on, the `28`-request follow-up workload
-completed `28/28` and the burst test passed ([benchmarks.md](benchmarks.md#v160-results)).
+completed `28/28` and the burst test passed ([benchmarks.md](notes/benchmarks-history.md#v160-results)).
 
 | Switch | What it does | `v1.5.2` review finding |
 |---|---|---|
@@ -502,7 +502,7 @@ Build both binaries from a clean checkout with the [release settings](#release-b
 Stop all six ranks before replacing the library and server together. Install the same pair on every
 node. Keep the existing `pack_v6` weights. If you use images, check which rank loaded the tower and
 verify that `/v1/models` reports vision support. Check the router replica plan in the startup log.
-The prefill measurements depend on how many layers fit. The [measured configuration](benchmarks.md#v170-measurements)
+The prefill measurements depend on how many layers fit. The [measured configuration](notes/benchmarks-history.md#v170-measurements)
 used the in-memory prefix cache. The optional NVMe cache was outside that test.
 
 ### Upgrading to `v1.6.0`
@@ -659,7 +659,7 @@ python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8
 ```
 
 The release results and method are in [benchmarks.md](benchmarks.md). The archived `v1.5.1` run order is in
-[benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
+[benchmarks-history.md, section 7](notes/benchmarks-history.md#7-reproduce-the-v151-runs).
 
 ---
 
@@ -675,7 +675,7 @@ The release results and method are in [benchmarks.md](benchmarks.md). The archiv
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
 | `speedbench quick` (6× Spark, `v1.6.0`) | `35.16` tok/s, TTFT `486.5 ms` | `45.70` tok/s, TTFT `498.7 ms` |
 
-The `speedbench quick` figures come from the `v1.6.0` release build ([benchmarks.md](benchmarks.md#v160-results)).
+The `speedbench quick` figures come from the `v1.6.0` release build ([benchmarks.md](notes/benchmarks-history.md#v160-results)).
 
 ### Default mode
 
@@ -843,7 +843,7 @@ second image request waits for it (in single-stream mode an image request runs a
 `1.3–1.7 s`, a `1920x1080` image (`2,729` prompt tokens) in `5.4–5.6 s`; four image requests at once finished in
 `8.9 s` in total. Cached pages with image rows are reused by follow-up turns about the same image
 ([internals.md](internals.md#image-input)). Video clips are not accepted yet. The answers were checked on synthetic
-images only, not on real-world photographs ([benchmarks.md](benchmarks.md#v160-results)).
+images only, not on real-world photographs ([benchmarks.md](notes/benchmarks-history.md#v160-results)).
 
 **Text-only builds.** `make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DKIMI_VISION=0'` and
 `cargo build --release --locked --no-default-features`. The engine library then does not link cuBLAS, and
@@ -1054,7 +1054,7 @@ kernel test.
 
 ## 12. Reference environment
 
-Every published `v1.5.1`, `v1.5.0` and `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this unified
+Every published `v1.5.1`, `v1.5.0` and `v1.4.0` number in [benchmarks-history.md](notes/benchmarks-history.md) comes from this unified
 6-node cluster. We read the versions below on `2026-12-09` (earlier `v1.3.0` runs used mixed `580.173` / `580.178` / `595.99`
 drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`); the `v1.5.0` and `v1.5.1` runs on `2026-12-10` used the
 same nodes, and the `v1.5.0` results files record the `6.17.0-1032-nvidia` kernel.

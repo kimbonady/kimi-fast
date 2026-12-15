@@ -4,8 +4,8 @@
 #ifndef KIMI_L18_FINCH
 #define KIMI_L18_FINCH 0
 #endif
-#if KIMI_L18_FINCH && (KIMI_L18_FINCH != 1 || KIMI_AST_JET != 6 || KIMI_AST_WEFT != 15)
-#error "Long C1 FINCH requires the JET6/WEFT15 build"
+#if KIMI_L18_FINCH && KIMI_L18_FINCH != 1
+#error "KIMI_L18_FINCH must be 0 or 1"
 #endif
 namespace kimi::l18 {
 constexpr uint32_t vote = 1u << 28;

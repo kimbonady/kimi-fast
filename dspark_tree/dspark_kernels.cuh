@@ -247,17 +247,6 @@ void launch_dspark_w6a8_gemv_kslice(
     cudaStream_t stream);
 #endif
 
-// Experimental C1 greedy draft only. Score the first row before its local and TP shortlists.
-#ifndef KIMI_ROOT_MARKOV
-#define KIMI_ROOT_MARKOV 0
-#endif
-#ifndef KIMI_AST_SIFT
-#define KIMI_AST_SIFT 0
-#endif
-#if KIMI_AST_SIFT < 0 || KIMI_AST_SIFT > 3 || (KIMI_AST_SIFT && !KIMI_ROOT_MARKOV)
-#error "SIFT requires the short Markov path and a known nomination rule"
-#endif
-static_assert(KIMI_ROOT_MARKOV == 0 || KIMI_ROOT_MARKOV == 1);
 // 9. Two-stage shortlist + full-vocab LogSumExp over [M, local_vocab]
 void launch_dspark_vocab_top256(
     const __nv_bfloat16* logits,   // [M, local_vocab]
@@ -272,9 +261,7 @@ void launch_dspark_vocab_top256(
     float*    out_vals,            // [M, 256] base logits
     float*    out_lse,             // [M] exact full-vocab log_sum_exp
     cudaStream_t stream
-#if KIMI_ROOT_MARKOV
     , const float* root_scores = nullptr
-#endif
     );
 
 // 10. Precompute base confidence term: base_conf[i] = dot(conf_w[0..7168], draft_h[i]) + conf_b[0]
@@ -310,9 +297,7 @@ void launch_dspark_markov_shortlist_batch(
 //     Runs the entire Best-First Parent-Conditioned SpecTree expansion on GPU with
 //     ZERO host-GPU round-trips, writing DSparkDraftTree directly to device memory.
 struct GpuTreeBuildParams {
-#if KIMI_ROOT_MARKOV
     uint32_t root_prebiased;
-#endif
     uint32_t root_token;
     uint32_t root_kv_len;
     uint32_t budget_B;
@@ -360,17 +345,13 @@ struct DSparkGraphState {
     uint32_t blk_pos[DSPARK_MAX_TREE_NODES];
     GpuTreeBuildParams tree_params;
 };
-#if KIMI_ROOT_MARKOV
-#if KIMI_AST_SIFT
 void ast_sift_init(const __nv_bfloat16*,const __nv_bfloat16*,float*,cudaStream_t);
 void ast_sift_score(const DSparkGraphState*,const __nv_bfloat16*,const float*,float*,
                     unsigned,unsigned,unsigned,cudaStream_t);
 void ast_sift_undo(const DSparkGraphState*,const uint32_t*,float*,const float*,unsigned,cudaStream_t);
-#endif
 void launch_root_markov(const DSparkGraphState* state, const __nv_bfloat16* logits,
                         const __nv_bfloat16* w1, const __nv_bfloat16* w2,
                         uint32_t offset, uint32_t count, float* scores, cudaStream_t stream);
-#endif
 
 void launch_dspark_build_spectree_gpu(
     const GpuTreeBuildParams& params,

@@ -23,7 +23,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ### Reference Comparison (`knapcio/speedbench` `run --mode quick --metrics`, 6× DGX Spark)
 
-*(Cross-session `quick` screens; `v0.8.2` vs Tessera Wave 7a also includes a paired `speedbench compare` analysis in [docs/benchmarks.md](docs/benchmarks.md).)*
+*(Cross-session `quick` screens; `v0.8.2` vs Tessera Wave 7a also includes a paired `speedbench compare` analysis in [docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md).)*
 
 | Engine / Build | Cold Boot | `ALL` med / geo (`tok/s`) | `prose` | `code` | `agentic` | `structured` | `ALL` / `longctx` TTFT | Guard (`30`) | Raw JSON |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -54,6 +54,18 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ¹ The archived `v1.5.2` default-mode file is a second boot of the same binaries. Its outputs equal those of the release
 boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that run's JSON was not kept.
+
+---
+
+## Unreleased
+
+Cleanup before `v1.8.1`. The release library has the same device code as `v1.8.0`.
+
+- `make KIMI_PROFILE=170` and `KIMI_180_TRIAL` are gone. A plain `make` builds the release configuration.
+- Twelve build flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+- Working notes and the benchmark tables of earlier releases moved to `docs/notes/`.
+- The component directories lost their version suffix: `comm/`, `ctx/`, `prefill/`, `sched/`, `nvme_cache/`,
+  `spec_boost/`, `kernels/`, `pack/`, `vision/`. File and symbol names are unchanged.
 
 ---
 
@@ -132,7 +144,7 @@ prose request the median went from 34.92 to 38.05 tok/s.
   Both completed 16/16 tasks on RealMark lane 1, with 15/16 exact in default mode and
   15/16 exact in Turbo. The runner returned `valid=false`. These counts are diagnostic only.
 
-See [benchmark methods and limits](docs/benchmarks.md#v170-measurements) and
+See [benchmark methods and limits](docs/notes/benchmarks-history.md#v170-measurements) and
 [release build settings](docs/running.md#release-build-settings). The two binaries must match across ranks.
 
 ---
@@ -253,7 +265,7 @@ plain `make`. Three builds were measured:
 The `v1.5.2` column comes from the `v1.5.2` release runs of the same morning, and from a second `v1.5.2` boot the same
 afternoon where marked. Raw JSON: `results/kimi_fast_v160_*.json` (`quick`, `turbo_quick`, `load` and `longctx` from
 `23f770d`; `turbo_longctx` and `turbo_load` from `b3254c3`); full tables and method:
-[docs/benchmarks.md](docs/benchmarks.md#v160-results).
+[docs/benchmarks.md](docs/notes/benchmarks-history.md#v160-results).
 
 ### Changes
 
@@ -387,7 +399,7 @@ Release build `23f770d` unless the row names another build.
   measured on `b3254c3` only. The second `v1.5.2` boot of the same afternoon gave `77.9 / 80.2 / 83.5 / 85.1 / 87.8 ms`
   at `2.3K / 6.5K / 16K / 32K / 64K`, so the differences of `0.3–0.5 ms` outside `32K` are within boot-to-boot spread.
 - **Load.** `speedbench load` ran once per build; its total moves by a few percent between runs of one build
-  ([docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)). The median first token at `16` streams moved between
+  ([docs/benchmarks.md](docs/notes/benchmarks-history.md#method-notes-v151)). The median first token at `16` streams moved between
   passes (`3.40 s` on the release build, `6.11 s` on `b3254c3`, `3.77 s` on `v1.5.2`). In every version the
   per-request first-token times at `16` streams fall into two clusters, about `3.3 s` and `8.8 s`. When fewer requests
   complete in the `60 s` window (`26` on `b3254c3`, `28` on the release build), the median lands between the
@@ -506,7 +518,7 @@ lane 1 score rises from `940.8` to `948.2`.
 All `v1.5.2` numbers were measured on `2026-12-11` on the same 6× DGX Spark cluster, with `Kimi-K3.1-Pro`
 `exlr8-k1p5`, the k1p5-tuned drafter and one `libkimi_fast.so` built with a plain `make` from the final release code.
 Raw JSON: `results/kimi_fast_v152_*.json`; full tables and method:
-[docs/benchmarks.md](docs/benchmarks.md#v152-results).
+[docs/benchmarks.md](docs/notes/benchmarks-history.md#v152-results).
 
 ### Changes
 
@@ -572,7 +584,7 @@ the same-boot repeat. The cold prefill runs come from both.
   where `v1.5.2` measured `86.8 ms`; `v1.5.1` was not run there in this pass).
 - `speedbench load` keeps `C` streams busy for `60 s`; there was one run per build. Its total tok/s moves between runs
   of the same build (`66.2–69.7 tok/s` over four runs at `16` streams in `v1.5.1` development, see
-  [docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)), so read single-digit differences with care.
+  [docs/benchmarks.md](docs/notes/benchmarks-history.md#method-notes-v151)), so read single-digit differences with care.
 - `--turbo` RealMark matched `100%` of the tasks, as in `v1.5.1`.
 - **Why the default `quick` median is `0.2%` lower.** `27` of `30` outputs are identical to `v1.5.1`. The other three
   (`agentic-02`, `code-05`, `structured-08`) changed because their one-stream wide verify steps now use the new
@@ -622,7 +634,7 @@ Every end-to-end number in "End-to-End Results" below was measured on `2026-12-1
 `v1.4.0` and `v1.5.0`, from commit `9527655`, with `Kimi-K3.1-Pro` `exlr8-k1p5`, the k1p5-tuned drafter for
 `v1.5.1` and the original drafter for the older builds. The numbers quoted with individual changes were measured on the
 same cluster on `2026-12-10` during development, each against a build without that change. Raw JSON:
-`results/kimi_fast_v151_*.json`; full tables: [docs/benchmarks.md](docs/benchmarks.md).
+`results/kimi_fast_v151_*.json`; full tables: [docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md).
 
 **Upgrade requirement:** `v1.5.1` changes the startup agreement. The `StartupDigest` wire magic is `KIMIV819` (`v1.4.0`:
 `KIMIV817`, `v1.5.0`: `KIMIV818`) and the digest is `240` bytes (`v1.4.0`: `136`): it carries the scheduler's
@@ -683,7 +695,7 @@ Against the previous build (`v1.5.0`), measured the same day (no `v1.4.0` number
   Rank 0 has `5,846 MiB` available after boot, which is close to the engine's memory floor.
 - Steady-state decode (`probe_steady_state`) is the load metric of this release. The `speedbench load` figure
   (`block_tok_s` over a `60 s` window) ends with a tail in which the last requests run with fewer streams than the
-  level, and that tail moves the figure between runs ([docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)).
+  level, and that tail moves the figure between runs ([docs/benchmarks.md](docs/notes/benchmarks-history.md#method-notes-v151)).
   For that reason the `v1.4.0` load figures (`30.2 / 36.4 / 47.2 / 64.1 / 67.5 tok/s` at `1 / 2 / 4 / 8 / 16`
   streams) are not compared with the probe.
 
@@ -797,7 +809,7 @@ Every end-to-end number in "End-to-End Results" below was measured on the same u
 `v1.4.0` from commit `33ae757` (one `libkimi_fast.so` and one `kimi-serve` staged to all 6 nodes, sha256 verified),
 with `speedbench` `0.3.0` at `e95a638`. The measurements quoted with individual changes were taken during development,
 each against the same build with that change switched off. Raw JSON: `results/kimi_fast_v150_*.json`; full tables:
-[docs/benchmarks.md](docs/benchmarks.md). RealMark was not re-run for this release;
+[docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md). RealMark was not re-run for this release;
 [docs/realmark.md](docs/realmark.md) shows the `v1.4.0` cards.
 
 **Upgrade requirement:** `v1.5.0` changes the startup agreement. The `StartupDigest` wire magic goes from `KIMIV817`
@@ -1091,7 +1103,7 @@ NVIDIA driver `595.91.07`, `SCHED_FIFO rtprio 99`, `2200 MHz` GPU clock cap) fro
 (`c61fdcb..ced8e71`) add host-side launch-error guards before `launch_comm_v5_argmax_allgather` on failure paths,
 side-stream drain on profiled sync failure, and multi-session KDA tip retention in `sched_v7/prefix_cache.cpp`; no
 GPU kernel or happy-path decode instruction changed. Raw JSON: `results/kimi_fast_v140_*.json`; full tables:
-[docs/benchmarks.md](docs/benchmarks.md). `0` new `KIMI_*` env vars (still `39`).
+[docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md). `0` new `KIMI_*` env vars (still `39`).
 
 **Upgrade requirement:** `v1.4.0` bumps the `StartupDigest` wire magic from `KIMIV816` to `KIMIV817`, so `v1.3.0` and
 `v1.4.0` ranks refuse to start together. Upgrade all 6 ranks together. `--turbo` builds also set `sched_ready` bits
@@ -1168,7 +1180,7 @@ unchanged in default mode, and existing full `pack_v6` files keep working.
   fail on any missing or different file.
 - **Pinned build and tools:** build `v1.3.0`; `speedbench` `0.3.0` at `e95a638`; packing and `--verify` are now
   required steps for repeating the benchmarks. The full per-boot protocol is in
-  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v150-runs).
+  [docs/benchmarks.md, section 7](docs/notes/benchmarks-history.md#7-reproduce-the-v151-runs).
 - **`scripts/cluster_6x.sh`:** `start [--turbo]`, `stop`, `status` and `logs` for the 6 ranks over SSH, with
   pre-flight checks, safe pid handling, a readiness deadline, cleanup of a failed start and `--dry-run`.
 - **`scripts/probe_steady_state.py`:** the steady-state concurrency probe behind the `probe_steady_state` tables,
@@ -1179,7 +1191,7 @@ unchanged in default mode, and existing full `pack_v6` files keep working.
 
 ## v1.3.0 (2026-12-09)
 
-Every end-to-end number below was measured on 6× DGX Spark from commit `4621a66` (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). It supersedes the earlier candidate run on `aebd6c1` (median TTFT `576 ms`, `128K` cold prefill `798.0 tok/s`), whose prefill decoded every compressed dense tensor into a scratch copy for each chunk; all `30` `quick` output hashes are identical between the two runs in both modes. Subsequent polish commits (`18a9384`..`v1.3.0`) fix the five audit items under Hardening and update documentation; `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions, and the `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels with the clamped L2 prefetch (no default-mode or decode kernel changed). Raw JSON: `results/kimi_fast_v130_*.json`; protocols and full tables: [docs/benchmarks.md](docs/benchmarks.md). `0` new `KIMI_*` env vars (still `39`).
+Every end-to-end number below was measured on 6× DGX Spark from commit `4621a66` (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). It supersedes the earlier candidate run on `aebd6c1` (median TTFT `576 ms`, `128K` cold prefill `798.0 tok/s`), whose prefill decoded every compressed dense tensor into a scratch copy for each chunk; all `30` `quick` output hashes are identical between the two runs in both modes. Subsequent polish commits (`18a9384`..`v1.3.0`) fix the five audit items under Hardening and update documentation; `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions, and the `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels with the clamped L2 prefetch (no default-mode or decode kernel changed). Raw JSON: `results/kimi_fast_v130_*.json`; protocols and full tables: [docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md). `0` new `KIMI_*` env vars (still `39`).
 
 **Upgrade requirement:** `v1.3.0` bumps the `StartupDigest` wire magic from `KIMIV815` to `KIMIV816` and sets DSpark W6 bit 24 in `sched_ready`, so a mixed `v1.2.0` / `v1.3.0` cluster fails closed at the startup handshake. Upgrade all 6 ranks together. The on-disk NVMe prefix cache key stays `KIMIV807` when `--turbo` is off.
 

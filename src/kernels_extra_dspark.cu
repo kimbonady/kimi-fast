@@ -788,7 +788,7 @@ void launch_add_routed_shared_residual_f32(__nv_bfloat16* dst_prefix, const __nv
 
 // ============================================================================
 // Sharded FP64 Philox4x32-10 Gumbel-Max Argmax (T == 0 greedy & T > 0 exact)
-// Matches sched_v7/seq_pool.cpp bit-for-bit using explicit IEEE-754 RN ops.
+// Matches sched/seq_pool.cpp bit-for-bit using explicit IEEE-754 RN ops.
 // ============================================================================
 namespace gumbel_detail {
 

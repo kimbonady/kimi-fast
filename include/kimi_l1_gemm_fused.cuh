@@ -6,7 +6,7 @@
 //     of lane (g, t) are the bytes kimi_mxfp8_prefill_gemm_kernel stages for row g, bytes 16 t .. 16 t + 15, and every
 //     output runs that kernel's m16n8k32 pair (kb0, kb1) per K = 64 step, in panel order, on identical operands, so
 //     the result is bit-identical (0 ULP) with it and with the prefill_v7 L1-direct GEMMs on the MXFP8 source.
-//   * l1f_v7_store: the per-warp shuffle permutation of repack_mxfp8_v7_kernel (prefill_v7/dense_mxfp8_v7.cu), so a
+//   * l1f_v7_store: the per-warp shuffle permutation of repack_mxfp8_v7_kernel (prefill/dense_mxfp8_v7.cu), so a
 //     rebuilt panel is written straight into the prefill_v7 repacked layout.
 //
 // A B producer Prod provides (per warp; `live` and every call except decode are warp-uniform / warp-collective):

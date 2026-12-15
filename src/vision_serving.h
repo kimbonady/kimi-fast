@@ -1,12 +1,12 @@
 #pragma once
 
 #include "vision_memory.h"
-#include "../comm_v5/vision_upload.h"
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm/vision_upload.h"
+#include "../comm/kimi_comm_v5.h"
 #include <atomic>
 #include "vision_patch_plan.h"
 #include "../include/kimi_prefix_images.h"
-#include "../vision_v1/kimi_vision.h"
+#include "../vision/kimi_vision.h"
 #include "../include/kimi_fast_batch.h"
 #include "../include/kimi_vision_inject.h"
 #include <algorithm>

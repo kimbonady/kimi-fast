@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-src = (Path(__file__).resolve().parents[1] / "prefill_v7/moe_prefill_v7.cu").read_text()
+src = (Path(__file__).resolve().parents[1] / "prefill/moe_prefill_v7.cu").read_text()
 start = src.index("template <uint32_t NT, uint32_t CAP>\n__device__ __forceinline__ void pf_mma_fp8_sub")
 dispatch = src[start:src.index("struct alignas(16) MoeFc1Fp8Bm80Smem", start)]
 start = src.index("constexpr uint32_t pf_fp8_perm_off")

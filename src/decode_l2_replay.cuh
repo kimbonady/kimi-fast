@@ -1,6 +1,6 @@
 #pragma once
 #include "decode_l2_prefetch.h"
-#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../comm/comm_ptx_v5.cuh"
 
 namespace kimi::decode_l2 {
 

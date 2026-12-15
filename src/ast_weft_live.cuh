@@ -499,29 +499,20 @@ cudaError_t ast_finch_launch(const uint8_t* xq, const uint8_t* xs, const Z2bSeg*
                       xq,xs,sp,K,d_state,explicit_m);
 }
 
-static_assert(KIMI_AST_JET==6 && (KIMI_AST_WEFT==3 || KIMI_AST_WEFT==4 ||
-              KIMI_AST_WEFT==11 || KIMI_AST_WEFT==12 ||
-              (KIMI_AST_WEFT>=13 && KIMI_AST_WEFT<=15)));
 static cudaError_t ast_weft_dispatch(const uint8_t* xq, const uint8_t* xs,
                                       const Z2bSeg* segs,uint32_t n,uint32_t k,
                                       const KimiStepState* state,uint32_t m,cudaStream_t st) {
-    constexpr bool prism=KIMI_AST_WEFT>=13 || (KIMI_AST_WEFT%2u)==0;
-    constexpr unsigned u=KIMI_AST_WEFT>=11?1u:2u;
+    constexpr bool prism=true;
+    constexpr unsigned u=1u;
     unsigned words=0;
     for(unsigned i=0;i<n;++i) words=words<segs[i].w.max_slice_words?segs[i].w.max_slice_words:words;
     // The old reader still covers long slices, misaligned escape bases and split packs.
     bool aligned=true;
     for(unsigned i=0;i<n;++i)aligned &= !z2b_mis(segs[i].w.esc,15u);
     if(aligned && words<=640u) {
-        if constexpr(KIMI_AST_WEFT==13)
-            return ast_finch_launch<4,1,4,1,7,0,1,0,648>(xq,xs,segs,n,k,state,m,st);
-        if constexpr(KIMI_AST_WEFT==14)
-            return ast_finch_launch<4,1,4,1,4,0,0,0,648>(xq,xs,segs,n,k,state,m,st);
-        if constexpr(KIMI_AST_WEFT==15) {
-            if(k==7168u)return ast_finch_launch<4,2,4,1,4,7168,1,0,648>(xq,xs,segs,n,k,state,m,st);
-            if(n==1u && k==3584u)return ast_finch_launch<4,2,4,1,4,3584,1,0,648>(xq,xs,segs,n,k,state,m,st);
-            if(n==1u && k==2048u)return ast_finch_launch<4,2,4,1,4,2048,1,0,648>(xq,xs,segs,n,k,state,m,st);
-        }
+        if(k==7168u)return ast_finch_launch<4,2,4,1,4,7168,1,0,648>(xq,xs,segs,n,k,state,m,st);
+        if(n==1u && k==3584u)return ast_finch_launch<4,2,4,1,4,3584,1,0,648>(xq,xs,segs,n,k,state,m,st);
+        if(n==1u && k==2048u)return ast_finch_launch<4,2,4,1,4,2048,1,0,648>(xq,xs,segs,n,k,state,m,st);
     }
     // The prefetch loop uses only the actual slice length. Both paths have room
     // for the final three padding words. K/256 is even for these three K.

@@ -156,9 +156,7 @@ uint64_t raw_bytes(const ConvTensor& t) {
 
 kimi_z2b::Z2bView view_of(const Cand& c) {
     auto v=kimi_z2b::z2b_view_from_blob(c.blob,c.plan.hdr);
-#if KIMI_AST_WEFT
     v.weft=kimi_z2b::z2b_weft_for(c.plan.hdr);
-#endif
     return v;
 }
 
@@ -216,10 +214,8 @@ bool encode_cands(std::vector<Cand>& cands, size_t c0, size_t c1, unsigned nt) {
         const Item& it = items[k];
         Cand& c = cands[it.c];
         if (it.g0 == ~0u) kimi_z2b::z2b_encode_meta(c.plan, c.t.s, c.host);
-#if KIMI_AST_WEFT
         else if(kimi_z2b::z2b_weft_for(c.plan.hdr))
             kimi_z2b::z2b_weft_groups(c.plan,c.t.w,c.host,it.g0,it.g1);
-#endif
         else              kimi_z2b::z2b_encode_groups(c.plan, c.t.w, c.host, it.g0, it.g1);
     });
     if (!enc_ok) return false;
@@ -230,10 +226,8 @@ bool encode_cands(std::vector<Cand>& cands, size_t c0, size_t c1, unsigned nt) {
                          c.layer, c.t.N, c.t.K);
             c.measured = false;
         }
-#if KIMI_AST_WEFT
         if(c.measured && kimi_z2b::z2b_weft_for(c.plan.hdr))
             kimi_z2b::z2b_weft_interleave(c.plan.hdr,c.host);
-#endif
     });
 }
 

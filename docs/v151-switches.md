@@ -142,7 +142,7 @@ The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitch
 
 Image pages (`KIMI_VISION`, `include/kimi_prefix_images.h`): the RAM prefix-cache and NVMe block keys of a page that
 intersects an image's injected rows also hash the span, the image's 128-bit content hash and the checksum of the
-loaded `vision.kimi`; every other page keeps the text key (`nvme_cache_v8/test_nvme_cache` pins the text chain). The
+loaded `vision.kimi`; every other page keeps the text key (`nvme_cache/test_nvme_cache` pins the text chain). The
 NVMe fingerprint has no vision field, so text entries stay shared between builds with and without vision, and a
 different vision pack misses only image pages. KDA checkpoints and partial tips that end inside an image span are not
 resumed. Vision builds also send the bootstrap hello magic `KIMICMVA` since `v1.7.0` (`KIMICMV7` in `v1.6.0`,
@@ -190,7 +190,7 @@ scheduler's refuses at the policy record instead of skipping or sending it.
 `KIMI_STEP_TRACE` claims no bit: rank 0 only writes the trace, and no decision reads it. `KIMI_HORIZON_CTX_BANDS`
 (needs `KIMI_POLICY_FILE`) claims none either: the record's `compiled` word and its band table carry it.
 
-## Decision policy (`sched_v7/sched_policy_version.h`)
+## Decision policy (`sched/sched_policy_version.h`)
 
 `SCHED_V7_DECISION_POLICY_VERSION` = low byte (the revision) + one bit per switch (bits 8..31). The `v1.6.0` revision
 is 18 with the wide-copy gate on and 19 with it off (n10's last round: a successful step sends no reservation vote);
@@ -231,7 +231,7 @@ bits. Without it a `v1.7.0` `--turbo` rank keeps `v1.6.1`'s `0x9c0000de` and sti
 `0x1c0000de`. The host test checks every combination of gate, serving switches, cap, copy policy, policy file and
 bit 31 for a distinct version. `KIMI_HORIZON_CTX_BANDS` and
 `KIMI_STEP_TRACE` claim no bit (see the startup records above). The adaptive wide-copy bet keeps its own compiled
-horizon pricing (`spec_boost_v7/wide_copy_policy.hpp`) whatever the policy file says; the record's `wide.*` section
+horizon pricing (`spec_boost/wide_copy_policy.hpp`) whatever the policy file says; the record's `wide.*` section
 stays reserved and zero. Every bit is assigned and the largest revision is now 253, so the next scheduling switch has
 to go into a record, as the policy file's knobs do.
 
@@ -294,7 +294,7 @@ Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_hos
 compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed, and
 `build/test_v8_batch --edv-special-guard` does the same for EDV.
 
-Prefill communication (`KIMI_PREFILL_COMM_OPT`, default 1 since `v1.7.0`, `comm_v5/prefill_comm_opt.h`) next to the
+Prefill communication (`KIMI_PREFILL_COMM_OPT`, default 1 since `v1.7.0`, `comm/prefill_comm_opt.h`) next to the
 `v1.6.0` DSA dispatch (`KIMI_PREFILL_DSA_THRESH`, strict cutoffs 8,192 / 32,768 / 32,768): the dispatch decides every
 path, and the branch's 16 x 128 DSA wire trim is only an alternative to one of them. For a sharded six-rank prefill
 pass ending at `end` tokens:
@@ -315,9 +315,9 @@ The other three changes (8-byte winning router records with the H0 send overlapp
 split-half MoE Down reduce-scatter with the H1 routed all-gather overlapped) apply at every length. The
 `KIMI_PREFILL_DSA_THRESH_CHECK` reference run uses the legacy dispatch for both. The host page tables of the prefix
 split are in the RAM plan as transport (outside the NVMe pool key). Host test `build/host/test_prefill_comm_opt`,
-GPU test `comm_v5/build/test_prefill_comm_opt` (six-rank single-GPU mesh).
+GPU test `comm/build/test_prefill_comm_opt` (six-rank single-GPU mesh).
 
-KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
+KDA WY prefill (`prefill/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
 `KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16
 path replaces the exact intra-chunk kernel that `KIMI_PREFILL_KDA_SMEM_OPT` optimises, so FP16 wins there.
 

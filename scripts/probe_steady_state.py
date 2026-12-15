@@ -33,7 +33,7 @@ is valid), with every wave under `waves` and every stream's speed per prompt und
 restores the original sets (the first C prompts, PROMPTS[:C], one wave per level): use it to reproduce numbers
 measured before v1.5.2, whose sets were nested and tiny (two prompts at C=2).
 
-Standard library only. This is the probe behind the `probe_steady_state` tables in docs/benchmarks.md;
+Standard library only. This is the probe behind the `probe_steady_state` tables in docs/notes/benchmarks-history.md;
 the window and step analysis is unchanged from the `v1.3.0` reference runs. Added afterwards: the command
 line, the stream checks, the window flags (the archived `v1.3.0` JSON files predate the flags) and the rotating
 prompt sets.

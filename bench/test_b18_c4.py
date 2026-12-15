@@ -11,8 +11,8 @@ def extract(file, begin, end):
     return text[i:text.index(end, i)]
 
 engine = "src/engine_batch.cu"
-sched = "sched_v7/batch_sched.cpp"
-history = extract("sched_v7/sched_v7.h", "typedef struct SchedDraftHistory", "// Global router IDs")
+sched = "sched/batch_sched.cpp"
+history = extract("sched/sched_v7.h", "typedef struct SchedDraftHistory", "// Global router IDs")
 cost = extract(sched, "const uint32_t* next_mask(", '\n}\n\nextern "C"')
 stock = extract(sched, "void sched_v7_waterfill(", "SchedAdaptivePlan sched_v7_adaptive_tree_budget")
 budget = extract(engine, "uint32_t k_alloc[DSPARK_MULTI_KV_SLOTS]", "#if KIMI_SPEC_STEP_LOG")

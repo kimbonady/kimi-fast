@@ -163,15 +163,15 @@ base64 -w0 image.png | jq -Rs '{messages:[{role:"user",content:[{type:"image_url
 | path | what it is |
 |---|---|
 | `front/` | The Rust server: OpenAI API, streaming, chat template, scheduler, `/metrics` |
-| `src/`, `kernels_v5/` | The engine itself: all 93 layers as CUDA kernels |
-| `prefill_v7/` | Fast prompt reading |
-| `comm_v5/` | Networking between the six Sparks over raw RDMA |
-| `ctx_v6/` | The context memory, split across the six Sparks |
-| `sched_v7/` | Running many requests at once, plus the prompt cache |
-| `dspark_tree/`, `spec_boost_v7/` | Speculative decoding: the drafter guesses ahead, the model checks |
-| `pack_v6/` | Pre-packed weights for a fast boot |
-| `vision_v1/` | The image encoder (vision tower) kernels and the `vision.kimi` loader |
-| `nvme_cache_v8/` | Optional prompt cache on disk |
+| `src/`, `kernels/` | The engine itself: all 93 layers as CUDA kernels |
+| `prefill/` | Fast prompt reading |
+| `comm/` | Networking between the six Sparks over raw RDMA |
+| `ctx/` | The context memory, split across the six Sparks |
+| `sched/` | Running many requests at once, plus the prompt cache |
+| `dspark_tree/`, `spec_boost/` | Speculative decoding: the drafter guesses ahead, the model checks |
+| `pack/` | Pre-packed weights for a fast boot |
+| `vision/` | The image encoder (vision tower) kernels and the `vision.kimi` loader |
+| `nvme_cache/` | Optional prompt cache on disk |
 | `bench/`, `results/` | Component tests and archived benchmark results |
 | `scripts/` | Cluster start/stop script, steady-state probe and CI checks |
 
@@ -180,12 +180,14 @@ base64 -w0 image.png | jq -Rs '{messages:[{role:"user",content:[{type:"image_url
 | file | contents |
 |---|---|
 | [docs/running.md](docs/running.md) | Building, launching, flags and repeating the benchmarks |
-| [docs/benchmarks.md](docs/benchmarks.md) | Every table, the method and comparisons between versions |
+| [docs/benchmarks.md](docs/benchmarks.md) | The `v1.8.0` tables, the method and the comparison with `v1.7.0` |
+| [docs/notes/benchmarks-history.md](docs/notes/benchmarks-history.md) | The tables of every earlier release |
 | [docs/realmark.md](docs/realmark.md) | Long-context agentic quality and multi-lane RealMark runs (default and `--turbo`) |
 | [docs/architecture.md](docs/architecture.md) | How the engine is put together |
 | [docs/quality.md](docs/quality.md) | What precision the engine runs at and how exactness is verified |
 | [docs/internals.md](docs/internals.md) | What the default mode and `--turbo` do under the hood |
 | [docs/glp.md](docs/glp.md) | Optional Weightless GLP activation projection |
+| [docs/notes/](docs/notes/) | Working notes on experiments and build switches |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## 🙏 Credits and license

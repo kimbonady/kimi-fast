@@ -30,8 +30,8 @@ def main():
         for policy in range(1, 7):
             binary = dest / f"policy-{policy}"
             sp.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1",
-                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Ispec_boost_v7/host_stubs",
-                    "-Iinclude", "-Isrc", "-Idspark_tree", "-Ispec_boost_v7", f"-DKIMI_B18_POLICY={policy}",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Ispec_boost/host_stubs",
+                    "-Iinclude", "-Isrc", "-Idspark_tree", "-Ispec_boost", f"-DKIMI_B18_POLICY={policy}",
                     "bench/test_b18_policy.cpp", "dspark_tree/dspark_verify_host.cpp", "-o", binary], check=True)
             sp.run([binary], check=True)
             for label, rows in traces.items():

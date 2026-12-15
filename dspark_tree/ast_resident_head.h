@@ -2,7 +2,7 @@
 #include <cstdint>
 
 #if KIMI_AST_STAGE_CREDIT
-#if KIMI_AST_STAGE_CREDIT!=1 || !KIMI_AST_STAGE_DRAFT
+#if KIMI_AST_STAGE_CREDIT!=1
 #error "Only account for a head staged before the replica vote"
 #endif
 struct DSparkTreeCtx;

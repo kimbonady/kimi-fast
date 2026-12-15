@@ -931,7 +931,7 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
     return ok5 ? 0 : 1;
 }
 
-// Engine wrapper of the C=1 adaptive horizon (spec_boost_v7/spec_horizon.hpp) on the static graph buckets with the
+// Engine wrapper of the C=1 adaptive horizon (spec_boost/spec_horizon.hpp) on the static graph buckets with the
 // default cost model. `kNoCap` is the largest tree the engine verifies, so only the policy limits the rows;
 // the row_cap cases check that the caller's cap (tree budget, remaining context, max_tokens) always wins.
 static bool test_c1_verify_budget() {
@@ -1122,7 +1122,7 @@ static TrimProbe* find_trim_probe(const SamGraceCtx* ctx) {
 extern "C" decltype(sam_grace_fuse_tree_skeleton_floor) __real_sam_grace_fuse_tree_skeleton_floor;
 extern "C" decltype(sam_grace_observe_path) __real_sam_grace_observe_path;
 
-// Batched fusion calls sam_grace_fuse_tree_skeleton_floor (spec_boost_v7/seq_sam.hpp), the C=1 path
+// Batched fusion calls sam_grace_fuse_tree_skeleton_floor (spec_boost/seq_sam.hpp), the C=1 path
 // sam_grace_fuse_tree: both are substituted for the probed contexts.
 static KimiFastStatus fake_trim_fusion(TrimProbe* p, DSparkDraftTree* tree, SamFuseStats* stats);
 #endif

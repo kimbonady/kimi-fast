@@ -14,8 +14,8 @@
 #endif
 #include "wide_copy_step.h"
 #include "batch_plan_digest.h"
-#include "../sched_v7/page_restore.h"
-#include "../sched_v7/tip_retry.h"
+#include "../sched/page_restore.h"
+#include "../sched/tip_retry.h"
 #include "engine_ctrl.h"
 #include "../include/kimi_prefill_dynk.cuh"
 #include "short_routed.cuh"
@@ -28,7 +28,7 @@
 #if KIMI_STEP_TRACE
 #include "kimi_trace.h"
 #endif
-#include "../comm_v5/comm_decode_v5.cuh"
+#include "../comm/comm_decode_v5.cuh"
 
 #include <cuda.h>
 #include <mutex>
@@ -4742,7 +4742,7 @@ KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
 
 #if KIMI_KDA_LINEAR_FAST_CHECK
 bool kda_linear_check_read_decode(unsigned long long* out);   // src/kernels_kda_mla.cu
-bool kda_linear_check_read_batched(unsigned long long* out);  // sched_v7/batched_kda_swap.cu
+bool kda_linear_check_read_batched(unsigned long long* out);  // sched/batched_kda_swap.cu
 #endif
 
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK

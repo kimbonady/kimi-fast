@@ -3,29 +3,22 @@
 #include <cstdint>
 #include <cmath>
 
-#ifndef KIMI_AST_RATE_TABLE
-#define KIMI_AST_RATE_TABLE 0
-#endif
-#ifndef KIMI_AST_RIDES
-#define KIMI_AST_RIDES 0
-#endif
 #ifndef KIMI_AST_DEC_SLAB
 #define KIMI_AST_DEC_SLAB 0
 #endif
-#if KIMI_AST_RIDES && defined(KIMI_AST_RIDES_OCC) && KIMI_AST_RIDES_OCC!=4
+#if defined(KIMI_AST_RIDES_OCC) && KIMI_AST_RIDES_OCC!=4
 #error "Short verify builds use the qualified RIDES occupancy"
 #endif
 #if KIMI_AST_DEC_SLAB && defined(KIMI_AST_SLAB_REGS) && KIMI_AST_SLAB_REGS!=64
 #error "Short verify builds use the qualified SLAB register limit"
 #endif
 namespace kimi::ast_rate {
-static_assert(KIMI_AST_RIDES>=0 && KIMI_AST_RIDES<=6);
 static_assert(KIMI_AST_DEC_SLAB>=0 && KIMI_AST_DEC_SLAB<=4);
 // Rank handshake, intentionally outside the NVMe fingerprint. No wire format
 // or target arithmetic changes. Reserve bits 12..24 for the optional RAM fix.
-constexpr uint32_t kernels=(uint32_t(KIMI_AST_RIDES)<<25) | (uint32_t(KIMI_AST_DEC_SLAB)<<28);
+constexpr uint32_t kernels=(4u<<25) | (uint32_t(KIMI_AST_DEC_SLAB)<<28);  // RIDES 4
 constexpr uint32_t kernel_tag=kernels ? kernels | (1u<<31) : 0u;
-constexpr unsigned variant=KIMI_AST_RATE_TABLE;
+constexpr unsigned variant=2;
 static_assert(variant<=4);
 constexpr bool exact=variant>=3;
 // Measured (PRC) median microseconds for 1..12 active rows under the standard

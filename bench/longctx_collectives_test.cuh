@@ -1,6 +1,6 @@
 #pragma once
 #include "../src/longctx_collectives.cuh"
-#include "../sched_v7/sched_page.h"
+#include "../sched/sched_page.h"
 
 namespace ctrl_test {
 constexpr uint32_t ranks = 6, keep = 2048;

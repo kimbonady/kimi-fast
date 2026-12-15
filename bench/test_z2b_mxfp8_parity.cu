@@ -21,7 +21,7 @@
 //                                                   the first real tensor of each benchmark class
 //   --plans: also time every valid non-default plan (tuning aid).
 // pack_v6 constants must be declared before kimi_fast.h defines same-named macros.
-#include "../pack_v6/kimi_pack_v6.h"
+#include "../pack/kimi_pack_v6.h"
 #include "kimi_kernels.cuh"
 #include "kimi_z2b_mxfp8_cuda.h"
 #include "z2b_mxfp8_synth.h"

@@ -2,8 +2,8 @@
 
 #include "wide_copy_step.h"
 #include "engine_ctrl.h"
-#include "../comm_v5/kimi_comm_v5.h"
-#include "../sched_v7/tip_retry.h"
+#include "../comm/kimi_comm_v5.h"
+#include "../sched/tip_retry.h"
 #include <algorithm>
 
 namespace kimi::ctrl {

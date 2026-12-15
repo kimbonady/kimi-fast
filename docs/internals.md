@@ -275,7 +275,7 @@ cost (`75.3 ms` at `M=6` plus `4.05 ms` per row, fitted on the `v1.3.0 --turbo` 
   (`sched_v7_seq_disable_prefix_publish`). No other request can reuse state derived from that draft tree.
 - Blocks the request registered earlier stay valid.
 - The mark survives `C=1` / `C>1` transitions and clears only when the sequence slot is released
-  (`sched_v7/test_sched_v7` Test 7).
+  (`sched/test_sched_v7` Test 7).
 
 ### Numbers
 
@@ -359,7 +359,7 @@ IDs at startup, so `--turbo` needs those IDs at init (`kimi_fast_init_edv_specia
 RealMark lane 1 in `--turbo`, guard on: off `972.9` points (`472.2 s`); fixed `80 / 75 / 70 / 60%`
 `971.4 / 979.6 / 981.7 / 982.0`; adaptive `993.5` (`460.2 s`), `992.1` (`460.9 s`) on the release candidate and
 `985.3` (`464.9 s`) on `af23458`. Quality
-check `30/30` at every setting. Full table: [benchmarks.md](benchmarks.md#v160-results).
+check `30/30` at every setting. Full table: [benchmarks.md](notes/benchmarks-history.md#v160-results).
 
 ---
 
@@ -380,7 +380,7 @@ tile.
   with decode and prefill rows, which used to fall back to the prefill kernels.
 - `KIMI_WIDE_DECODE_FAST` was off in `v1.5.1` because the steady-state probe showed fewer tokens per step at 2
   streams. That drop came from one prompt of the probe's old two-prompt set; in `v1.5.2`, `speedbench load` gained
-  `+1.6%` to `+11.3%` total tok/s at 1 to 16 streams ([benchmarks.md](benchmarks.md#v152-results)).
+  `+1.6%` to `+11.3%` total tok/s at 1 to 16 streams ([benchmarks.md](notes/benchmarks-history.md#v152-results)).
 - The shared expert MLP applies each weight tile to every 8-row group.
 - The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
 - The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
@@ -410,7 +410,7 @@ The C batch API supports up to 64 target rows per step.
 - Each logprob-enabled stream contributes a single target row to a mixed batch.
 - At `C=2..16` each stream's drafted rows also hold its own SAM / skeleton-SAM continuation where it scores higher
   than the DSpark rows it replaces (the `C=1` fusion, at the rows the waterfill allotted, never more). Every scheduler
-  sequence owns that index (`spec_boost_v7/seq_sam.hpp`, committed tokens only); the `C=1` path uses the same one, so
+  sequence owns that index (`spec_boost/seq_sam.hpp`, committed tokens only); the `C=1` path uses the same one, so
   a return to `C=1` appends only the tokens committed since, instead of re-ingesting the whole history.
   `make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0` restores DSpark-only batched rows and the rebuilt `C=1` session
   (speed A/B only; the builds differ in StartupDigest `opt_flags` bit 10 and do not boot together).
@@ -426,7 +426,7 @@ step of up to `64` rows. That step is a bet: if the model leaves the copy early,
 computed for nothing. `v1.5.2` always bet the full legal width (limited by the page, the context and `max_tokens`),
 but above about `20K` tokens of context such bets rarely keep more than about `31` tokens.
 
-**The policy** (`KIMI_WIDE_COPY_ADAPTIVE`, default on since `v1.6.0`, `spec_boost_v7/wide_copy_policy.hpp`). For each
+**The policy** (`KIMI_WIDE_COPY_ADAPTIVE`, default on since `v1.6.0`, `spec_boost/wide_copy_policy.hpp`). For each
 sequence the engine estimates how many tokens a bet would keep, from that sequence's recent kept lengths (a survival
 estimate blended with priors for the context band), and prices each candidate width (`24`, `32`, `40`, `48` or `64`
 rows) with a step-cost table by row count and context band (below `2,048`, below `20,480`, and above). It places the
@@ -457,8 +457,8 @@ per-kernel spill counts with the existing build flags.
 set -o pipefail
 make -B -j4 all build/test_v8_batch 2>&1 | tee /tmp/wide-verify-build.log
 make -j4 test-unit-build 2>&1 | tee -a /tmp/wide-verify-build.log
-./spec_boost_v7/test_wide_copy
-./sched_v7/test_sched_v7
+./spec_boost/test_wide_copy
+./sched/test_sched_v7
 ./build/test_wide_single_read
 KIMI_FAST_LAYERS=4 ./build/test_v8_batch --wide
 KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/test_v8_batch --wide
@@ -524,7 +524,7 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
   `pdl_launch_dependents`) overlaps back-to-back kernels across `M <= 16` graphed decode chains (`launch_pdl_if`).
   Wide eager verify kernels (`M = 17..64`, tiled Z2B and multi-tile MXFP8) compile PDL out and use plain launches so
   `C=16` (`B=48`) carries zero PDL overhead.
-- **HBM `comm_v5` control and credit path (`comm_v5/comm_decode_v5.cu`, `comm_v5/comm_proxy_v5.cpp`):** decode
+- **HBM `comm_v5` control and credit path (`comm/comm_decode_v5.cu`, `comm/comm_proxy_v5.cpp`):** decode
   `work_tail` and slot credit rings move to GPU HBM with formal PTX acquire/release chains, trimming sys-scope wait
   overhead alongside wider `c_ms` (`16` CTAs, up to `50` rows/call), `c_attn` (`12` CTAs), and `c_aux` (`25` rows/call)
   collectives and per-node priority captured graphs (`cudaGraphInstantiateFlagUseNodePriority`).
@@ -540,7 +540,7 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
 
 ## Verify-horizon cost model
 
-**In short:** the `C=1` verify horizon (`spec_boost_v7/spec_horizon.hpp`) chooses how many rows of the draft tree the
+**In short:** the `C=1` verify horizon (`spec_boost/spec_horizon.hpp`) chooses how many rows of the draft tree the
 target verifies by maximizing modeled tokens per millisecond. The cost model is a build setting.
 
 - The modeled step time for `m` rows is `step_ms + (launch_rows(m) - launch_rows(6)) * row_ms`, where `launch_rows`
@@ -556,7 +556,7 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 - The exact bit patterns of the four constants are part of the startup agreement, so builds with different values
   refuse to start together, and the rejecting rank names `horizon_step_ms_bits` and `horizon_row_ms_bits`
   ([Startup agreement](#startup-agreement)).
-- `spec_boost_v7/test_spec_horizon_host` pins the default model's decision table and checks that only the ratio
+- `spec_boost/test_spec_horizon_host` pins the default model's decision table and checks that only the ratio
   `row_ms / step_ms` matters; `make test-host-horizon-variant` builds the host tests with another pair.
   `./test_spec_horizon_host --table STEP_MS ROW_MS` prints how another pair would change the choices.
 
@@ -569,12 +569,10 @@ The top-level Makefile combines two sets of build settings in `v1.8.0`.
 - The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
   The final row covers `KIMI_PREFILL_COMM_OPT`, which is on since `v1.7.0`.
 - For a standard prefill build, a plain `make` passes `KIMI_180_DEFAULTS` from the top-level Makefile.
-  It holds the 24 flags of the `v1.7.0` profile, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
-  The `v1.7.0` flags select the projection and KDA kernels, the routed expert layout, the draft proposal and
-  verification schedules, the RAM cache page bindings and the router memory plan.
-  `make KIMI_PROFILE=170` passes `KIMI_170_DEFAULTS` only.
-  Use [a clean build](running.md#release-build-settings) to switch profiles.
-  `KIMI_PREFILL_V7=0` omits both profiles. Passing `EXTRA_CXXFLAGS=` also omits them.
+  It holds 12 flags from `v1.7.0`, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
+  The `v1.7.0` flags select the KDA and expert prefill kernels, the short verify kernels and the router memory plan.
+  The other 12 flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+  `KIMI_PREFILL_V7=0` omits the profile. Passing `EXTRA_CXXFLAGS=` also omits it.
   Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
 
 The 14 flags added in `v1.8.0`. Each switch is off in its own header, so `-D<NAME>=0` after the
@@ -589,12 +587,12 @@ profile turns it off again. All six ranks must agree on them at startup.
 | `KIMI_T18_RIDES=1` | `--turbo` | Short one-stream steps use a W6 expert Down with programmatic dependent launch and a BF16 router grid |
 | `KIMI_TL18=1` | `--turbo` | One-stream long-context steps overlap the MLA projections with DSA scoring and the remote KV gather |
 | `KIMI_TM18=1` | `--turbo` | A follow-up of 257 to 1,536 tokens after a cached prefix of at least 2,048 tokens runs as one merged prefill pass when its checks pass. Otherwise it falls back to the earlier plan |
-| `KIMI_P18_ROUTER=1`, `KIMI_P18_SHARED=1`, `KIMI_P18_SHARED_CAP=92` | `--turbo` | Prefill replicates the router prefix and shared expert weights, with a page-bounded shared prefix when memory is short ([details](p18_shared.md)) |
+| `KIMI_P18_ROUTER=1`, `KIMI_P18_SHARED=1`, `KIMI_P18_SHARED_CAP=92` | `--turbo` | Prefill replicates the router prefix and shared expert weights, with a page-bounded shared prefix when memory is short ([details](notes/p18_shared.md)) |
 | `KIMI_MC18=1` | `--turbo` | Full prefill replicas can also use the cacheable GB10 reserve and budgeted host memory |
-| `KIMI_P18_FP8=9` | `--turbo` | The FP8 expert prefill converts compressed weights to E4M3 directly and fuses the activation preparation ([details](p18.md)) |
+| `KIMI_P18_FP8=9` | `--turbo` | The FP8 expert prefill converts compressed weights to E4M3 directly and fuses the activation preparation ([details](notes/p18.md)) |
 | `KIMI_KDA18=1` | `--turbo` | The FP16 KDA prefill reuses chunk-local scratch memory |
 
-Other switches from the 1.8 cycle stay off and are described in [1.8 build switches and experiments](integration-1.8.md).
+Other switches from the 1.8 cycle stay off and are described in [1.8 build switches and experiments](notes/integration-1.8.md).
 
 The [switch reference](v151-switches.md) covers the earlier startup and cache settings.
 
@@ -602,39 +600,39 @@ The [switch reference](v151-switches.md) covers the earlier startup and cache se
 |---|---|---|---|
 | `KIMI_MLA_SMEM_PITCH17` | MLA attention stages the key latent at a padded `20`-float pitch (`include/kimi_mla_smem.cuh`) | yes | — |
 | `KIMI_MLA_KEY_TILES` | MLA attention stages `16` keys per barrier pair with double-buffered `cp.async`, only for 16-byte aligned key rows (`include/kimi_mla_key_tiles.cuh`) | yes | — |
-| `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE` | strided DSA scorer: keys in registers, `64` keys per step with each reduction node added once (`ctx_v6/dsa_indexer.cu`) | yes | — |
+| `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE` | strided DSA scorer: keys in registers, `64` keys per step with each reduction node added once (`ctx/dsa_indexer.cu`) | yes | — |
 | `KIMI_UNION_BITMAP` | long-context key union by bitmap and popcount compaction, `+2.2 MB` per rank; falls back to the sorted union if the bitmap cannot be allocated (`src/uu_bitmap.h`) | yes | readiness vote on setup failure |
 | `KIMI_KDA_LINEAR_FAST` | a linear-chain verify tree gets its KDA op list from one warp vote (`include/kimi_kda_tree_dfs.cuh`) | yes | — |
 | `KIMI_KDA_DECODE_OPT` | `256`-thread split-chain decode KDA and commit log (`include/kimi_kda_tree_dfs_opt.cuh`) | yes | — |
-| `KIMI_PREFILL_KDA_SMEM_OPT` | prefill KDA intra-chunk kernel in `48 KiB`, two blocks per SM (`prefill_v7/kda_wy_v7.cu`) | yes | — |
-| `KIMI_PREFILL_DOWN_TRANSPOSED` | prefill MoE Down writes fixed-point updates as `128 B` token-row segments (`prefill_v7/moe_prefill_v7.cu`) | yes | — |
+| `KIMI_PREFILL_KDA_SMEM_OPT` | prefill KDA intra-chunk kernel in `48 KiB`, two blocks per SM (`prefill/kda_wy_v7.cu`) | yes | — |
+| `KIMI_PREFILL_DOWN_TRANSPOSED` | prefill MoE Down writes fixed-point updates as `128 B` token-row segments (`prefill/moe_prefill_v7.cu`) | yes | — |
 | `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED`, `KIMI_DSPARK_EPILOGUE_FUSED` | drafter step: context K/V in the block's projection call, tiled window attention, fused residual add and norm (`dspark_tree/dspark_step_variants.h`) | yes | — |
 | `KIMI_C1_RESIDUAL_FUSED` | one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues (`src/c1_residual_fusion.h`) | yes | — |
 | `KIMI_C1_SHORT_UNFUSED` | short one-stream FP32 steps (up to `12` rows, `2,048` tokens) fold the top-16 experts before the all-reduce (`include/kimi_kernels.cuh`) | yes | — |
 | `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
-| `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
+| `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
 | `KIMI_MLA_LOCAL_MIRROR` | each rank keeps a local copy of the committed MLA rows of one sequence of `2,304` to `32,768` tokens (`16,384` without `KIMI_MLA_MIRROR_COMPACT`), so the one-stream pass needs no gather (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1`; bounds in `mla_mirror_window` |
 | `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | default mode only: prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
 | `KIMI_IRLS_FIRST_REFIT=24` | default mode only: the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
 | `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC` | `--turbo` only: tensor-core MLA attention; tensor-core DSA scoring up to `65,536` local keys (`include/kimi_turbo_tc.h`) | default mode unchanged | `config_flags` bits `11` / `12`, effective `sched_ready` bits `1` / `16` |
-| `KIMI_TURBO_KDA_FP16` | `--turbo` only: single-pass FP16 KDA prefill (`prefill_v7/kda_wy_v7.cuh`) | default mode unchanged | `config_flags` bit `13`, effective `use_prefill_v7` bit `24` |
-| `KIMI_TURBO_PREFILL_FP8` | `--turbo` only: FP8 routed-MoE FC1 in prefill (`prefill_v7/moe_prefill_v7.cu`) | default mode unchanged | `config_flags` bits `8..10`, effective `use_prefill_v7` bits `22..23` |
+| `KIMI_TURBO_KDA_FP16` | `--turbo` only: single-pass FP16 KDA prefill (`prefill/kda_wy_v7.cuh`) | default mode unchanged | `config_flags` bit `13`, effective `use_prefill_v7` bit `24` |
+| `KIMI_TURBO_PREFILL_FP8` | `--turbo` only: FP8 routed-MoE FC1 in prefill (`prefill/moe_prefill_v7.cu`) | default mode unchanged | `config_flags` bits `8..10`, effective `use_prefill_v7` bits `22..23` |
 | `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV` | `--turbo` only: one wide BF16-wire `c_ms` call; Foveated-EDV in batched steps | default mode unchanged | `config_flags` bits `5` / `6` with `--turbo` |
 | `KIMI_L2_PF_WIDE` | warps that wait in a decode collective prefetch the next attention weights into L2 (up to `8 MiB`, `src/decode_l2_prefetch.h`) | yes | — |
 | `KIMI_WIDE_DECODE_FAST` | verify steps of `17..64` rows run the decode kernels with the narrow path's per-row arithmetic ([wide steps](#how-a-wide-step-works)) | no: rows of wide steps change | `use_prefill_v7` bit `4` (NVMe key) |
-| `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS` | the replicated-router prefill gather keeps only each rank's own candidate rows (`comm_v5/router_rows.h`) | yes | `switch_flags` bit `9` |
-| `KIMI_PREFILL_KDA_L2` | KDA prefill in `192`-row WY slabs that fit in L2, aligned to the `64`-token chunks (`prefill_v7/kda_wy_v7.cuh`) | yes | — |
+| `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS` | the replicated-router prefill gather keeps only each rank's own candidate rows (`comm/router_rows.h`) | yes | `switch_flags` bit `9` |
+| `KIMI_PREFILL_KDA_L2` | KDA prefill in `192`-row WY slabs that fit in L2, aligned to the `64`-token chunks (`prefill/kda_wy_v7.cuh`) | yes | — |
 | `KIMI_STATIC_ROW_FUSE` | fused decode kernels: the three MLA input norms in one kernel, the AttnRes buffer cleared inside the AttnRes norm kernel (chains `2` and `3`, `include/kimi_kernels.cuh`) | yes | — |
 | `KIMI_REPL_HEAD_DEMOTE` | cached replicated head pages of long sequences are demoted when they finish; admission charges strict head owners | cache placement and admission only, no NVMe bit | decision-policy bit `26` |
 | `KIMI_PARTIAL_TIP_CACHE` | up to four released partial pages and their KDA state are kept, so a prefix hit can end inside a page | no: other cached prefix state | decision-policy bit `27`, `switch_flags` bit `12` (NVMe key) |
 | `KIMI_COALESCE_COLD_PREFIX` | requests that share an uncached prefix capture shared KDA boundaries and retry when the producer's prefill completes | scheduling only, no NVMe bit | decision-policy bit `28` |
-| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above `8,192` tokens and enables shard or slab pruning above `32,768` keys; exact selector `8,192` / `32,768` / `32,768` (`prefill_v7/dsa_dispatch.h`) | yes | `switch_flags` bits `27` / `28`, threshold record |
+| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above `8,192` tokens and enables shard or slab pruning above `32,768` keys; exact selector `8,192` / `32,768` / `32,768` (`prefill/dsa_dispatch.h`) | yes | `switch_flags` bits `27` / `28`, threshold record |
 | `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: draft rows on layers `9..84` keep the experts that hold a per-sequence adaptive `85..60 %` (start `75 %`) of their post-EDV gate mass (`include/kimi_decode_dynk.h`); rows at and after control tokens stay exact (`src/edv_special.h`) | default mode unchanged | `switch_flags` bit `16`, effective bits `17..26` (NVMe key with `--turbo`), control-token bitmap |
 | `KIMI_MLA_MIRROR_COMPACT`, `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` | two-tier mirror: Tier 0 (to `16,384` tokens) shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; Tier 1 (to `32,768`) borrows prefill storage or is allocated on demand after a vote of all ranks (`864 MiB`), and decode falls back to the row cache if the vote fails | yes | `switch_flags` bit `29` |
-| `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the pack of a rank whose memory plan fits the tower (since `v1.7.0` the agreed rank with the most free memory; rank 0 when only it has the file), otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMVA` (`v1.6.0`: `KIMICMV7`), pack and budget gather, tower election and vote at startup |
-| `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost_v7/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
-| `KIMI_PREFILL_COMM_OPT` | prefill wire: replicated and current-chunk pages leave the prefix KV gather, 8-byte winning router records with the first half's send overlapped, slot-aligned ping-pong split, split-half MoE Down reduce-scatter with the second half's routed all-gather overlapped (`comm_v5/prefill_comm_opt.h`); the DSA dispatch above keeps its paths ([v151-switches.md](v151-switches.md)) | yes | `switch_flags` bit `31`, `opt_flags` bit `30` |
+| `KIMI_VISION` | image input built in (`vision/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the pack of a rank whose memory plan fits the tower (since `v1.7.0` the agreed rank with the most free memory; rank 0 when only it has the file), otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMVA` (`v1.6.0`: `KIMICMV7`), pack and budget gather, tower election and vote at startup |
+| `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
+| `KIMI_PREFILL_COMM_OPT` | prefill wire: replicated and current-chunk pages leave the prefix KV gather, 8-byte winning router records with the first half's send overlapped, slot-aligned ping-pong split, split-half MoE Down reduce-scatter with the second half's routed all-gather overlapped (`comm/prefill_comm_opt.h`); the DSA dispatch above keeps its paths ([v151-switches.md](v151-switches.md)) | yes | `switch_flags` bit `31`, `opt_flags` bit `30` |
 
 With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens (`432 MiB` per rank);
 `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` then extends it to `32,768` tokens for another `432 MiB` per rank (at `32K`
@@ -741,7 +739,7 @@ order, or a decision every rank must take identically is in it as a named field 
 
 ### Decision-policy version
 
-`SCHED_V7_DECISION_POLICY_VERSION` (`sched_v7/sched_v7.h`) changes whenever the scheduler or the engine takes a
+`SCHED_V7_DECISION_POLICY_VERSION` (`sched/sched_v7.h`) changes whenever the scheduler or the engine takes a
 different decision for the same inputs (eviction, checkpoint reclaim, prefill slices, which verify shapes run), even
 when the stored KV and KDA formats are unchanged:
 
@@ -789,7 +787,7 @@ that runs alone drafts the same way whatever the server handled before it.
   steps (and at least `6` observations), then every `100`. Both are part of the startup agreement
   (`dspark_irls_variant`, plus a record with the exact short-prompt prior).
 - **Copy index.** Each sequence owns a SAM and a skeleton SAM over its committed tokens only
-  (`spec_boost_v7/seq_sam.hpp`, `spec_boost_v7/session_history.hpp`); every query appends the pending root explicitly.
+  (`spec_boost/seq_sam.hpp`, `spec_boost/session_history.hpp`); every query appends the pending root explicitly.
   The skeleton is ingested token by token with rebuilds at absolute positions, so the index is a pure function of the
   committed tokens: a cold run and a run after a prefix-cache hit query identical contents. After a hit the cached
   prefix is ingested on a helper thread while the first prefill pass runs (the history takes every cached token, the
@@ -798,11 +796,11 @@ that runs alone drafts the same way whatever the server handled before it.
   queries held until the index has caught up.
 - **Drafting after a shared step.** A step shared with another request used to drop the `C=1` drafter for the rest of
   the decode. On the first step back the drafter now restarts with an empty context at the committed position and
-  refills from the sequence's own accepted taps (`spec_boost_v7/c1_draft_prime.hpp`).
+  refills from the sequence's own accepted taps (`spec_boost/c1_draft_prime.hpp`).
 - **Wide-copy gate.** A copy proposal longer than `16` rows becomes one wide `17..64`-row verify step only once the
   committed tail has followed the copy's source for `copy_gate_min_match = 16` tokens (index copies: the text before
   the source; SAM copies: the match length). Until then the step stays narrow and the next step asks again. The gate
-  reads the committed tokens only, so it needs no state of its own (`spec_boost_v7/copy_index.hpp`). The batch arena
+  reads the committed tokens only, so it needs no state of its own (`spec_boost/copy_index.hpp`). The batch arena
   wide steps run on is reserved at boot, so whether a copy runs wide does not depend on earlier traffic.
 - **What still differs between runs:** the drafter keeps no taps for a cached prefix, so after a prefix-cache hit it
   drafts differently from a cold run of the same prompt; and when the KV pool cannot reserve a full step, the `C=1`
@@ -818,7 +816,7 @@ forward pass.
 
 - **A lone prefill yields.** The single-sequence prefill (`exec_batch_c1_fast_prefill`) returns to the scheduler after
   every chunk that ends on a page boundary, with the sequence still prefilling. The chunk plan is a pure function of
-  the position, the prompt length and the engine's chunk bounds (`sched_v7/prefill_plan.h`), so an undisturbed prompt
+  the position, the prompt length and the engine's chunk bounds (`sched/prefill_plan.h`), so an undisturbed prompt
   runs exactly the chunks, kernels and prefix-cache publication points it ran before. Each call ends with one status
   exchange after writeback and finalize on every rank.
 - **The working-state stamp.** Between two calls the single-sequence working state (KDA and conv scratch, context
@@ -828,7 +826,7 @@ forward pass.
   every rank. A start inside a page (after another path advanced the sequence by a few tokens) ends its chunk at a page
   boundary, so every completed block is still published.
 - **The slice rule.** With several sequences prefilling, one at a time gets a slice (one chunk of its prompt) with
-  decode steps of the others in between. The choice is a pure function (`sched_v7/prefill_pick.h`): a sequence that
+  decode steps of the others in between. The choice is a pure function (`sched/prefill_pick.h`): a sequence that
   has watched `8` slices go to others is overdue and the one that waited longest goes first; otherwise the one with the
   fewest remaining prompt tokens goes first; ties go to the lower sequence id. The caller's order does not matter. A
   candidate refused before the forward pass (no pages or KDA root) is skipped for this step and ranks last for the
@@ -896,7 +894,7 @@ old thresholds is Neon's.
 - **The paths.** One-stage selection scores every key and selects once. Two-stage selection first finds a certified
   threshold from a seed set, then selects in one filtered pass. Shard and slab pruning skip whole pages whose score
   bound lies below the threshold. All of them return the exact top `2,048`.
-- **The thresholds** (`KIMI_PREFILL_DSA_THRESH`, default `1`, `prefill_v7/dsa_dispatch.h`; strict, length > cutoff):
+- **The thresholds** (`KIMI_PREFILL_DSA_THRESH`, default `1`, `prefill/dsa_dispatch.h`; strict, length > cutoff):
 
   | | `v1.5.2` | `v1.6.0` |
   |---|---:|---:|
@@ -1025,7 +1023,7 @@ Measured on the same process before and after the pool ran out: `63.5 → 59.2 t
   whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
   pages, including pages restored from the NVMe cache.
 - Scheduler decision-policy revision `18` (`19` with the wide-copy gate off), `118` / `119` with any of the serving
-  switches on, and `222` / `223` in the `v1.6.0` default build, where adaptive wide-copy bets add `104`. `sched_v7/test_repl_head_sched_host.cpp`
+  switches on, and `222` / `223` in the `v1.6.0` default build, where adaptive wide-copy bets add `104`. `sched/test_repl_head_sched_host.cpp`
   runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
   rank-identical results after a mixed load.
 
@@ -1056,7 +1054,7 @@ kernels and the injection primitive are by Neon.
    (libpng, or the vendored `stb_image` with EXIF orientation), resizes it to a grid of `14x14`-pixel patches and
    renders one `<|media_pad|>` placeholder token per output row (`2x2` patches merge into one row). The decoded
    patches of requests in flight are capped at `512 MiB`.
-2. **Tower.** Rank 0 runs the tower (`27` layers, BF16, `vision_v1/`, using cuBLAS) and the projector, which maps each
+2. **Tower.** Rank 0 runs the tower (`27` layers, BF16, `vision/`, using cuBLAS) and the projector, which maps each
    row to the text model's `7,168`-wide embedding. One image request at a time owns the tower.
 3. **Injection.** Before prefill, rank 0 broadcasts the projected rows, and every rank writes them into the embeddings
    at the placeholder positions (`include/kimi_vision_inject.h`). The rest of prefill and decode is the text path.

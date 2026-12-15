@@ -1,7 +1,7 @@
 #pragma once
 #include "../include/kimi_prefix_images.h"
 #include "../include/kimi_fast_batch.h"
-#include "../vision_v1/kimi_vision.h"
+#include "../vision/kimi_vision.h"
 
 namespace kimi::vision {
 

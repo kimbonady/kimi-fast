@@ -1,8 +1,8 @@
 #pragma once
 
-#include "../comm_v5/comm_prefill_v5.cuh"
+#include "../comm/comm_prefill_v5.cuh"
 #include "prefill_slots.h"
-#include "../prefill_v7/moe_prefill_v7.cuh"
+#include "../prefill/moe_prefill_v7.cuh"
 #include "../include/kimi_kernels.cuh"
 
 namespace kimi_prefill_v7 {

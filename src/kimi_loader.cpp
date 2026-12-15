@@ -5,7 +5,7 @@
 #if KIMI_DSPARK_FC_W6A8
 #include "../dspark_tree/dspark_kernels.cuh"
 #endif
-#include "../kernels_v5/kda_mla_v5.cuh"
+#include "../kernels/kda_mla_v5.cuh"
 
 #include <cuda.h>
 #include <algorithm>

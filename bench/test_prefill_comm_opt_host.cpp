@@ -1,6 +1,6 @@
 // bench/test_prefill_comm_opt_host.cpp — Host unit test for KIMI_PREFILL_COMM_OPT (no GPU).
-#include "../comm_v5/prefill_comm_opt.h"
-#include "../prefill_v7/dsa_threshold.h"
+#include "../comm/prefill_comm_opt.h"
+#include "../prefill/dsa_threshold.h"
 
 #include <algorithm>
 #include <cfloat>

@@ -53,11 +53,11 @@
 #include "s18_shared.h"
 #include "edv_special.h"
 #include "decode_pipeline_layout.h"
-#include "../prefill_v7/moe_down_plan.h"
+#include "../prefill/moe_down_plan.h"
 #include "profile_schedule.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
-#include "../sched_v7/sched_policy_version.h"
+#include "../sched/sched_policy_version.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1605,7 +1605,7 @@ static void test_switch_bits() {
     CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
     CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a build without the variants is not 0");
 
-    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 18 / 19 with every
+    // Decision-policy version: one table for every package (sched/sched_policy_version.h). 18 / 19 with every
     // policy switch off.
     CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 18u, "all-off policy version with the wide-copy gate");
     CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 19u, "all-off policy version without the wide-copy gate");

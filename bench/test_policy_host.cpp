@@ -258,7 +258,7 @@ void test_hash_and_diff() {
     std::free(buf);
 }
 
-// ---- Horizon decisions: the corpus of spec_boost_v7/test_spec_horizon_host.cpp. ----
+// ---- Horizon decisions: the corpus of spec_boost/test_spec_horizon_host.cpp. ----
 DSparkDraftTree tree_from_paths(const std::vector<float>& paths, float c0, float c1, float c2) {
     DSparkDraftTree t{};
     t.beam_passes_used = 1u;

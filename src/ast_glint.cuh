@@ -39,13 +39,11 @@ static inline void launch(KimiEngine& e,const Fp8Seg* segs,unsigned n,unsigned r
         return err==cudaSuccess;
     };
     auto gemv=[&](const Fp8Seg* seg,unsigned count,cudaStream_t s) {
-#if KIMI_AST_JET
         // Preserve the host thread's scope. Permit the existing reader
         // on the side stream only for this exact short tree.
         const auto outer=ast_jet_tag();
         AstJetScope scope(outer.stream==st && outer.state==state && outer.rows==rows ?
                           AstJetTag{s,state,rows} : AstJetTag{});
-#endif
         if(!launch_mxfp8_gemv_multi(x,xs,seg,count,KIMI_HIDDEN,state,rows,nullptr,s,false))
             latch_launch_error(cudaErrorLaunchFailure);
     };
