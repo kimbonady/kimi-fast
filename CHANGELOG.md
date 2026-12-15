@@ -57,6 +57,16 @@ boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that ru
 
 ---
 
+## Unreleased
+
+Cleanup before `v1.8.1`. The release library has the same device code as `v1.8.0`.
+
+- `make KIMI_PROFILE=170` and `KIMI_180_TRIAL` are gone. A plain `make` builds the release configuration.
+- Twelve build flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+- Working notes and the benchmark tables of earlier releases moved to `docs/notes/`.
+
+---
+
 ## v1.8.0 (2026-12-14)
 
 On six DGX Sparks the 30-prompt quick test reached a median of **38.50 tok/s** by default

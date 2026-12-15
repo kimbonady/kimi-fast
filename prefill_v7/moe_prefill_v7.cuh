@@ -194,7 +194,7 @@ enum MoeDownPlan : uint32_t {
 #ifndef KIMI_AST_ZPACK
 #define KIMI_AST_ZPACK 0
 #endif
-#if KIMI_AST_ZPACK && (!KIMI_AST_DOWN_DZIP || KIMI_AST_RS_SIDE)
+#if KIMI_AST_ZPACK && !KIMI_AST_DOWN_DZIP
 #error "Use this variant of KIMI_AST_ZPACK with DZIP on the main stream only"
 #endif
 

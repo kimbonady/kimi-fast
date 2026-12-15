@@ -117,12 +117,8 @@ struct Z2bView {
     const uint8_t*  scale;
     uint32_t t0;
     uint32_t N, K;
-#if KIMI_AST_WEFT
     uint16_t scale4;
     uint16_t weft;
-#else
-    uint32_t scale4;         // 1 = DELTA4
-#endif
     uint32_t max_half_words, max_slice_words;
 };
 
@@ -156,9 +152,7 @@ KIMI_Z2B_HD Z2bView z2b_view_from_blob(const void* blob, const Z2bHeader& h) {
     v.rbase  = b + L.off_rbase;
     v.scale  = b + L.off_scale;
     v.t0     = h.t0;
-#if KIMI_AST_WEFT
     v.weft   = 0u;
-#endif
     v.N      = h.N;
     v.K      = h.K;
     v.scale4 = (h.scale_mode == Z2B_SCALE_DELTA4) ? 1u : 0u;
@@ -363,7 +357,6 @@ bool z2b_measure(const uint8_t* w_l1, const uint8_t* scales, uint32_t N, uint32_
 // half-groups [g0, g1). Disjoint group ranges and the meta call may run concurrently.
 void z2b_encode_meta(const Z2bEncodePlan& plan, const uint8_t* scales, uint8_t* dst);
 void z2b_encode_groups(const Z2bEncodePlan& plan, const uint8_t* w_l1, uint8_t* dst, uint32_t g0, uint32_t g1);
-#if KIMI_AST_WEFT
 // Device-only format; no files, pack, KV or public Z2B codec changes.
 static_assert(sizeof(Z2bView)==64u && Z2B_PANEL_WORDS==96u && Z2B_P1_WORD==64u);
 inline bool z2b_weft_for(const Z2bHeader& h) {
@@ -374,7 +367,6 @@ inline bool z2b_weft_for(const Z2bHeader& h) {
 }
 void z2b_weft_groups(const Z2bEncodePlan&,const uint8_t*,uint8_t*,uint32_t,uint32_t);
 void z2b_weft_interleave(const Z2bHeader&,uint8_t*);
-#endif
 
 // Fail-closed check of everything a device reader trusts: header (magic, shape, scale mode,
 // exponent table, reserved = 0), layout inside `size`, b[0] = 0, monotone b, b[ngroups] =

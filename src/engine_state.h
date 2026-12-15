@@ -1905,11 +1905,7 @@ struct KimiEngine {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
-#if KIMI_AST_RATE_TABLE>=3
-    static constexpr uint32_t verify_caps[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16};
-#else
     static constexpr uint32_t verify_caps[] = {1, 4, 6, 8, 10, 12, 16};
-#endif
 #if KIMI_TREE_DEEP_CHAIN
     static_assert(verify_caps[std::size(verify_caps) - 2u] == KIMI_ROUTED_FUSE_MAX_ROWS,
                   "the last fused static bucket must match routed reduce/AR/norm dispatch");
@@ -1967,8 +1963,8 @@ struct KimiEngine {
                                uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
 #endif
 #if KIMI_AST_ALTO
-#if !KIMI_AST_JET || KIMI_MOE_DOWN_PIPELINED
-#error "ALTO requires short JET and the non-pipelined C1 path"
+#if KIMI_MOE_DOWN_PIPELINED
+#error "ALTO requires the non-pipelined C1 path"
 #endif
     static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
     static_assert(KIMI_L2_PF_BYTES==(8u<<20));

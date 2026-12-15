@@ -569,9 +569,9 @@ The top-level Makefile combines two sets of build settings in `v1.8.0`.
 - The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
   The final row covers `KIMI_PREFILL_COMM_OPT`, which is on since `v1.7.0`.
 - For a standard prefill build, a plain `make` passes `KIMI_180_DEFAULTS` from the top-level Makefile.
-  It holds the 24 flags of the `v1.7.0` profile, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
-  The `v1.7.0` flags select the projection and KDA kernels, the routed expert layout, the draft proposal and
-  verification schedules, the RAM cache page bindings and the router memory plan.
+  It holds 12 flags from `v1.7.0`, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
+  The `v1.7.0` flags select the KDA and expert prefill kernels, the short verify kernels and the router memory plan.
+  The other 12 flags of the `v1.7.0` profile are no longer switches. Their code is always built.
   `KIMI_PREFILL_V7=0` omits the profile. Passing `EXTRA_CXXFLAGS=` also omits it.
   Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
 

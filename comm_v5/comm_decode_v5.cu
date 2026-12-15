@@ -1193,11 +1193,7 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
     return sm_fok != 0u;
 }
 
-#if KIMI_AST_RIDES
 template <bool AddResidual = false, bool AstEarly = false>
-#else
-template <bool AddResidual = false>
-#endif
 __global__ __launch_bounds__(256, 2)
 void ar_bf16_fused_kernel(
     CommV5DevMem mem,
@@ -1367,9 +1363,7 @@ void ar_bf16_fused_kernel(
 
     const uint32_t parity   = static_cast<uint32_t>(wait_seq & 1ull);
 
-#if KIMI_AST_RIDES
     if constexpr(AstEarly) kimi::pdl_launch_dependents();
-#endif
     if (!multi_cta_wait_peers(mem, gslot, wait_seq, tag, ar_rails, prefetch_ptr, prefetch_bytes,
                               &tr_first_rx, &tr_last_rx)) {
         return;
@@ -2071,7 +2065,6 @@ __device__ __forceinline__ void dr_fused_publish_work(
     }
 }
 
-#if (AST_SCHEDULE_PACK & 1)
 // The six local 16-candidate sets are ragged across ranks but fixed-width
 // inside one rank. Copy a dense row of vectors per 256 threads. Every record
 // contains exactly 12 uint4 words of candidates after its 72 or 76 data words.
@@ -2095,7 +2088,6 @@ __device__ __forceinline__ void ast_dr_copy(
         }
     }
 }
-#endif
 
 template <bool DrFast>
 __global__ __launch_bounds__(256, 2)
@@ -2208,7 +2200,6 @@ void down_router_ag_fused_kernel(
             __syncthreads();
         }
     } else if (!single_stage || blockIdx.x == 0u) {
-#if (AST_SCHEDULE_PACK & 1)
         if (single_stage && rows<=8u && top_k==16u && (my_cols==608u || my_cols==576u) &&
             my_down_b==my_cols*2u && my_row_b==my_down_b+192u &&
             ((reinterpret_cast<uintptr_t>(send_base) | reinterpret_cast<uintptr_t>(local_down) |
@@ -2216,7 +2207,6 @@ void down_router_ag_fused_kernel(
             if (my_cols==608u) ast_dr_copy<76u>(send_base,local_down,local_cands,rows,tid);
             else               ast_dr_copy<72u>(send_base,local_down,local_cands,rows,tid);
         } else
-#endif
         {
             const uint32_t r0     = single_stage ? 0u : blockIdx.x;
             const uint32_t r_step = single_stage ? 1u : gridDim.x;
@@ -2347,13 +2337,8 @@ void down_router_ag_fused_kernel(
 
         if (use_bitonic) {
             if constexpr (DrFast) {
-#if (AST_SCHEDULE_PACK & 4)
-                block_bitonic_merge_topk_fast<true>(sm_cands, sm_top_buf.top_key, total_cands, top_k, route_scale, row,
-                                              out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
-#else
                 block_bitonic_merge_topk_fast(sm_cands, sm_top_buf.top_key, total_cands, top_k, route_scale, row,
                                               out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
-#endif
             } else {
                 block_bitonic_merge_topk(sm_cands, sm_top_buf.top, total_cands, top_k, route_scale, row,
                                          out_biased_opt, out_sig_opt, out_gates_opt, out_ids, tid);
@@ -3327,7 +3312,6 @@ void kimi_comm_v5_ar_bf16_fused_add_residual(
     check_launch_cuda_err(mem, pre);
 }
 
-#if KIMI_AST_RIDES
 void kimi_ast_ar_bf16_fused_add_residual(
     const CommV5DevMem* mem,
     const comm_v5_bf16_t* local_in,
@@ -3353,7 +3337,6 @@ void kimi_ast_ar_bf16_fused_add_residual(
         row_stride, d_active_rows);
     check_launch_cuda_err(mem, pre);
 }
-#endif
 
 void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     const CommV5DevMem* mem,

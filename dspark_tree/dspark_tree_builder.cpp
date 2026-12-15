@@ -130,9 +130,7 @@ static constexpr uint32_t MAX_MK_QUERIES          = 32u;
 
 // dspark_passes.h: with two passes, pass 1 replays the single-pass graph and its tree stands unless pass 2 runs.
 static constexpr bool kPass1Graph = KIMI_SPEC_PASSES == 2;
-#if KIMI_ROOT_MARKOV
-static_assert(KIMI_SPEC_PASSES == 1, "Use a one-pass drafter for KIMI_ROOT_MARKOV");
-#endif
+static_assert(KIMI_SPEC_PASSES == 1, "The root Markov draft needs a one-pass drafter");
 
 static inline bool pass2_root_in_band(float root_top1) {
     return !KIMI_SPEC_PASS2_BANDED ||
@@ -232,12 +230,8 @@ struct DSparkTreeCtx {
     int8_t*        draft_act = nullptr;
     float2*        draft_factors = nullptr;
     __nv_bfloat16* d_logits = nullptr;      // [MAX_BLK_ROWS, local_vocab]
-#if KIMI_ROOT_MARKOV
-#if KIMI_AST_SIFT
     float*         d_sift_prior = nullptr; // [DSPARK_VOCAB] immutable during serving
-#endif
     float*         d_root_scores = nullptr; // [local_vocab], one row, or MAX_BLK_ROWS in SIFT mode
-#endif
     uint32_t*      d_st1_ids = nullptr;     // [MAX_BLK_ROWS, 64 * 16]
     float*         d_st1_vals = nullptr;    // [MAX_BLK_ROWS, 64 * 16]
     float*         d_st1_max = nullptr;     // [MAX_BLK_ROWS, 64]
@@ -327,12 +321,8 @@ struct DSparkTreeCtx {
 #endif
         dfree(draft_weights); dfree(draft_params); dfree(draft_act); dfree(draft_factors);
         dfree(d_logits); dfree(d_st1_ids); dfree(d_st1_vals); dfree(d_st1_max); dfree(d_st1_sum);
-#if KIMI_ROOT_MARKOV
         dfree(d_root_scores);
-#if KIMI_AST_SIFT
         dfree(d_sift_prior);
-#endif
-#endif
         dfree(d_short_ids); dfree(d_short_vals); dfree(d_short_lse); dfree(d_base_conf);
         dfree(d_mk_q); dfree(d_mk_ids); dfree(d_mk_logits); dfree(d_mk_probs); dfree(d_mk_conf);
         dfree(d_out_tree); dfree(d_gstate);
@@ -722,7 +712,6 @@ static KimiFastStatus run_dspark_backbone(
     if (record_events && ctx->events_ok) cudaEventRecord(ctx->ev[3], stream);
 
     // Two-stage shortlist + full-vocab LSE + optional TP6 global shortlist merge.
-#if KIMI_ROOT_MARKOV
     // Only the single-request graph uses state. The live root and the sampling mode
     // must come from device memory so one recorded graph can serve different steps.
     // turbo and the presence of confidence weights are immutable for this engine.
@@ -730,18 +719,13 @@ static KimiFastStatus run_dspark_backbone(
     float* root_scores = state && !ctx->turbo && ctx->w.conf_w ? ctx->d_root_scores : nullptr;
     if (root_scores) launch_root_markov(state, ctx->d_logits, ctx->w.markov_w1, ctx->w.markov_w2,
                                           ctx->w.vocab_offset, ctx->local_vocab, root_scores, stream);
-#if KIMI_AST_SIFT
     if (root_scores) ast_sift_score(state, ctx->d_logits, ctx->d_sift_prior, root_scores,
                                     ctx->w.vocab_offset, ctx->local_vocab, out_rows, stream);
-#endif
-#endif
     launch_dspark_vocab_top256(
         ctx->d_logits, out_rows, ctx->w.vocab_offset, ctx->local_vocab,
         ctx->d_st1_ids, ctx->d_st1_vals, ctx->d_st1_max, ctx->d_st1_sum,
         short_ids_dst, short_vals_dst, short_lse_dst, stream
-#if KIMI_ROOT_MARKOV
         , root_scores
-#endif
         );
     if (ctx->w.shortlist_merge_fn) {
         int mrc = ctx->w.shortlist_merge_fn(ctx->w.shortlist_merge_user,
@@ -750,9 +734,7 @@ static KimiFastStatus run_dspark_backbone(
         if (mrc != 0) return KIMI_FAST_ERR_RDMA;
     }
 
-#if KIMI_AST_SIFT
     if (root_scores) ast_sift_undo(state, short_ids_dst, short_vals_dst, ctx->d_sift_prior, out_rows, stream);
-#endif
     if (ctx->w.conf_w) {
         launch_dspark_conf_base(x_norm_dst, ctx->w.conf_w, ctx->w.conf_b,
                                 base_conf_dst, out_rows, stream);
@@ -971,14 +953,12 @@ static void set_graph_tree(kimi::dspark::DSparkGraphState& h,
                            [[maybe_unused]] bool greedy, [[maybe_unused]] bool beam,
                            [[maybe_unused]] bool turbo) {
     h.tree_params=gp;
-#if KIMI_ROOT_MARKOV
     // This entry point receives individual trees only. Batched and deep paths
     // have no graph state or use separately initialized parameter blocks.
     h.tree_params.root_prebiased=(!turbo && greedy && gp.gumbel_temp==0.0f && !beam &&
                                   gp.use_conf && gp.root_token<DSPARK_VOCAB &&
                                   gp.budget_B>=2u && gp.budget_B<=12u &&
                                   gp.root_kv_len<=KIMI_IDX_KEEP-gp.budget_B) ? 1u : 0u;
-#endif
 }
 
 // Shared implementation for concatenated taps, 5-pointer taps, and pre-projected ctx_bf16.
@@ -1497,14 +1477,8 @@ KimiFastStatus dspark_tree_init(
     ok = ok && dalloc(ctx->draft_act, size_t(MAX_BLK_ROWS) * DSPARK_HIDDEN);
     ok = ok && dalloc(ctx->draft_factors, size_t(MAX_BLK_ROWS) * (DSPARK_HIDDEN / 32));
     ok = ok && dalloc(ctx->d_logits, size_t(MAX_BLK_ROWS) * ctx->local_vocab);
-#if KIMI_ROOT_MARKOV
-#if KIMI_AST_SIFT
     ok = ok && dalloc(ctx->d_sift_prior, DSPARK_VOCAB);
     ok = ok && dalloc(ctx->d_root_scores, size_t(MAX_BLK_ROWS)*ctx->local_vocab);
-#else
-    ok = ok && dalloc(ctx->d_root_scores, ctx->local_vocab);
-#endif
-#endif
     ok = ok && dalloc(ctx->d_st1_ids, size_t(MAX_BLK_ROWS) * 64u * 16u);
     ok = ok && dalloc(ctx->d_st1_vals, size_t(MAX_BLK_ROWS) * 64u * 16u);
     ok = ok && dalloc(ctx->d_st1_max, size_t(MAX_BLK_ROWS) * 64u);
@@ -1557,9 +1531,7 @@ KimiFastStatus dspark_tree_init(
         delete ctx;
         return KIMI_FAST_ERR_OOM;
     }
-#if KIMI_AST_SIFT
     ast_sift_init(ctx->w.markov_w1, ctx->w.markov_w2, ctx->d_sift_prior, nullptr);
-#endif
     launch_pack_draft_head(ctx->w.lm_head_w, ctx->w.lm_head_s, ctx->draft_weights,
                            ctx->draft_params, ctx->local_vocab, nullptr);
     KimiFastStatus st = (cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess)

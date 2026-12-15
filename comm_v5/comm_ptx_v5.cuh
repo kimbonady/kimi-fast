@@ -689,17 +689,6 @@ __device__ __forceinline__ void prefetch_wait_slice(const uint8_t* base, uint32_
 //   so follower CTAs get a strict transitive happens-before edge from ALL polling lanes!
 // - Separate wait_done_ok avoids stealing bit 63 of wait_seq (full 64-bit wrap safe!).
 // - Follower CTAs run their own timeout guard so oversubscription fails cleanly instead of hanging.
-#ifndef KIMI_AST_FLUX
-#define KIMI_AST_FLUX 0
-#endif
-#if KIMI_AST_FLUX<0 || KIMI_AST_FLUX>255 || KIMI_AST_DRAG || KIMI_AST_B2_STAGE || KIMI_AST_NOTICE
-#error "Only use the combined scheduling flags here"
-#endif
-#define AST_SCHEDULE_RECV ((KIMI_AST_FLUX)&7)
-#define AST_SCHEDULE_SEND (((KIMI_AST_FLUX)>>3)&3)
-#define AST_SCHEDULE_PACK (((KIMI_AST_FLUX)>>5)&7)
-#if AST_SCHEDULE_SEND
-static_assert(AST_SCHEDULE_SEND > 0 && AST_SCHEDULE_SEND <= 3);
 static_assert(COMM_V5_DECODE_PARITIES == 2);
 struct AstB2Hint {
     uint64_t min_rc;
@@ -762,7 +751,6 @@ __device__ __forceinline__ void ast_b2_hint(const CommV5DevMem& mem, uint32_t gl
         hint->matched = other_need != 0u && sd0 == other_seq && (!other_check_r1 || sd1 == other_seq);
     }
 }
-#endif
 
 __device__ __forceinline__ bool wait_follower_cta(
     const CommV5DevMem& mem, uint32_t global_slot, uint64_t wait_seq,
@@ -882,16 +870,13 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
     __syncthreads();
     if (sm_enter_ok == 0u) return false;
 
-#if AST_SCHEDULE_SEND
     __shared__ AstB2Hint ast_hint;
-    const bool ast_select = global_slot < 8u && ((AST_SCHEDULE_SEND &
+    // Send schedule 2: only the slots with bit 1 set.
+    const bool ast_select = global_slot < 8u && ((2 &
         ((global_slot & 2u) ? 2 : 1)) != 0);
     const bool ast_early = blockIdx.x == 0u && mem.ranks == 6u && mem.credit_fast &&
                            mem.gpu_ctl && blockDim.x >= 64u && ast_select;
     if (ast_early && warp == 1u) ast_b2_hint(mem,global_slot,&ast_hint);
-#else
-    constexpr bool ast_early=false;
-#endif
 #if KIMI_L2_PF_WIDE
     prefetch_wait_slice(prefetch_ptr, prefetch_bytes, &sm_poll_done);
 #endif
@@ -911,7 +896,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
             const uint32_t total_flags = mem.ranks * active_rails;
             const bool init_fault      = (__shfl_sync(0xFFFFFFFFu, (lane == 0u) ? (check_fault_fast(mem) ? 1u : 0u) : 0u, 0) != 0u);
             uint32_t lane_ok           = init_fault ? 0u : 1u;
-#if (AST_SCHEDULE_RECV & 2)
             // While the decode slot is held by this generation, the opposite
             // parity cannot be reused by its next local sender. Move only the
             // GPU-owned metadata read, never the system credit or fault read.
@@ -935,7 +919,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 other_need = __shfl_sync(0xFFFFFFFFu, other_need, 0);
             }
             const bool other_check_r1 = (mem.active_rails > 1u) && (other_flag != COMM_V5_SENT_RAIL0_ONLY);
-#endif
             uint64_t lane_rx_ns        = 0ull;
 
             if (!init_fault && lane < total_flags) {
@@ -956,16 +939,11 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                             // Fast header verify on the same 64B cacheline (no per-lane CCTL.IVALL!).
                             // A single post-wait fence_sys() (MEMBAR.ALL.SYS + CCTL.IVALL) orders all
                             // peer payloads and invalidates CTA 0 L1 once after every lane matches.
-#if (AST_SCHEDULE_RECV & 1)
                             static_assert(alignof(CommV5Flag)>=16 && offsetof(CommV5Flag,epoch)==0 &&
                                           offsetof(CommV5Flag,layout_tag)==8);
                             uint64_t got_ep, got_tag;
                             asm volatile("ld.volatile.global.v2.u64 {%0, %1}, [%2];"
                                          : "=l"(got_ep), "=l"(got_tag) : "l"(fptr) : "memory");
-#else
-                            uint64_t got_ep  = ld_vol_global_u64(&fptr->epoch);
-                            uint64_t got_tag = ld_vol_global_u64(&fptr->layout_tag);
-#endif
                             if (__builtin_expect(got_ep == mem.epoch && got_tag == expected_layout_tag, 1)) {
                                 break;
                             }
@@ -1003,17 +981,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 }
             }
             const uint32_t all_ok = __all_sync(0xFFFFFFFFu, lane_ok != 0u);
-#if (AST_SCHEDULE_RECV & 4)
-            // This advisory flag only interrupts L2 hints. Peer validation,
-            // system fence, CTA barriers and wait publication stay ordered.
-            if (lane == 0u) {
-#if KIMI_L2_PF_WIDE
-                PollFlag(sm_poll_done).store(1u, cuda::std::memory_order_relaxed);
-#else
-                *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;
-#endif
-            }
-#endif
             if (__builtin_expect(mem.trace_enabled != 0u && out_first_rx_ns != nullptr && out_last_rx_ns != nullptr, 0)) {
                 uint64_t t_min = (lane_rx_ns != 0ull) ? lane_rx_ns : UINT64_MAX;
                 uint64_t t_max = lane_rx_ns;
@@ -1035,28 +1002,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
             // EVERY peer-flag polling lane AND every credit-polling lane (1..4) has a formal PTX
             // same-thread acquire fence BEFORE __syncwarp / HBM release / CTA __syncthreads()!
             const bool do_b2_cache = !ast_early && (all_ok != 0u) && (mem.gpu_ctl != nullptr);
-#if !(AST_SCHEDULE_RECV & 2)
-            const bool is_dec_slot     = (global_slot < COMM_V5_DECODE_GSLOTS);
-            const uint32_t other_gslot = global_slot ^ 1u;
-
-            uint32_t other_flag = 0u;
-            uint64_t other_seq  = 0ull;
-            uint32_t other_need = 0u;
-            if (do_b2_cache && is_dec_slot) {
-                if (lane == 0u) {
-                    other_flag = *ptr_slot_has_sent(mem, other_gslot);
-                    if (other_flag != 0u) {
-                        other_seq = *ptr_slot_last_seq(mem, other_gslot);
-                        if (ld_relaxed_gpu_u64(&mem.gpu_ctl->slot_credit_done_seq[other_gslot]) != other_seq) {
-                            other_need = 1u;
-                        }
-                    }
-                }
-                other_flag = __shfl_sync(0xFFFFFFFFu, other_flag, 0);
-                other_need = __shfl_sync(0xFFFFFFFFu, other_need, 0);
-            }
-            const bool other_check_r1 = (mem.active_rails > 1u) && (other_flag != COMM_V5_SENT_RAIL0_ONLY);
-#endif
 
             const uint64_t* chk_ptr = nullptr;
             if (lane == 0u) {
@@ -1074,7 +1019,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
             }
 
             const uint64_t chk_val = (chk_ptr != nullptr) ? ld_vol_global_u64(chk_ptr) : 0ull;
-#if !(AST_SCHEDULE_RECV & 4)
             if (lane == 0u) {
 #if KIMI_L2_PF_WIDE
                 PollFlag(sm_poll_done).store(1u, cuda::std::memory_order_relaxed);
@@ -1082,7 +1026,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;
 #endif
             }
-#endif
             // Converged warp-wide system-scope acquire/release fence + SM L1 invalidate:
             // every peer-polling lane & credit-reading lane orders its ld.volatile in program order!
             __syncwarp(0xFFFFFFFFu);
@@ -1113,7 +1056,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
         // BEFORE tid 0 release-publishes wait_done_seq to follower CTAs!
         __syncthreads();
         if (tid == 0u) {
-#if AST_SCHEDULE_SEND
             if (ast_early && sm_ok != 0u) {
                 b2_do_write = true;
                 b2_min_rc = ast_hint.min_rc;
@@ -1121,7 +1063,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 b2_other_gslot = ast_hint.slot;
                 b2_other_seq = ast_hint.seq;
             }
-#endif
             if (gridDim.x > 1u) {
                 *ptr_wait_done_ok(mem, global_slot) = sm_ok;
                 *ptr_wait_done_ok(mem, global_slot) = sm_ok;
@@ -1388,12 +1329,6 @@ __device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int mask) {
 //   - 2 shfls/stage vs 5, 1 ISETP.GT.U64 vs 4-branch sc_better, 10 Phase-2 merge stages vs 21 (64-elem).
 //   - Caller MUST provide 256-thread CTA, `sm_cands[96]`, and `sm_top_key[48]` shared storage.
 //   - 100% bit-exact equivalent to block_bitonic_merge_topk / sc_better.
-#if AST_SCHEDULE_PACK < 0 || AST_SCHEDULE_PACK > 7
-#error "Unsupported AG experiment"
-#endif
-#if (AST_SCHEDULE_PACK & 4)
-template<bool MaybeSorted=false>
-#endif
 __device__ __forceinline__ void block_bitonic_merge_topk_fast(
     const CommV5RouterCand* sm_cands,
     uint64_t* sm_top_key,
@@ -1429,23 +1364,6 @@ __device__ __forceinline__ void block_bitonic_merge_topk_fast(
             sm_wide_id[warp] = warp_wide;
         }
 
-#if (AST_SCHEDULE_PACK & 4)
-        const uint64_t before=__shfl_up_sync(0xffffffffu,(unsigned long long)cur,1);
-        // The fused router ordinarily gives two descending half-warps. Test
-        // the actual packed key, including all tie fields. If the property
-        // fails, execute the original full 32-element bitonic network.
-        const bool pair_ok=MaybeSorted && total_cands==96u && top_k==16u &&
-            __all_sync(0xffffffffu,(lane%16u)==0u || before>=cur);
-        if (pair_ok) {
-            uint64_t mirror=shfl_xor_u64(cur,15);
-            if (lane>=16u) cur=mirror;
-#pragma unroll
-            for (unsigned j=16u;j>0u;j>>=1u) {
-                uint64_t other=shfl_xor_u64(cur,int(j));
-                if ((lane&j) ? other<cur : other>cur) cur=other;
-            }
-        } else
-#endif
         {
     #pragma unroll
             for (uint32_t k = 2u; k <= 32u; k <<= 1u) {

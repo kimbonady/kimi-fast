@@ -315,7 +315,6 @@ void z2b_encode_groups(const Z2bEncodePlan& plan, const uint8_t* w_l1, uint8_t* 
     }
 }
 
-#if KIMI_AST_WEFT
 // Only in the boot arena. Permute inside each panel while encoding. Every
 // panel retains exactly its original ESC count and every half-group boundary.
 // The result is validated in row-major form before interleaving its planes.
@@ -348,7 +347,6 @@ void z2b_weft_interleave(const Z2bHeader& h,uint8_t* dst) {
         }
     }
 }
-#endif
 
 bool z2b_encode(const uint8_t* w_l1, const uint8_t* scales, uint32_t N, uint32_t K, unsigned threads,
                 std::vector<uint8_t>& blob, Z2bStats* stats) {

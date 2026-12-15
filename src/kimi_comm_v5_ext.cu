@@ -278,39 +278,6 @@ __device__ __forceinline__ uint32_t fuse_up_pair(uint32_t pb, uint32_t ub, float
     return f32x2_to_bf16x2_bits(y0, y1);
 }
 
-#if (AST_SCHEDULE_PACK & 2)
-__device__ __forceinline__ void copy_fixed_up(
-    uint32_t tid, uint32_t M, uint32_t u_v4, uint32_t my_uoff, uint32_t up_count,
-    bool owner_fuse_dense, const __nv_bfloat16* dst_prefix, const __nv_bfloat16* local_up,
-    const float* ms_full_f32, uint8_t* send_dst) {
-    auto fixed_copy=[&](auto pitch) {
-        constexpr unsigned width=decltype(pitch)::value;
-        static_assert(width==148u || width==152u);
-#pragma unroll 2
-        for(unsigned i=tid;i<M*width;i+=256u) {
-            uint32_t r  = i / width;
-            uint32_t c  = (i - r * width) * 8u;
-            uint32_t gc = my_uoff + c;
-            uint4 pv = *reinterpret_cast<const uint4*>(dst_prefix + uint64_t(r) * KIMI_HIDDEN + gc);
-            uint4 uv = *reinterpret_cast<const uint4*>(local_up + uint64_t(r) * (width*8u) + c);
-            const float4* sp4 = reinterpret_cast<const float4*>(
-                owner_fuse_dense
-                    ? (ms_full_f32 + uint64_t(r) * up_count + c)
-                    : (ms_full_f32 + uint64_t(r) * KIMI_MOE_SHARED_COLS + KIMI_ROUTED_HIDDEN + gc));
-            float4 s01 = sp4[0];
-            float4 s23 = sp4[1];
-            uint4 out4;
-            out4.x = fuse_up_pair(pv.x, uv.x, s01.x, s01.y);
-            out4.y = fuse_up_pair(pv.y, uv.y, s01.z, s01.w);
-            out4.z = fuse_up_pair(pv.z, uv.z, s23.x, s23.y);
-            out4.w = fuse_up_pair(pv.w, uv.w, s23.z, s23.w);
-            *reinterpret_cast<uint4*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES + uint64_t(c) * 2u) = out4;
-        }
-    };
-    if (u_v4==152u) fixed_copy(std::integral_constant<unsigned,152u>{});
-    else fixed_copy(std::integral_constant<unsigned,148u>{});
-}
-#endif
 
 __global__ __launch_bounds__(256, 2)
 void kimi_comm_v5_up_ag_residual_kernel(
@@ -385,12 +352,6 @@ void kimi_comm_v5_up_ag_residual_kernel(
             if (fuse_vec8) {
                 const uint32_t u_v4   = up_count >> 3u;
                 const uint32_t tot_v4 = M * u_v4;
-#if (AST_SCHEDULE_PACK & 2)
-                if (single_stage && M<=8u && (u_v4==152u || u_v4==148u)) {
-                    copy_fixed_up(tid, M, u_v4, my_uoff, up_count, owner_fuse_dense,
-                                  dst_prefix, local_up, ms_full_f32, send_dst);
-                } else
-#endif
                 {
                     for (uint32_t i = st_gid; i < tot_v4; i += st_stride) {
                         uint32_t r  = i / u_v4;

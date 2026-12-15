@@ -22,11 +22,9 @@
 
 #include <cstdio>
 #include <cstring>
-#if KIMI_AST_JET
 #include <type_traits>
 #include "ast_jet_scope.h"
 #include "b18_batch.h"
-#endif
 
 namespace kimi {
 
@@ -203,11 +201,7 @@ __device__ __forceinline__ void z2b_decode_batch(Z2bEsc<REG>& es, uint32_t& cur,
 
 // Coalesced plane loads of panels p .. p + KU - 1 (zero beyond pend).
 __device__ __forceinline__ bool boot_weft(const Z2bView& v) {
-#if KIMI_AST_WEFT
     return v.weft!=0;
-#else
-    (void)v; return false;
-#endif
 }
 // Cold paths and the independently compiled reference restore the original
 // 16-byte lane after decoding. Entire warp owns one eight-row panel.
@@ -1013,14 +1007,10 @@ bool z2b_view_ok(const Z2bView& w) {
 
 }  // namespace
 
-#if KIMI_AST_JET
 #include "ast_jet.cuh"
-#if KIMI_AST_WEFT
 #include "ast_weft_live.cuh"
 #if KIMI_B18_FINCH
 #include "b18_finch.cuh"
-#endif
-#endif
 #endif
 
 Z2bGemvPlan z2b_gemv_plan(const Z2bSeg* segs, uint32_t num_segs, uint32_t K) {
@@ -1089,17 +1079,11 @@ bool launch_z2b_mxfp8_gemv_multi(
         }
     }
 #endif
-#if KIMI_AST_JET
     if(ast_jet_match(segs,num_segs,K,d_state,explicit_m,stream,force)) {
-#if KIMI_AST_WEFT
         const auto status=ast_weft_dispatch(xq,xs,segs,num_segs,K,d_state,explicit_m,stream);
-#else
-        const auto status=ast_jet_launch<KIMI_AST_JET>(xq,xs,segs,num_segs,K,d_state,explicit_m,stream);
-#endif
         // No retry after an attempted launch. split_gemv_impl will latch failure.
         return status==cudaSuccess;
     }
-#endif
     for (uint32_t off = 0u; off < num_segs; off += Z2B_GEMV_MAX_SEGS) {
         const uint32_t n = min(num_segs - off, Z2B_GEMV_MAX_SEGS);
         const Z2bGemvPlan pl = force ? *force : z2b_gemv_plan(segs + off, n, K);

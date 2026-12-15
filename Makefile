@@ -388,6 +388,7 @@ P151_HEUR_FLAGS := -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24 -DKIMI_B
 # the whole profile, including a build with no extra flags. To keep the profile
 # with an additional flag, use make 'EXTRA_CXXFLAGS=$(KIMI_180_DEFAULTS) -DNAME=1'.
 # KIMI_PREFILL_V7=0 omits the profile.
+# KIMI_170_DEFAULTS holds the v1.7.0 flags that are still switches. The other 12 are fixed in the code.
 # The v1.7.0 profile (KIMI_PROFILE=170) and the KIMI_180_TRIAL alias are gone.
 ifneq ($(filter-out 180,$(KIMI_PROFILE)),)
 $(error KIMI_PROFILE=$(KIMI_PROFILE) is no longer supported. Build the v1.7.0 tag for the v1.7.0 profile)
@@ -395,11 +396,7 @@ endif
 KIMI_170_DEFAULTS := \
     -DKIMI_AST_QPART=2 -DKIMI_AST_CPAIR=1 -DKIMI_AST_CFOLD=1 \
     -DKIMI_AST_DOWN_DZIP=1 -DKIMI_AST_ZPACK=1 -DKIMI_AST_KDA_REUSE=1 \
-    -DKIMI_AST_MXQUAD=1 -DKIMI_ROOT_MARKOV=1 -DKIMI_AST_RATE_TABLE=2 \
-    -DKIMI_AST_RIDES=4 -DKIMI_AST_DEC_SLAB=2 -DKIMI_AST_JET=6 \
-    -DKIMI_AST_JET_MASK=15 -DKIMI_AST_WEFT=15 -DKIMI_AST_SIFT=1 \
-    -DKIMI_AST_ALIAS_CAP=2048 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_STAGE_HEAD=1 \
-    -DKIMI_AST_FLUX=51 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
+    -DKIMI_AST_DEC_SLAB=2 -DKIMI_AST_TIDE=11 -DKIMI_AST_STAGE_CREDIT=1 \
     -DKIMI_AST_ROUTER_PREFIX=1 -DKIMI_AST_PAGE_VOTE=1 -DKIMI_AST_ALTO=2
 # v1.8.0: the v1.7.0 flags plus 14 flags (docs/internals.md, "Default build switches").
 KIMI_180_DEFAULTS := $(KIMI_170_DEFAULTS) \
@@ -783,7 +780,7 @@ test-host: test-host-l18 test-host-t18
 
 .PHONY: test-host-c18
 test-host-c18: bench/test_c18_host.cpp src/c18_credit.h dspark_tree/ast_resident_head.h | build
-	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_C18_CREDIT=1 -DKIMI_AST_STAGE_CREDIT=1 -DKIMI_AST_STAGE_DRAFT=1 -DKIMI_AST_PAGE_VOTE=1 $< -o build/test_c18_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc -DKIMI_C18_CREDIT=1 -DKIMI_AST_STAGE_CREDIT=1 -DKIMI_AST_PAGE_VOTE=1 $< -o build/test_c18_host
 	./build/test_c18_host
 test-host: test-host-c18
 

@@ -5,9 +5,6 @@
 #define KIMI_T18_RIDES 0
 #endif
 static_assert(KIMI_T18_RIDES >= 0 && KIMI_T18_RIDES <= 2);
-#if KIMI_T18_RIDES && KIMI_AST_RIDES != 4
-#error "Turbo RIDES needs the RIDES4 collective and dependent AttnRes"
-#endif
 #if KIMI_T18_RIDES == 2 && !KIMI_C1_SHORT_UNFUSED_CHECK
 #error "The T18 comparison uses the per-engine short check counters"
 #endif

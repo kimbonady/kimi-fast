@@ -572,9 +572,7 @@ struct StartupDigestCacheKey {
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
-#if KIMI_AST_STAGE_HEAD
     fp.sam_ready &= ~(1u << 6u);  // order of two initialization votes, no change to stored states
-#endif
     fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 30u) | (1u << 31u));
     // --turbo KIMI_TURBO_PREFILL_DYNK (config_flags bit 15, effective only): other prefilled blocks before the
     // protected tail, so the fingerprint copy carries it in use_prefill_v7 bit 3.
@@ -585,21 +583,16 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.sam_ready &= ~kGlintMask;  // Only short MLA input schedule
 #endif
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
-#if KIMI_AST_WEFT
     // Keep WEFT in the live comparison, drop only its layout tag in the disk key.
     // The logical FP8 values and scales are reconstructed exactly. Preserve
     // all unrelated bits, including the W4 arithmetic version if present.
-    static_assert(KIMI_AST_WEFT >= 1 && KIMI_AST_WEFT <= 15);
     fp.sam_ready &= ~(15u << 20u);
 #if KIMI_AST_ALTO
     fp.sam_ready &= ~(3u << 26u);
 #endif
-#endif
-#if KIMI_AST_FLUX
     // Order of independent memory operations. Keep the live tag,
     // the same numeric prefix key, and all unrelated bits.
     fp.sam_ready &= ~(255u << 8u);
-#endif
 #if KIMI_B18_ALTO
     fp.sam_ready &= ~(1u << 16u); // batch ALTO changes only prefetch. Retain FINCH bit 17 during trials.
 #endif

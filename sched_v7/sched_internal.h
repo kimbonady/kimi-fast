@@ -175,10 +175,7 @@ struct KvPagePool {
     // Keep RAM checkpoints bound to the pages used to create them.
     // The radix tree stays unique by token. A checkpoint keeps the subset of
     // immutable pages where its publisher had a different physical history.
-#ifndef KIMI_AST_ALIAS_CAP
-#define KIMI_AST_ALIAS_CAP 256
-#endif
-    static_assert(KIMI_AST_ALIAS_CAP>0 && KIMI_AST_ALIAS_CAP<=4095);
+#define KIMI_AST_ALIAS_CAP 2048
     struct PageBinding {
         uint32_t slot, block, page;
         uint64_t retire;

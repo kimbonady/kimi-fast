@@ -897,20 +897,6 @@ static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote | kDsaAdaptiveVote) & (kimi
 #endif
 #endif
 
-#ifndef KIMI_AST_STAGE_DRAFT
-#define KIMI_AST_STAGE_DRAFT 0
-#endif
-#if KIMI_AST_STAGE_DRAFT != 0 && KIMI_AST_STAGE_DRAFT != 1
-#error "KIMI_AST_STAGE_DRAFT is a boolean"
-#endif
-
-#ifndef KIMI_AST_STAGE_HEAD
-#define KIMI_AST_STAGE_HEAD 0
-#endif
-#if KIMI_AST_STAGE_HEAD != 0 && (KIMI_AST_STAGE_HEAD != 1 || KIMI_AST_STAGE_DRAFT != 1)
-#error "Staging the head requires the staged drafter"
-#endif
-
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
@@ -2175,31 +2161,21 @@ struct EngineInit {
             local_d.dspark_loaded |= kimi::kStartupBindingReclaim;
             local_d.max_context           = eng->kv_cap;
             local_d.dspark_loaded |= (kimi::ast_rate::variant<<7u) | kimi::ast_rate::kernel_tag;
-#if KIMI_AST_SIFT
-            static_assert(KIMI_AST_SIFT>=1 && KIMI_AST_SIFT<=3);
-#if KIMI_AST_NET_GRID > 3
-#error "Grid digest bits cannot overlap SIFT"
-#endif
-            local_d.dspark_loaded |= uint32_t(KIMI_AST_SIFT)<<5u;
-#endif
+            local_d.dspark_loaded |= 1u<<5u;  // SIFT 1
             local_d.spec_budget_B         = spec_B;
             local_d.spec_width_W          = spec_W;
             local_d.spec_depth_D          = spec_D;
             // Draft pass count and pass-2 root band as compiled into the linked drafter (dspark_tree_build_config),
             // every legal combination distinct.
             local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(lib_passes, lib_band_lo, lib_band_hi);
-#if KIMI_AST_STAGE_DRAFT
             // The one-pass and two-pass fields stop at bit 28. Agree on the boot order
             // before any rank issues a draft or replica vote. Cache canonicalization removes it.
             static_assert(kimi::startup_digest_spec_passes(255u,1023u,1023u) == ((1u << 29u) - 1u));
             local_d.spec_beam_passes |= 1u << 29u;
-#endif
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.mla_mirror_window     = 0u;
-#if KIMI_ROOT_MARKOV
             // Same target arithmetic. Distinguish proposal algorithms at startup only.
             local_d.dspark_loaded |= 1u << 11;  // short greedy root v2, no overlap with rate or binding
-#endif
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
             local_d.sam_bypass            = kimi::kStartupCopyStopLimit | uint32_t(eng->sam_bypass_enabled);
 #if KIMI_WIDE_COPY_ADAPTIVE
@@ -2222,18 +2198,11 @@ struct EngineInit {
             // Two AR operations per selected layer. Keep this in the NVMe fingerprint too.
             local_d.sam_ready |= kimi::slab18::vote;
 #endif
-#if KIMI_AST_FLUX
-#if KIMI_AST_FLUX > 255 || KIMI_AST_FLUX < 1 || KIMI_AST_BROOK || KIMI_AST_ELM || KIMI_AST_BANYAN
-#error "FLUX tag requires an isolated layout"
-#endif
-            local_d.sam_ready |= uint32_t(KIMI_AST_FLUX)<<8u;
-#endif
-#if KIMI_AST_WEFT
-            local_d.sam_ready |= uint32_t(KIMI_AST_WEFT)<<20u;
+            local_d.sam_ready |= 51u<<8u;   // FLUX schedule 51
+            local_d.sam_ready |= 15u<<20u;  // WEFT 15
 #if KIMI_AST_ALTO
             static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
             local_d.sam_ready |= uint32_t(KIMI_AST_ALTO)<<26u;
-#endif
 #endif
 #if KIMI_B18_ALTO || KIMI_B18_FINCH
             local_d.sam_ready |= kimi::b18::vote;
@@ -2241,10 +2210,8 @@ struct EngineInit {
             local_d.temp_bits             = temp_bits;
             local_d.seed_lo               = uint32_t(eng->sampling_seed & 0xFFFFFFFFull);
             local_d.seed_hi               = uint32_t(eng->sampling_seed >> 32);
-#if KIMI_AST_STAGE_HEAD
             // Agree on head vote before replicas.
             local_d.sam_ready |= 1u << 6u;
-#endif
             // These fixed fields retain the existing wire layout and the KIMIV807 cache key.
             // Pack actual allocated prefill_peer_bytes MiB (matches comm_proxy_v5.cpp even on bad env strings!)
             const uint32_t pf_peer_mb       = eng->rdma_enabled
@@ -3281,20 +3248,13 @@ struct EngineInit {
             eng->dspark_cfg.adaptive    = 1u;
         }
 
-#if KIMI_AST_STAGE_HEAD
         // Every rank has finished packing its DSpark draft head from the raw
         // vocabulary shard. Reclaim SEC_VOCAB before measuring free host memory.
         // Keep the entire RAM reservation and the fallback if Z2B cannot fit.
         return enable_z2b_lm_head();
-#else
-        return KIMI_FAST_OK;
-#endif
     }
 
     KimiFastStatus capture_after_replicas() {
-#if !KIMI_AST_STAGE_HEAD
-        if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
-#endif
         int32_t captured = eng->capture_graphs() ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
 #if KIMI_TREE_DEEP_CHAIN || KIMI_TURBO_CONTROL_VETO
         // All ranks must finish capturing the additional buckets before serving.
@@ -3755,21 +3715,15 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
 #if KIMI_STEP_TRACE
             init.start_step_trace();
 #endif
-#if KIMI_AST_STAGE_DRAFT
             // The ready draft owns the compact head and W6 layers. The original, temporary
             // MXFP8 slabs have been released. Only now measure actual MemAvailable on each
             // rank. Keep the RAM ceiling, all future allocations and 2 GiB floor.
             rc = init.init_draft();
             if (rc != KIMI_FAST_OK) return rc;
-#endif
             rc = init.init_prefill_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.open_nvme_cache();
             if (rc != KIMI_FAST_OK) return rc;
-#if !KIMI_AST_STAGE_DRAFT
-            rc = init.init_draft();
-            if (rc != KIMI_FAST_OK) return rc;
-#endif
             rc = init.capture_after_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.reserve_copy_arena(h != nullptr);
@@ -4521,7 +4475,7 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
     const bool confidence_head = eng->dspark.conf_w && eng->dspark.conf_b;
     auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets,
                                                       eng->edv_max_u > 0u, kv_len);
-#if KIMI_AST_RATE_TABLE && !KIMI_POLICY_FILE && !KIMI_HORIZON_CTX_BANDS
+#if !KIMI_POLICY_FILE && !KIMI_HORIZON_CTX_BANDS
     if (!eng->turbo && !eng->edv_max_u && greedy_flag && static_buckets && confidence_head &&
         spec_cap>=2u && spec_cap<=12u && draft_tree.root_kv_len<=KIMI_IDX_KEEP-spec_cap) {
         bool used=false;

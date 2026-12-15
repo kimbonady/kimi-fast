@@ -10,8 +10,8 @@
 #if KIMI_B18_ALTO && (KIMI_B18_ALTO != 1 || KIMI_AST_ALTO != 2 || (defined(KIMI_L2_PF_WIDE) && !KIMI_L2_PF_WIDE))
 #error "Batch ALTO requires the ALTO2 pair of windows"
 #endif
-#if KIMI_B18_FINCH && (KIMI_B18_FINCH != 1 || KIMI_AST_WEFT != 15 || KIMI_AST_JET != 6)
-#error "Batch FINCH requires the WEFT15/JET6 layout"
+#if KIMI_B18_FINCH && KIMI_B18_FINCH != 1
+#error "KIMI_B18_FINCH must be 0 or 1"
 #endif
 
 namespace kimi::b18 {
