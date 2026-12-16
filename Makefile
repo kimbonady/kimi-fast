@@ -442,6 +442,7 @@ CU_SRCS := \
 	src/kernels_moe_trellis.cu \
 	src/tp5_moe_decode.cu \
 	src/target_root_decode.cu \
+	src/tp5_root_decoder.cu \
 	src/moe_decode_wht.cu \
 	src/kimi_glp_runtime.cu \
 	src/kernels_extra_dspark.cu \
@@ -552,6 +553,7 @@ src/engine_api.o: src/l18_finch.h src/c18_credit.h dspark_tree/ast_resident_head
 src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
 src/tp5_moe_decode.o: src/tp5_moe_decode.h pack/kimi_routed_expert_shard.h pack/kimi_shard_geometry.h
 src/target_root_decode.o: src/target_root_decode.h pack/kimi_shard_geometry.h
+src/tp5_root_decoder.o: src/tp5_root_decoder.h src/target_root_decode.h src/tp5_moe_decode.h pack/kimi_shard_geometry.h
 src/kernels_moe_trellis.o: pack/kimi_shard_geometry.h
 src/engine_api.o src/kimi_comm_v5_ext.o: comm/kimi_router_geometry.h pack/kimi_shard_geometry.h
 src/kernels_kda_mla.o: include/kimi_kda_fused_decode.cuh include/kimi_mla_projection.cuh pack/kimi_shard_geometry.h
@@ -701,6 +703,9 @@ build/test_target_root_decode: bench/test_target_root_decode.cu $(LIB_OBJS) $(AL
 
 build/test_tp5_pack_boot: bench/test_tp5_pack_boot.cpp $(LIB_OBJS) $(ALL_LIBS) | build
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -lcudart -o $@
+
+build/test_tp5_root_decoder: bench/test_tp5_root_decoder.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
 
 # The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm objects.
 SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)
