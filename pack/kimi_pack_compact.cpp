@@ -699,6 +699,52 @@ bool compact_impl(const std::string& src_path, const std::string& dst_path, Comp
 
 }  // namespace
 
+bool read_tp5_embedding_shard(const std::string& path, uint32_t rank,
+                            void* output, size_t output_bytes, std::string& why) {
+    const auto vocab = kimi::shards::vocab_rows(5u, rank);
+    const uint64_t expected_bytes = uint64_t(vocab.count) * KIMI_HIDDEN * sizeof(uint16_t);
+    if (vocab.count == 0u || !output || output_bytes != expected_bytes) {
+        why = "invalid rank or buffer size for TP5 embeddings";
+        return false;
+    }
+
+    UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0) { why = "cannot open " + path + ": " + errno_str(); return false; }
+    SrcPack pack;
+    if (!read_src_manifest(input.get(), pack, why)) return false;
+    constexpr uint32_t required = PACK_V6_FLAG_TP5_EXPERIMENT | PACK_V6_FLAG_SHARDED_EMBED;
+    if (pack.hdr.world_size != 5u || pack.hdr.rank != rank || (pack.hdr.flags & required) != required) {
+        why = "pack identity or embedding flags mismatch";
+        return false;
+    }
+
+    const PackV6TensorDesc* embed = nullptr;
+    for (const auto& t : pack.tensors) {
+        if (std::strcmp(t.name, "vocab.embed_tokens") != 0) continue;
+        if (embed) { why = "duplicate embedding tensor"; return false; }
+        embed = &t;
+    }
+    if (!embed || pack.secs[embed->section_idx].kind != SEC_VOCAB || embed->layer_idx != 0xFFFFFFFEu ||
+        embed->dtype != DTYPE_BF16 || embed->layout != LAYOUT_ROW_MAJOR ||
+        embed->rank_row0 != vocab.first || embed->rank_rows != vocab.count ||
+        embed->dims[0] != vocab.count || embed->dims[1] != KIMI_HIDDEN ||
+        embed->dims[2] != 0u || embed->dims[3] != 0u || embed->byte_len != expected_bytes ||
+        embed->offset_in_section % PACK_V6_TENSOR_ALIGN != 0u) {
+        why = "invalid TP5 embedding descriptor";
+        return false;
+    }
+
+    const uint64_t file_offset = pack.secs[embed->section_idx].file_off + embed->offset_in_section;
+    if (!pread_full(input.get(), output, output_bytes, file_offset) ||
+        xxh64(output, output_bytes, 0) != embed->xxh64) {
+        why = "embedding read or XXH64 check failed";
+        return false;
+    }
+    drop_cache(input.get(), file_offset, output_bytes, false);
+    why.clear();
+    return true;
+}
+
 bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
                               size_t max_bytes, PackedDenseLayer& output, std::string& why) {
     UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));

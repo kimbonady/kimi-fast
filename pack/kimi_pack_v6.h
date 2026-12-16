@@ -563,4 +563,9 @@ struct PackedDenseLayer {
 bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
                               size_t max_bytes, PackedDenseLayer& output, std::string& why);
 
+// Read the exact TP5 token-row slice into preallocated memory. Discard its contents
+// on failure. Both the manifest and the complete embedding tensor are checksummed.
+bool read_tp5_embedding_shard(const std::string& path, uint32_t rank,
+                             void* output, size_t output_bytes, std::string& why);
+
 }  // namespace kimi_v6
