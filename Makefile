@@ -602,7 +602,7 @@ $(V5K_LIB): kernels/kda_mla_v5.cu kernels/kda_mla_v5.cuh kernels/moe_prefill_ful
 
 # Always recurses: ctx keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
 $(CTX_LIB): FORCE ctx/kimi_ctx_v6.h ctx/ctx_v6_bounds.cuh ctx/dsa_indexer.cu ctx/tree_mla_paged.cu include/kimi_mla_smem.cuh \
-	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h
+	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h pack/kimi_shard_geometry.h
 	$(MAKE) -C ctx CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_ctx_v6.a
 
 # The routed c_ms fold reads the decode MoE Down accumulators, so comm is built with the same
