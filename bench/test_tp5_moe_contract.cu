@@ -8,6 +8,7 @@ int main() {
 
     constexpr size_t small_blob = 896ull * 1056768ull;
     constexpr size_t large_blob = 896ull * 1315584ull;
+    constexpr size_t large_blob_compact = 896ull * 1294336ull + 4096ull;
     constexpr size_t small_workspace = 16u * (512u + 3584u);
     constexpr size_t large_workspace = 16u * (640u + 3584u);
     assert(tp5_moe_workspace_floats(0u, 1u) == small_workspace);
@@ -29,6 +30,9 @@ int main() {
     assert(invalid(blobs, small_blob, 4u, 1u, large_workspace));
     assert(invalid(blobs, large_blob, 0u, 1u, small_workspace));
     assert(invalid(blobs, large_blob - 1u, 4u, 1u, large_workspace));
+    assert(invalid(blobs, large_blob_compact, 4u, 1u, large_workspace));
+    assert(launch_tp5_moe_decode(x, ids, gates, blobs, large_blob, 4u, 1u, scratch,
+                                 large_workspace, out, nullptr, kimi::MoeLayout::Compact) == cudaErrorInvalidValue);
     assert(invalid(blobs, large_blob, 4u, 1u, large_workspace - 1u));
     assert(invalid(blobs + 1u, large_blob, 4u, 1u, large_workspace));
     assert(invalid(blobs, large_blob, 5u, 1u, large_workspace));

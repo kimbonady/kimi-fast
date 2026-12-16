@@ -113,6 +113,7 @@ enum PackV6Layout : uint32_t {
     LAYOUT_MOE_CS_TP6       = 6u,  // [E=896][gate|up|down_T|3,328 B CompactExpertScales record] + 4 KiB sign tail
     LAYOUT_MOE_FULL_TP5_PROBE = 7u,  // [E=896][gate|up|down_T|variable-width full F16 scales]
     LAYOUT_SHARED_K2_TP5_PROBE = 8u, // [gate|up|down_T|variable-width full F16 scales]
+    LAYOUT_MOE_CS_TP5_PROBE = 9u,   // [E=896][gate|up|down_T|compact scales] + 4 KiB layer sign tail
 };
 
 // ============================================================================
@@ -360,6 +361,7 @@ struct PackV6Options {
     // Legacy v0 4 KiB compact scales (PACK_V6_FLAG_COMPACT_SCALES, not servable; test_pack_v6 only). The servable
     // CompactExpertScales layout comes from compact_pack_v6() (kimi_pack_v6 --compact-scales, build/kimi_pack_compact).
     bool        compact_scales = false;
+    bool        tp5_compact_expert_scales = false;
     bool        sharded_embed  = false;  // Default false (full self-contained embed_tokens in SEC_EMBED)!
     bool        verbose        = true;
 };
@@ -542,9 +544,9 @@ bool compact_pack_v6(const std::string& src_path, const std::string& dst_path,
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
                      std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx);
 
-// Read one routed layer of a full-scale experimental TP5 pack into host memory for a layer test.
+// Read one routed layer of an experimental TP5 pack into host memory for a layer test.
 // The header, manifest and selected layer payload must pass XXH64. A failed read leaves output untouched.
-bool read_tp5_full_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
-                            std::vector<uint8_t>& output, std::string& why);
+bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
+                        std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales = kimi::MoeLayout::Full);
 
 }  // namespace kimi_v6

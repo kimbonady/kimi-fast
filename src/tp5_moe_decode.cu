@@ -19,10 +19,35 @@ __device__ const __half* expert_scales(const uint8_t* expert, size_t offset) {
     return reinterpret_cast<const __half*>(expert + offset);
 }
 
-__device__ shards::FullExpertLayout expert_layout(uint32_t units) {
-    constexpr auto small = shards::full_expert_layout(4u);
-    constexpr auto large = shards::full_expert_layout(5u);
-    return units == 4u ? small : large;
+constexpr shards::FullExpertLayout compact_scale_view(uint32_t units) {
+    const auto layout = shards::compact_expert_layout(units);
+    const size_t scales = 3u * layout.code_bytes;
+    return {layout.code_bytes, {scales, scales, scales},
+            {layout.local_scale_offsets[0], layout.local_scale_offsets[1], layout.local_scale_offsets[2]},
+            layout.record_bytes};
+}
+
+__device__ shards::FullExpertLayout expert_layout(uint32_t units, MoeLayout scales) {
+    constexpr auto full_small = shards::full_expert_layout(4u);
+    constexpr auto full_large = shards::full_expert_layout(5u);
+    constexpr auto compact_small = compact_scale_view(4u);
+    constexpr auto compact_large = compact_scale_view(5u);
+    if (scales == MoeLayout::Compact) return units == 4u ? compact_small : compact_large;
+    return units == 4u ? full_small : full_large;
+}
+
+template <uint32_t First, uint32_t Step>
+__device__ float replicated_scale(const __half* scales, const uint32_t* signs, uint32_t col) {
+    if (signs == nullptr) return __half2float(scales[col]);
+    const uint16_t magnitude = __half_as_ushort(scales[First + Step * (col / kRoutedUnitChannels)]);
+    const uint32_t sign = ((signs[col / 32u] >> (col % 32u)) & 1u) << 15u;
+    return __half2float(__ushort_as_half(static_cast<uint16_t>(magnitude ^ sign)));
+}
+
+__device__ const uint32_t* compact_signs(const uint8_t* blobs, size_t stride, MoeLayout scales) {
+    return scales == MoeLayout::Compact
+        ? reinterpret_cast<const uint32_t*>(blobs + size_t(KIMI_EXPERTS) * stride)
+        : nullptr;
 }
 
 __device__ void stage_expert_tile(uint32_t* dst, const uint8_t* codes) {
@@ -44,13 +69,14 @@ __device__ void store_first_row(float* dst, const float acc[4], uint32_t warp, u
 }  // namespace
 
 extern "C" __global__ void kimi_tp5_moe_fc1(const __nv_bfloat16* latent, const uint32_t* picks,
-                                            const uint8_t* blobs, uint32_t units, float* mid) {
+                                            const uint8_t* blobs, uint32_t units, float* mid, MoeLayout scales) {
     const uint32_t pick = blockIdx.x / units;
     const uint32_t out_tile = blockIdx.x % units;
     const uint32_t expert_id = picks[pick];
     if (expert_id >= KIMI_EXPERTS) return;
 
-    const auto layout = expert_layout(units);
+    const auto layout = expert_layout(units, scales);
+    const auto* signs = compact_signs(blobs, layout.record_bytes, scales);
     const auto* expert = blobs + size_t(expert_id) * layout.record_bytes;
     const auto* input = latent + size_t(pick / KIMI_TOP_K) * KIMI_ROUTED_HIDDEN;
     const auto* gate_su = expert_scales(expert, layout.replica_scale_offsets[0]);
@@ -77,8 +103,8 @@ extern "C" __global__ void kimi_tp5_moe_fc1(const __nv_bfloat16* latent, const u
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
                 const float value = __bfloat162float(input[col + i]);
-                g[i] = value * __half2float(gate_su[col + i]);
-                u[i] = value * __half2float(up_su[col + i]);
+                g[i] = value * replicated_scale<moe_cs::kMagGateUp, 2u>(gate_su, signs, col + i);
+                u[i] = value * replicated_scale<moe_cs::kMagGateUp + 1u, 2u>(up_su, signs, col + i);
             }
             wht128(g, INV_SQRT128);
             wht128(u, INV_SQRT128);
@@ -120,13 +146,15 @@ extern "C" __global__ void kimi_tp5_moe_fc1(const __nv_bfloat16* latent, const u
 }
 
 extern "C" __global__ void kimi_tp5_moe_down(const uint32_t* picks, const uint8_t* blobs,
-                                             uint32_t units, const float* mid, float* partials) {
+                                             uint32_t units, const float* mid, float* partials, MoeLayout scales) {
     const uint32_t pick = blockIdx.x / kRoutedOutputTiles;
     const uint32_t out_tile = blockIdx.x % kRoutedOutputTiles;
     const uint32_t expert_id = picks[pick];
     if (expert_id >= KIMI_EXPERTS) return;
 
-    const auto layout = expert_layout(units);
+    const auto layout = expert_layout(units, scales);
+    const auto* signs = compact_signs(blobs, layout.record_bytes, scales);
+    if (signs) signs += moe_cs::kMaskWords;
     const auto* expert = blobs + size_t(expert_id) * layout.record_bytes;
     const auto* down_sv = expert_scales(expert, layout.replica_scale_offsets[2]);
     const auto* weights = expert + 2u * layout.code_bytes + out_tile * units * kRoutedCodeTileBytes;
@@ -162,7 +190,7 @@ extern "C" __global__ void kimi_tp5_moe_down(const uint32_t* picks, const uint8_
         auto* dst = partials + size_t(pick) * KIMI_ROUTED_HIDDEN + col;
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
-            dst[i] = values[i] * __half2float(down_sv[col + i]);
+            dst[i] = values[i] * replicated_scale<moe_cs::kMagDown, 1u>(down_sv, signs, col + i);
         }
     }
 }
@@ -190,21 +218,25 @@ size_t tp5_moe_workspace_floats(uint32_t rank, uint32_t rows) {
 cudaError_t launch_tp5_moe_decode(const __nv_bfloat16* latent, const uint32_t* picks,
                                   const float* gates, const uint8_t* blobs, size_t blob_bytes,
                                   uint32_t rank, uint32_t rows, float* workspace,
-                                  size_t workspace_floats, float* output, cudaStream_t stream) {
+                                  size_t workspace_floats, float* output, cudaStream_t stream, MoeLayout scales) {
     const size_t required = tp5_moe_workspace_floats(rank, rows);
     const uint32_t units = shards::routed_units(5u, rank).count;
+    if (scales != MoeLayout::Full && scales != MoeLayout::Compact) return cudaErrorInvalidValue;
+    const size_t expected = scales == MoeLayout::Compact
+        ? shards::compact_expert_layout(units).record_bytes * KIMI_EXPERTS + moe_cs::kSignTailBytes
+        : shards::full_expert_layout(units).record_bytes * KIMI_EXPERTS;
     if (required == 0u || workspace_floats < required || !latent || !picks || !gates ||
         !blobs || !workspace || !output ||
         (reinterpret_cast<uintptr_t>(blobs) | reinterpret_cast<uintptr_t>(workspace)) % alignof(float4) != 0u ||
-        blob_bytes != shards::full_expert_layout(units).record_bytes * KIMI_EXPERTS) {
+        blob_bytes != expected) {
         return cudaErrorInvalidValue;
     }
 
     const uint32_t count = rows * KIMI_TOP_K;
     float* partials = workspace + size_t(count) * units * kRoutedUnitChannels;
-    kimi_tp5_moe_fc1<<<count * units, kThreads, 0u, stream>>>(latent, picks, blobs, units, workspace);
+    kimi_tp5_moe_fc1<<<count * units, kThreads, 0u, stream>>>(latent, picks, blobs, units, workspace, scales);
     if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
-    kimi_tp5_moe_down<<<count * kRoutedOutputTiles, kThreads, 0u, stream>>>(picks, blobs, units, workspace, partials);
+    kimi_tp5_moe_down<<<count * kRoutedOutputTiles, kThreads, 0u, stream>>>(picks, blobs, units, workspace, partials, scales);
     if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
     kimi_tp5_moe_fold<<<rows * kRoutedOutputTiles, kRoutedUnitChannels, 0u, stream>>>(picks, gates, partials, output);
     return cudaPeekAtLastError();

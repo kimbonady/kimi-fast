@@ -19,7 +19,7 @@ static void print_usage(const char* prog) {
         "Options:\n"
         "  --dspark <dir>         Optional DSpark checkpoint directory\n"
         "  --rank <0..5>          Rank index (default: 0)\n"
-        "  --experimental-tp5    Write an experimental five-rank pack with full F16 scales\n"
+        "  --experimental-tp5    Write an experimental five-rank pack\n"
         "  --start-layer <0..92>  First layer to pack (default: 0)\n"
         "  --num-layers <1..93>   Number of layers to pack (default: 93)\n"
         "  --threads <N>          Parallel worker threads (default: 8 pack / 4 verify)\n"
@@ -27,10 +27,9 @@ static void print_usage(const char* prog) {
         "  --verify-tensors       With --verify: also check every per-tensor XXH64 (default: header,\n"
         "                         manifest and section checksums only)\n"
         "  --ec-mxfp8             [REMOVED] Unsupported; libkimi_fast requires raw L1 MXFP8\n"
-        "  --compact-scales       Write lossless CompactExpertScales MoE layers (packs the full layout to a\n"
-        "                         unique staged file next to <out>, then converts it exactly like\n"
-        "                         build/kimi_pack_compact; <out> must not exist)\n"
-        "  --full-scales          Use full 24 KiB F16 serving scales (default)\n"
+        "  --compact-scales       Write lossless CompactExpertScales MoE layers. TP5 writes compact records\n"
+        "                         directly. TP6 stages the full layout and converts it. <out> must not exist.\n"
+        "  --full-scales          Use full F16 expert scales (default)\n"
         "  --sharded-embed        Shard embed_tokens across ranks (default: full self-contained SEC_EMBED)\n"
         "  --no-vocab             Skip vocab section\n"
         "  --no-moe               Skip MoE k1p5 + shared k2 sections\n"
@@ -112,7 +111,7 @@ static int run_verify(const std::string& path, uint32_t io_threads, uint32_t all
 
 // Default (full layout): packs into a unique staged file next to <out> and renames it over <out> once it is
 // complete and fsynced. Until then an existing <out> stays intact; on any failure the staged file is removed.
-static int pack_full(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum) {
+static int pack_staged(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum) {
     const std::string final_out = opts.out_path;
     std::string why;
     struct stat st{};
@@ -122,7 +121,8 @@ static int pack_full(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum) {
         return 1;
     }
     kimi_v6::StagedFile staged;
-    if (!staged.create(final_out, "partial", why)) {
+    if ((opts.tp5_compact_expert_scales && !kimi_v6::path_absent(final_out, why)) ||
+        !staged.create(final_out, "partial", why)) {
         std::fprintf(stderr, "[kimi_pack_v6] %s\n", why.c_str());
         return 1;
     }
@@ -131,7 +131,9 @@ static int pack_full(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum) {
         std::fprintf(stderr, "[kimi_pack_v6] FAILED! (%s left unchanged)\n", final_out.c_str());
         return 1;
     }
-    if (!staged.publish_replace(final_out, why)) {
+    const bool published = opts.tp5_compact_expert_scales ? staged.publish(final_out, why)
+                                                          : staged.publish_replace(final_out, why);
+    if (!published) {
         std::fprintf(stderr, "[kimi_pack_v6] FAILED: %s\n", why.c_str());
         return 1;
     }
@@ -235,22 +237,18 @@ int main(int argc, char** argv) {
                           alloc_threads, verify_tensors, true);
     }
 
-    if (opts.world_size == 5u && compact_expert_scales) {
-        std::fprintf(stderr, "[kimi_pack_v6] Experimental TP5 requires full F16 scales\n");
-        return 1;
-    }
-
     if (opts.model_dir.empty() || opts.out_path.empty()) {
         print_usage(argv[0]);
         return 1;
     }
 
     kimi_v6::PackV6Summary sum{};
-    if (compact_expert_scales) {
+    opts.tp5_compact_expert_scales = opts.world_size == 5u && compact_expert_scales;
+    if (compact_expert_scales && !opts.tp5_compact_expert_scales) {
         const int rc = pack_compact(opts, sum);
         if (rc != 0) return rc;
     } else {
-        const int rc = pack_full(opts, sum);
+        const int rc = pack_staged(opts, sum);
         if (rc != 0) return rc;
     }
     if (opts.use_ec_mxfp8 && opts.verbose) {

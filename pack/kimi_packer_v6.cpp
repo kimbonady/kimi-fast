@@ -623,6 +623,38 @@ bool pack_sign_bits(const std::vector<uint8_t>& raw_i8, uint32_t expected_len,
     return true;
 }
 
+bool make_tp5_compact_signs(uint8_t* tail, const std::vector<uint8_t>& in, const std::vector<uint8_t>& out,
+                           const std::array<const uint16_t*, 3>& scales) {
+    namespace cs = kimi::moe_cs;
+    std::memset(tail, 0, cs::kSignTailBytes);
+    for (uint32_t side = 0u; side < 2u; ++side) {
+        const auto& signs = side == 0u ? in : out;
+        auto* relative = tail + side * cs::kMaskWords * sizeof(uint32_t);
+        for (uint32_t block = 0u; block < cs::kBlocks; ++block) {
+            bool nonzero = false;
+            const uint32_t first_table = side == 0u ? 0u : 2u;
+            const uint32_t end_table = side == 0u ? 2u : 3u;
+            for (uint32_t table = first_table; table < end_table; ++table) {
+                for (uint32_t expert = 0u; expert < KIMI_EXPERTS; ++expert) {
+                    const uint16_t magnitude = scales[table][size_t(expert) * cs::kBlocks + block] & 0x7FFFu;
+                    if (magnitude >= 0x7C00u) return false;
+                    nonzero |= magnitude != 0u;
+                }
+            }
+            constexpr uint32_t block_bytes = 16u;
+            const uint32_t begin = block * block_bytes;
+            const uint8_t polarity = (signs[begin] & 1u) != 0u ? 0xFFu : 0u;
+            for (uint32_t i = begin; i < begin + block_bytes; ++i) {
+                relative[i] = signs[i] ^ polarity;
+                if (!nonzero && relative[i] != 0u) return false;
+            }
+        }
+    }
+    std::memcpy(tail + cs::kTailMagicOff, &cs::kTailMagic, sizeof(cs::kTailMagic));
+    std::memcpy(tail + cs::kTailMagicOff + sizeof(cs::kTailMagic), &cs::kTailVersion, sizeof(cs::kTailVersion));
+    return true;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1027,6 +1059,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     auto t0 = Clock::now();
 
     const bool tp5_probe = opts.world_size == 5u;
+    const bool tp5_compact = opts.tp5_compact_expert_scales;
     if ((opts.world_size != KIMI_TP_WORLD && !tp5_probe) || opts.rank >= opts.world_size) {
         std::fprintf(stderr, "[pack_v6] Invalid rank=%u world=%u (expected TP6)\n",
                      opts.rank, opts.world_size);
@@ -1040,7 +1073,11 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         return false;
     }
     if (tp5_probe && opts.compact_scales) {
-        std::fprintf(stderr, "[pack_v6] Experimental TP5 requires full F16 scales\n");
+        std::fprintf(stderr, "[pack_v6] Experimental TP5 does not support the legacy scale format\n");
+        return false;
+    }
+    if (tp5_compact && (!tp5_probe || !opts.pack_moe)) {
+        std::fprintf(stderr, "[pack_v6] Experimental TP5 compact scales require TP5 MoE packing\n");
         return false;
     }
 #ifdef __linux__
@@ -1065,9 +1102,12 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     const uint32_t dense_padded = kimi::shards::packed_dense_channels(opts.world_size, rank);
     const auto routed = kimi::shards::routed_units(opts.world_size, rank);
     const auto routed_layout = kimi::shards::full_expert_layout(routed.count);
+    const auto compact_layout = kimi::shards::compact_expert_layout(routed.count);
     static_assert(kimi::shards::full_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_FULL);
-    const uint32_t routed_stride = opts.compact_scales ? KIMI_EXPERT_STRIDE_COMP
-                                                       : static_cast<uint32_t>(routed_layout.record_bytes);
+    static_assert(kimi::shards::compact_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_CS);
+    uint32_t routed_stride = static_cast<uint32_t>(routed_layout.record_bytes);
+    if (opts.compact_scales) routed_stride = KIMI_EXPERT_STRIDE_COMP;
+    if (tp5_compact) routed_stride = static_cast<uint32_t>(compact_layout.record_bytes);
     std::atomic<uint64_t> ec_bpw_num{0};
     std::atomic<uint64_t> ec_bpw_den{0};
 
@@ -1079,6 +1119,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     if (opts.pack_vocab)     flags |= PACK_V6_FLAG_HAS_VOCAB;
     if (!opts.dspark_dir.empty()) flags |= PACK_V6_FLAG_HAS_DSPARK;
     if (tp5_probe) flags |= PACK_V6_FLAG_TP5_EXPERIMENT;
+    if (tp5_compact) flags |= PACK_V6_FLAG_COMPACT_EXPERT_SCALES;
 
     uint32_t sec_idx_map[SEC_MAX];
     for (uint32_t i = 0; i < SEC_MAX; i++) sec_idx_map[i] = 0xFFFFFFFFu;
@@ -1677,7 +1718,8 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         // --------------------------------------------------------------------
         if (!pw.begin_section(SEC_MOE_K1P5)) return false;
         const uint32_t exp_stride = routed_stride;
-        const uint64_t layer_moe_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
+        const uint64_t expert_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
+        const uint64_t layer_moe_bytes = expert_bytes + (tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u);
         std::vector<uint8_t> moe_layer_buf(layer_moe_bytes);
 
         for (uint32_t i = 0; i < opts.num_layers; i++) {
@@ -1725,6 +1767,13 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             const uint16_t* u_sub = reinterpret_cast<const uint16_t*>(u_sub_b.data());
             const uint16_t* d_suh = reinterpret_cast<const uint16_t*>(d_suh_b.data());
             const uint16_t* d_svb = reinterpret_cast<const uint16_t*>(d_svb_b.data());
+            const std::array<const uint16_t*, 3> block_scales{g_sub, u_sub, d_svb};
+            const std::array<const uint16_t*, 3> local_scales{g_svh, u_svh, d_suh};
+            if (tp5_compact && !make_tp5_compact_signs(moe_layer_buf.data() + expert_bytes,
+                                                       sin_bits, sout_bits, block_scales)) {
+                std::fprintf(stderr, "[pack_v6] Layer %u has nonfinite scales or noncanonical signed zeros\n", L);
+                return false;
+            }
 
             constexpr uint64_t UNIT_BYTES = kimi::shards::kRoutedCodeUnitBytes;
             constexpr uint64_t EXP_FULL_BYTES = kimi::shards::kRoutedUnits * UNIT_BYTES;
@@ -1756,17 +1805,28 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                             routed.count, down_tmp.data(), blob + 2u * expert_code_bytes);
 
                         if (tp5_probe) {
-                            const std::array<const uint16_t*, 3> block_scales{g_sub, u_sub, d_svb};
-                            const std::array<const uint16_t*, 3> local_scales{g_svh, u_svh, d_suh};
+                            namespace cs = kimi::moe_cs;
+                            constexpr uint32_t (*compact_mag[])(uint32_t) = {cs::mag_gate, cs::mag_up, cs::mag_down};
+                            auto* record = reinterpret_cast<uint16_t*>(blob + 3u * expert_code_bytes);
+                            if (tp5_compact) std::memset(record, 0, kimi::shards::kRoutedCompactScalePrefixBytes);
                             for (size_t projection = 0; projection < block_scales.size(); ++projection) {
                                 const auto* signs = projection == 2u ? sout_bits.data() : sin_bits.data();
-                                auto* wide = reinterpret_cast<uint16_t*>(blob + routed_layout.replica_scale_offsets[projection]);
                                 const auto* blocks = block_scales[projection] + uint64_t(e) * 28u;
-                                for (uint32_t channel = 0u; channel < 3584u; ++channel) {
-                                    const uint16_t sign = ((signs[channel / 8u] >> (channel % 8u)) & 1u) << 15u;
-                                    wide[channel] = blocks[channel / 128u] ^ sign;
+                                size_t dst_local = routed_layout.local_scale_offsets[projection];
+                                if (tp5_compact) {
+                                    for (uint32_t block = 0u; block < cs::kBlocks; ++block) {
+                                        const uint16_t sign = (signs[block * 16u] & 1u) << 15u;
+                                        record[compact_mag[projection](block)] = blocks[block] ^ sign;
+                                    }
+                                    dst_local = compact_layout.local_scale_offsets[projection];
+                                } else {
+                                    auto* wide = reinterpret_cast<uint16_t*>(blob + routed_layout.replica_scale_offsets[projection]);
+                                    for (uint32_t channel = 0u; channel < 3584u; ++channel) {
+                                        const uint16_t sign = ((signs[channel / 8u] >> (channel % 8u)) & 1u) << 15u;
+                                        wide[channel] = blocks[channel / 128u] ^ sign;
+                                    }
                                 }
-                                std::memcpy(blob + routed_layout.local_scale_offsets[projection],
+                                std::memcpy(blob + dst_local,
                                             local_scales[projection] + uint64_t(e) * 3072u + first_channel,
                                             routed_channels * sizeof(uint16_t));
                             }
@@ -1801,10 +1861,12 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             lm.moe_sec = pw.cur_sec_idx;
             lm.moe_off = pw.sec_rel_pos;
             lm.moe_bytes = layer_moe_bytes;
-            const auto layout = tp5_probe ? LAYOUT_MOE_FULL_TP5_PROBE : LAYOUT_MOE_COMPACT_TP6;
+            auto layout = tp5_probe ? LAYOUT_MOE_FULL_TP5_PROBE : LAYOUT_MOE_COMPACT_TP6;
+            if (tp5_compact) layout = LAYOUT_MOE_CS_TP5_PROBE;
             if (!pw.append_tensor(tname, DTYPE_TRELLIS_K1P5, layout,
                                   L, moe_layer_buf.data(), layer_moe_bytes,
-                                  0u, KIMI_EXPERTS, KIMI_EXPERTS, exp_stride)) return false;
+                                  0u, KIMI_EXPERTS, KIMI_EXPERTS, exp_stride,
+                                  tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u)) return false;
             f_idx.close();
             f_k1p5.close();
             if (opts.verbose) {
