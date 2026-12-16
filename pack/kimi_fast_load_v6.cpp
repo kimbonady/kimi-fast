@@ -159,6 +159,7 @@ bool validate_tp5_manifest(LoadedPackV6& pack, std::string& why) {
     const auto router = shards::router_rows(5u, hdr.rank);
     const auto shared = shards::shared_channels(5u, hdr.rank);
     const auto shared_bytes = shards::shared_k2_weight_bytes(shared.count);
+    constexpr uint64_t dense_align = PACK_V6_TENSOR_ALIGN;
     uint64_t dense_end = 0u;
     for (layer = 0u; layer < hdr.num_layers; ++layer) {
         const auto& m = pack.layers[layer];
@@ -166,7 +167,7 @@ bool validate_tp5_manifest(LoadedPackV6& pack, std::string& why) {
         const bool is_dense = layer == 0u;
         if (m.layer_idx != layer || m.is_dense_ffn != uint32_t(is_dense) || m.is_mla != uint32_t(mla) ||
             m.has_moe != uint32_t(!is_dense) || m.dense_sec != dense_sec ||
-            m.dense_off != ((dense_end + PACK_V6_TENSOR_ALIGN - 1u) & ~(PACK_V6_TENSOR_ALIGN - 1u)) ||
+            m.dense_off != ((dense_end + dense_align - 1u) & ~(dense_align - 1u)) ||
             m.dense_off > pack.sections[dense_sec].logical_bytes ||
             m.dense_bytes == 0u || m.dense_bytes > pack.sections[dense_sec].logical_bytes - m.dense_off) {
             why = "invalid TP5 layer metadata at layer " + std::to_string(layer);
