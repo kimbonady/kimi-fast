@@ -18,7 +18,8 @@ static void print_usage(const char* prog) {
         "and synced, so a failed run leaves an existing <out> untouched (needs free space for both meanwhile).\n"
         "Options:\n"
         "  --dspark <dir>         Optional DSpark checkpoint directory\n"
-        "  --rank <0..5>          TP6 rank index (default: 0)\n"
+        "  --rank <0..5>          Rank index (default: 0)\n"
+        "  --experimental-tp5    Write an experimental five-rank pack with full F16 scales\n"
         "  --start-layer <0..92>  First layer to pack (default: 0)\n"
         "  --num-layers <1..93>   Number of layers to pack (default: 93)\n"
         "  --threads <N>          Parallel worker threads (default: 8 pack / 4 verify)\n"
@@ -30,7 +31,7 @@ static void print_usage(const char* prog) {
         "                         unique staged file next to <out>, then converts it exactly like\n"
         "                         build/kimi_pack_compact; <out> must not exist)\n"
         "  --full-scales          Use full 24 KiB F16 serving scales (default)\n"
-        "  --sharded-embed        Shard embed_tokens across TP6 (default: full self-contained SEC_EMBED)\n"
+        "  --sharded-embed        Shard embed_tokens across ranks (default: full self-contained SEC_EMBED)\n"
         "  --no-vocab             Skip vocab section\n"
         "  --no-moe               Skip MoE k1p5 + shared k2 sections\n"
         "  --quiet                Minimal output\n",
@@ -191,6 +192,8 @@ int main(int argc, char** argv) {
             opts.out_path = argv[++i];
         } else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
             opts.rank = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--experimental-tp5") == 0) {
+            opts.world_size = 5u;
         } else if (std::strcmp(argv[i], "--start-layer") == 0 && i + 1 < argc) {
             opts.start_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--num-layers") == 0 && i + 1 < argc) {
@@ -230,6 +233,11 @@ int main(int argc, char** argv) {
     if (!verify_path.empty()) {
         return run_verify(verify_path, threads_explicit ? verify_threads : 4u,
                           alloc_threads, verify_tensors, true);
+    }
+
+    if (opts.world_size == 5u && compact_expert_scales) {
+        std::fprintf(stderr, "[kimi_pack_v6] Experimental TP5 requires full F16 scales\n");
+        return 1;
     }
 
     if (opts.model_dir.empty() || opts.out_path.empty()) {

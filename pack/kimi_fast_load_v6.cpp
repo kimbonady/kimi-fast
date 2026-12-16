@@ -328,6 +328,9 @@ bool load_pack_v6(const std::string& path,
     if (xxh64(&hdr, offsetof(PackV6Header, header_xxh64), 0) != hdr.header_xxh64) {
         return fail("Header XXH64 checksum mismatch");
     }
+    if ((hdr.flags & PACK_V6_FLAG_TP5_EXPERIMENT) != 0u) {
+        return fail("Experimental TP5 pack is not supported by this serving loader");
+    }
     if (hdr.total_file_bytes != actual_file_size ||
         (hdr.total_file_bytes % PACK_V6_DIRECT_ALIGN) != 0ull) {
         return fail("File size mismatch or not 4 KiB aligned");

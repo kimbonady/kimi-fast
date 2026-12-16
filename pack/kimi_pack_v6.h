@@ -65,7 +65,7 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 // Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
-static constexpr uint32_t PACK_V6_FLAG_TP5_LAYER0_PROBE       = 1u << 10; // CPU/GPU fixture, not a serving pack
+static constexpr uint32_t PACK_V6_FLAG_TP5_EXPERIMENT         = 1u << 10; // Experimental layout, rejected by the serving loader
 
 // Special PackV6TensorDesc::layer_idx sentinels
 static constexpr uint32_t PACK_V6_LAYER_VISION = 0xFFFFFFFDu;
@@ -111,6 +111,8 @@ enum PackV6Layout : uint32_t {
     LAYOUT_MOE_COMPACT_TP6  = 4u,  // [E=896][gate|up|down_T|compact_4k_scales]
     LAYOUT_SHARED_K2_TP6    = 5u,  // [gate|up|down_T|f16_scales]
     LAYOUT_MOE_CS_TP6       = 6u,  // [E=896][gate|up|down_T|3,328 B CompactExpertScales record] + 4 KiB sign tail
+    LAYOUT_MOE_FULL_TP5_PROBE = 7u,  // [E=896][gate|up|down_T|variable-width full F16 scales]
+    LAYOUT_SHARED_K2_TP5_PROBE = 8u, // [gate|up|down_T|variable-width full F16 scales]
 };
 
 // ============================================================================

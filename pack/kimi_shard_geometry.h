@@ -58,12 +58,28 @@ constexpr Range shared_channels(uint32_t world, uint32_t rank) {
     return distribute(6144u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
 }
 
+constexpr Range routed_down_rows(uint32_t world, uint32_t rank) {
+    return distribute(3584u / 32u, world, rank, 32u);
+}
+
+constexpr Range routed_up_rows(uint32_t world, uint32_t rank) {
+    return distribute(7168u / 32u, world, rank, 32u);
+}
+
+constexpr Range router_rows(uint32_t world, uint32_t rank) {
+    return distribute(896u / 2u, world, rank, 2u);
+}
+
 constexpr Range draft_kv_heads(uint32_t world, uint32_t rank) {
     return distribute(16u, world, rank);
 }
 
 constexpr Range draft_q_heads(uint32_t world, uint32_t rank) {
     return distribute(16u, world, rank, 6u);
+}
+
+constexpr Range draft_intermediate(uint32_t world, uint32_t rank) {
+    return distribute(14336u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
 }
 
 constexpr Range vocab_rows(uint32_t world, uint32_t rank) {
