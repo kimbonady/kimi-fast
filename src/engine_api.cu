@@ -470,7 +470,7 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     routed_fp8   = static_cast<uint8_t*>(bump(16ull * KIMI_ROUTED_HIDDEN));
     routed_sc  = static_cast<uint8_t*>(bump(16ull * (KIMI_ROUTED_HIDDEN / 32u)));
     shared_out = static_cast<float*>(bump(16ull * KIMI_HIDDEN * 4ull));
-    shared_part = static_cast<float*>(bump(114688ull * 4ull));
+    shared_part = static_cast<float*>(bump(KIMI_SHARED_K2_PART_FLOATS * sizeof(float)));
     shared_bt  = static_cast<uint32_t*>(bump(8ull * 512ull * 4ull));
     router_scr = static_cast<float*>(bump(16ull * KIMI_EXPERTS * 4ull));
     topk_ids   = static_cast<uint32_t*>(bump(16ull * KIMI_TOP_K * 4ull));

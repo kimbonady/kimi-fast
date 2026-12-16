@@ -2980,7 +2980,7 @@ void launch_moe_tp6_k1p5_down_quadob_f32ref(
 // 4. Fast trellis_k2 (K2 = 4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, H = 7168)
 //    Split-K = 7 across 56 K-blocks -> 8 out_blks x 7 sk = 56 CTAs (saturates ALL 48 GB10 SMs, >= 210 GB/s!)
 // ============================================================================
-static constexpr uint32_t SH_SK = 7u;  // 56 / 7 = 8 K-blocks/CTA exact!
+static constexpr uint32_t SH_SK = KIMI_SHARED_K2_SPLIT_K;
 
 template <uint32_t Blocks>
 __global__ __maxnreg__(56)

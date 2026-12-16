@@ -749,7 +749,9 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
 constexpr uint32_t KIMI_MOE_XWHT_ROWS       = KIMI_WIDE_DECODE_FAST ? KIMI_MOE_WIDE_ROWS : KIMI_MAX_DECODE_M;
 constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
-constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
+constexpr uint32_t KIMI_SHARED_K2_SPLIT_K = 7u;
+constexpr uint64_t KIMI_SHARED_K2_PART_FLOATS = KIMI_SHARED_K2_SPLIT_K * 2ull * 8u * 8u * 128u;
+constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * KIMI_SHARED_K2_PART_FLOATS;
 constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
 void launch_moe_group_dispatch_wide(
     const uint32_t* topk_ids,        // [M, 16]
@@ -925,7 +927,8 @@ void launch_shared_k2_mlp(
     const KimiStepState* d_state,
     uint32_t explicit_m,
     cudaStream_t stream,
-    float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+    float* partial_scratch = nullptr);  // KIMI_SHARED_K2_PART_FLOATS (448 KiB); required for M > 8.
+                                       // With nullptr, out_hidden also serves as the scratch buffer.
 
 // Shared expert contribution for TP5 [rows, 7168], before the FP32 rank reduction.
 // weights is the packed shared_k2 tensor and workspace holds the B tables and split-K partials.

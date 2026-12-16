@@ -49,7 +49,7 @@ std::vector<double> run(const std::string& directory, uint32_t world, uint32_t r
             check(cudaDeviceSynchronize(), "execute TP5 shared MLP");
         } else {
             DeviceBuffer<uint32_t> btab(8u * 512u);
-            DeviceBuffer<float> partials(7u * 2u * 8u * 8u * 128u);
+            DeviceBuffer<float> partials(kimi::KIMI_SHARED_K2_PART_FLOATS);
             const auto* base = device_weights.ptr;
             kimi::launch_shared_k2_mlp(input, base, base + codes, base + 2u * codes,
                                        reinterpret_cast<const __half*>(base + 3u * codes),
