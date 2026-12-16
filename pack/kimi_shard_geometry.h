@@ -1,0 +1,61 @@
+#pragma once
+
+#include <cstdint>
+
+namespace kimi::shards {
+
+struct Range {
+    uint32_t first;
+    uint32_t count;
+};
+
+inline constexpr uint32_t kRoutedUnitChannels = 128u;
+inline constexpr uint32_t kRoutedUnits = 24u;
+inline constexpr uint32_t kRoutedOutputTiles = 28u;
+inline constexpr uint32_t kRoutedCodeTileBytes = 3072u;
+inline constexpr uint32_t kRoutedCodeUnitBytes = kRoutedOutputTiles * kRoutedCodeTileBytes;
+
+constexpr bool valid_rank(uint32_t world, uint32_t rank) {
+    return (world == 4u || world == 5u || world == 6u) && rank < world;
+}
+
+constexpr Range distribute(uint32_t units, uint32_t world, uint32_t rank, uint32_t scale = 1u) {
+    if (!valid_rank(world, rank)) return {};
+    const uint32_t base = units / world;
+    const uint32_t larger = units % world;
+    return {(rank * base + (rank < larger ? rank : larger)) * scale,
+            (base + (rank < larger ? 1u : 0u)) * scale};
+}
+
+constexpr Range routed_units(uint32_t world, uint32_t rank) {
+    if (!valid_rank(world, rank)) return {};
+    if (world == 5u) {
+        // Give the API rank the lighter expert shard. It also owns the extra draft KV group.
+        return rank == 0u ? Range{0u, 4u} : Range{4u + (rank - 1u) * 5u, 5u};
+    }
+    return distribute(kRoutedUnits, world, rank);
+}
+
+constexpr Range attention_heads(uint32_t world, uint32_t rank) {
+    return distribute(96u, world, rank);
+}
+
+constexpr Range shared_channels(uint32_t world, uint32_t rank) {
+    return distribute(6144u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
+}
+
+constexpr Range draft_kv_heads(uint32_t world, uint32_t rank) {
+    return distribute(16u, world, rank);
+}
+
+constexpr Range draft_q_heads(uint32_t world, uint32_t rank) {
+    return distribute(16u, world, rank, 6u);
+}
+
+constexpr Range vocab_rows(uint32_t world, uint32_t rank) {
+    // TP6 packs in service use 16-row alignment. Keep those original slices.
+    return world == 6u ? distribute(163840u / 16u, world, rank, 16u)
+                      : distribute(163840u / 256u, world, rank, 256u);
+}
+
+}  // namespace kimi::shards

@@ -1,6 +1,7 @@
 // kimi_packer_v6.cpp — Streaming Single-Pass ModelManifest v6 Packer + Exact Math Primitives
 // Strictly self-contained inside kimi-fast/pack/. Zero modifications outside pack/.
 #include "kimi_pack_v6.h"
+#include "kimi_routed_expert_shard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1668,9 +1669,11 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             const uint16_t* d_suh = reinterpret_cast<const uint16_t*>(d_suh_b.data());
             const uint16_t* d_svb = reinterpret_cast<const uint16_t*>(d_svb_b.data());
 
-            constexpr uint64_t UNIT_BYTES = 28ull * 3072ull;  // 86,016 B
-            constexpr uint64_t EXP_FULL_BYTES = 24ull * UNIT_BYTES;
-            const uint64_t rank_unit_off = uint64_t(rank) * 4ull * UNIT_BYTES;
+            constexpr uint64_t UNIT_BYTES = kimi::shards::kRoutedCodeUnitBytes;
+            constexpr uint64_t EXP_FULL_BYTES = kimi::shards::kRoutedUnits * UNIT_BYTES;
+            static_assert(kimi::shards::full_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_FULL);
+            const auto shard = kimi::shards::routed_units(KIMI_TP_WORLD, rank);
+            const uint64_t rank_unit_off = uint64_t(shard.first) * UNIT_BYTES;
 
             // Parallelize all 896 experts across num_threads (pread is thread-safe!)
             std::atomic<uint32_t> next_e{0};
@@ -1691,14 +1694,8 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                             failed.store(true, std::memory_order_release);
                             break;
                         }
-                        // Pre-transpose down [kb=0..3][ob=0..27] -> [ob=0..27][kb=0..3]
-                        uint8_t* down_dst = blob + 2u * KIMI_EXPERT_CODES_BYTES;
-                        for (uint32_t kb = 0; kb < 4u; kb++) {
-                            for (uint32_t ob = 0; ob < 28u; ob++) {
-                                std::memcpy(down_dst + (uint64_t(ob) * 4u + kb) * 3072ull,
-                                            down_tmp.data() + (uint64_t(kb) * 28u + ob) * 3072ull, 3072ull);
-                            }
-                        }
+                        kimi::shards::transpose_routed_down_codes(
+                            shard.count, down_tmp.data(), blob + 2u * KIMI_EXPERT_CODES_BYTES);
                         // Build compact exact scales (4 KiB) — or legacy expanded (24 KiB) if requested
                         CompactExpertScales comp{};
                         std::memcpy(comp.gate_su_block, g_sub + uint64_t(e) * 28u, 28u * 2u);

@@ -604,7 +604,7 @@ $(CTX_LIB): FORCE ctx/kimi_ctx_v6.h ctx/ctx_v6_bounds.cuh ctx/dsa_indexer.cu ctx
 $(COMM_LIB): FORCE comm/router_rows.h sched/sched_page.h comm/kimi_comm_v5.h comm/comm_ptx_v5.cuh comm/comm_prefill_v5.cuh comm/comm_proxy_v5.cpp include/kimi_vision_switch.h comm/comm_decode_v5.cu comm/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
 	$(MAKE) -C comm CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_comm_v5.a
 
-$(PACK_LIB): pack/kimi_pack_v6.h pack/kimi_packer_v6.cpp pack/kimi_fast_load_v6.cpp pack/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
+$(PACK_LIB): pack/kimi_pack_v6.h pack/kimi_packer_v6.cpp pack/kimi_fast_load_v6.cpp pack/kimi_pack_compact.cpp pack/kimi_shard_geometry.h pack/kimi_routed_expert_shard.h pack/kimi_routed_expert_shard.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched, which keeps its own flag stamp.
