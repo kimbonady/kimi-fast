@@ -117,6 +117,26 @@ public:
         for (uint32_t r = 0u; r < ranks; ++r) check_status(lanes[r].decoder->reset(), "clear target caches", r);
     }
 
+    void save_prefix() {
+        for (uint32_t r = 0u; r < ranks; ++r) {
+            check_status(lanes[r].decoder->save_prefix(lanes[r].stream), "save target prefix", r);
+        }
+    }
+
+    void restore_prefix(uint32_t length) {
+        for (uint32_t r = 0u; r < ranks; ++r) {
+            check_status(lanes[r].decoder->restore_prefix(length, lanes[r].stream), "restore target prefix", r);
+            check(lanes[r].decoder->length() == length, "did not restore the saved cache length");
+        }
+    }
+
+    void verify_reset_invalidates_prefix(uint32_t length) {
+        for (auto& lane : lanes) {
+            check(lane.decoder->restore_prefix(length, lane.stream) == KIMI_FAST_ERR_INVALID_ARG,
+                  "restored a prefix after requesting a fresh cache");
+        }
+    }
+
     void verify_full(uint32_t capacity) {
         for (auto& lane : lanes) {
             check(lane.decoder->begin(pos_input, lane.stream) == KIMI_FAST_ERR_OOM && lane.decoder->length() == capacity,
@@ -284,18 +304,35 @@ int main(int argc, char** argv) {
         }
         Mesh mesh(argv[1]);
         mesh.open(524288u);
+        const uint32_t prefix = steps > keep ? keep - 1u : std::min(3u, steps);
         int history = 0;
+        int saved_history = 0;
         for (uint32_t i = 0u; i < steps; ++i) {
             if (i < keep) history += sign(i);
             const uint32_t expected = history == 0 ? 0u : (history > 0 ? pos_winner : neg_winner);
             mesh.submit(sign(i) > 0 ? pos_input : neg_input);
             mesh.verify(expected, i + 1u);
+            if (i + 1u == prefix) {
+                mesh.save_prefix();
+                saved_history = history;
+            }
             if (i < 6u || i >= keep - 1u || (i + 1u) % 512u == 0u) {
                 std::printf("root step %u: greedy id %u on every rank, oracle sum %d\n", i + 1u, expected, history);
                 std::fflush(stdout);
             }
         }
+        mesh.submit(neg_input, false);
+        mesh.verify(UINT32_MAX, steps + 1u);
+        mesh.restore_prefix(prefix);
+        for (uint32_t i = prefix; i < prefix + 3u; ++i) {
+            if (i < keep) saved_history += sign(i);
+            const uint32_t expected = saved_history == 0 ? 0u : (saved_history > 0 ? pos_winner : neg_winner);
+            mesh.submit(sign(i) > 0 ? pos_input : neg_input);
+            mesh.verify(expected, i + 1u);
+        }
+        std::printf("TP5 restored prefix at %u tokens and matched three oracle steps\n", prefix);
         mesh.reset();
+        mesh.verify_reset_invalidates_prefix(prefix);
         mesh.submit(neg_input);
         mesh.verify(neg_winner, 1u);
         mesh.reset();

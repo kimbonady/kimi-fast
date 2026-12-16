@@ -33,6 +33,8 @@ public:
     KimiFastStatus decode(uint32_t token, uint32_t& next_token, cudaStream_t stream);
     KimiFastStatus ingest(uint32_t token, cudaStream_t stream);
     uint32_t length() const;
+    KimiFastStatus save_prefix(cudaStream_t stream);
+    KimiFastStatus restore_prefix(uint32_t length, cudaStream_t stream);
 
     // The same submission path split at collective boundaries, for schedulers
     // hosting several ranks on one GPU. Advance every rank before waiting.

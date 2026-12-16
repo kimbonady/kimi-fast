@@ -20,7 +20,9 @@ namespace {
 
 constexpr uint32_t ranks = 5u;
 constexpr uint32_t context_limit = 524288u;
-constexpr uint64_t boot_protocol = 0x31544F4F42355054ull; // TP5BOOT1
+constexpr uint64_t boot_protocol = 0x32544F4F42355054ull; // TP5BOOT2
+constexpr uint32_t ctrl_save_prefix = 32u;
+constexpr uint32_t ctrl_restore_prefix = 33u;
 
 bool requested_layers(uint32_t& layers) {
     layers = KIMI_NUM_LAYERS;
@@ -56,6 +58,8 @@ struct KimiFastHandle {
     kimi::HostNumaBuf embed;
     std::vector<kimi::LoadedLayer> layers;
     std::vector<uint32_t> input;
+    std::vector<uint32_t> prefix;
+    uint32_t prefix_next_token = 0u;
     std::unique_ptr<kimi::Tp5RootDecoder> decoder;
 
     KimiFastStatus abort(KimiFastStatus status) {
@@ -75,6 +79,7 @@ struct KimiFastHandle {
             const auto status = decoder->reset();
             if (status != KIMI_FAST_OK) return status;
             pending_commit = false;
+            prefix.clear();
         }
         for (uint32_t i = 0u; i + 1u < count; ++i) {
             const auto status = decoder->ingest(tokens[i], stream);
@@ -97,6 +102,23 @@ struct KimiFastHandle {
         const uint8_t same = common != 0u && local == head;
         uint8_t agreed = 0u;
         return kimi_comm_v5_ctrl_allreduce_and_bytes(comm, &same, &agreed, sizeof(agreed)) && agreed != 0u;
+    }
+
+    KimiFastStatus sync_prefix(uint32_t op, uint32_t length) {
+        if (rank == 0u) {
+            const CtrlCmd cmd{op, 0u, 0u, length};
+            if (!kimi_comm_v5_bcast_ctrl(comm, &cmd, sizeof(cmd))) return abort(KIMI_FAST_ERR_RDMA);
+        }
+        const auto status = op == ctrl_save_prefix ?
+            (decoder->length() == length ? decoder->save_prefix(stream) : KIMI_FAST_ERR_FORMAT) :
+            decoder->restore_prefix(length, stream);
+        const uint8_t local = status == KIMI_FAST_OK;
+        uint8_t all = 0u;
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, &local, &all, sizeof(all))) {
+            return abort(KIMI_FAST_ERR_RDMA);
+        }
+        if (!all) return abort(status == KIMI_FAST_OK ? KIMI_FAST_ERR_FORMAT : status);
+        return KIMI_FAST_OK;
     }
 };
 
@@ -122,6 +144,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         h->capacity = cfg->max_context;
         // The socket layer can then reject a whole chunk before receiving its payload.
         if (h->rank != 0u) h->input.resize(h->capacity);
+        else h->prefix.reserve(h->capacity);
 
         uint8_t *lm_w = nullptr, *lm_s = nullptr;
         __nv_bfloat16 *final_norm = nullptr, *res_norm = nullptr, *res_proj = nullptr;
@@ -197,6 +220,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* caps) {
     caps->max_context_tokens = h->capacity;
     caps->max_concurrency = 1u;
     caps->kv_pool_tokens = h->capacity;
+    caps->supports_prefix_cache = 1u;
     caps->reserved[0] = KIMI_CAP_SINGLE_NATIVE_CONTEXT;
     return KIMI_BATCH_OK;
 }
@@ -210,6 +234,33 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
         !kimi_comm_v5_bcast_ctrl(h->comm, tokens, size_t(count) * sizeof(uint32_t))) return h->abort(KIMI_FAST_ERR_RDMA);
     const auto status = h->consume(tokens, count, start, *next_token);
     return status == KIMI_FAST_OK ? status : h->abort(status);
+}
+
+KimiFastStatus kimi_fast_single_lookup_prefix(KimiFastHandle* h, const uint32_t* tokens, uint32_t count,
+                                              uint32_t* cached_tokens, uint32_t* next_token) {
+    if (!h || !h->ready || h->rank != 0u || !tokens || count == 0u || count > h->capacity ||
+        !cached_tokens || !next_token || h->pending_commit) return KIMI_FAST_ERR_INVALID_ARG;
+    *cached_tokens = 0u;
+    if (h->prefix.empty() || count < h->prefix.size() || !std::equal(h->prefix.begin(), h->prefix.end(), tokens)) {
+        return KIMI_FAST_OK;
+    }
+    const auto length = static_cast<uint32_t>(h->prefix.size());
+    const auto status = h->sync_prefix(ctrl_restore_prefix, length);
+    if (status != KIMI_FAST_OK) return status;
+    *cached_tokens = length;
+    *next_token = h->prefix_next_token;
+    return KIMI_FAST_OK;
+}
+
+KimiFastStatus kimi_fast_single_save_prefix(KimiFastHandle* h, const uint32_t* tokens, uint32_t count,
+                                            uint32_t next_token) {
+    if (!h || !h->ready || h->rank != 0u || h->pending_commit || count != h->decoder->length() ||
+        !valid_tokens(tokens, count) || next_token >= KIMI_VOCAB) return KIMI_FAST_ERR_INVALID_ARG;
+    const auto status = h->sync_prefix(ctrl_save_prefix, count);
+    if (status != KIMI_FAST_OK) return status;
+    h->prefix.assign(tokens, tokens + count);
+    h->prefix_next_token = next_token;
+    return KIMI_FAST_OK;
 }
 
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* state,
@@ -258,6 +309,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
         } else if (cmd.op == CTRL_VERIFY && cmd.count < KIMI_VOCAB &&
                    cmd.start_pos == h->decoder->length() && cmd.start_pos < h->capacity) {
             status = h->decoder->decode(cmd.count, next_token, h->stream);
+        } else if ((cmd.op == ctrl_save_prefix || cmd.op == ctrl_restore_prefix) && cmd.count == 0u &&
+                   cmd.start_pos > 0u && cmd.start_pos <= h->capacity) {
+            status = h->sync_prefix(cmd.op, cmd.start_pos);
         }
         if (status != KIMI_FAST_OK) return h->abort(status);
     }
@@ -271,6 +325,6 @@ void kimi_fast_free(KimiFastHandle* h) {
     delete h;
 }
 
-const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v1"; }
+const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v2"; }
 
 }  // extern "C"

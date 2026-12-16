@@ -116,6 +116,10 @@ struct Tp5RootDecoder::State {
         if (h_input) cudaFreeHost(h_input);
         cudaFree(kda);
         cudaFree(conv);
+        cudaFree(prefix_kda);
+        cudaFree(prefix_conv);
+        cudaFree(prefix_page_bounds);
+        cudaFree(prefix_sub_bounds);
         cudaFree(expert_work);
         cudaFree(shared_work);
     }
@@ -136,6 +140,11 @@ struct Tp5RootDecoder::State {
     uint32_t* h_input = nullptr;
     float* kda = nullptr;
     Bf16* conv = nullptr;
+    uint32_t prefix_length = 0u;
+    float* prefix_kda = nullptr;
+    Bf16* prefix_conv = nullptr;
+    CtxV6PageBounds* prefix_page_bounds = nullptr;
+    CtxV6SubBounds* prefix_sub_bounds = nullptr;
     float* expert_work = nullptr;
     void* shared_work = nullptr;
     size_t expert_floats = 0u;
@@ -159,8 +168,59 @@ struct Tp5RootDecoder::State {
             if (status != KIMI_FAST_OK) return status;
         }
         const auto status = cuda_status(cudaStreamSynchronize(nullptr));
-        if (status == KIMI_FAST_OK) committed = 0u;
+        if (status == KIMI_FAST_OK) committed = prefix_length = 0u;
         return status;
+    }
+
+    KimiFastStatus copy_prefix(bool save, uint32_t length, cudaStream_t target_stream) {
+        if (phase != Phase::idle || !length || (save ? length != committed : length != prefix_length)) {
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        if (transport_fault()) return KIMI_FAST_ERR_RDMA;
+        auto copy = [save, target_stream](void* snapshot, void* live, size_t bytes) {
+            return cudaMemcpyAsync(save ? snapshot : live, save ? live : snapshot, bytes,
+                                   cudaMemcpyDeviceToDevice, target_stream);
+        };
+        auto status = cudaSuccess;
+        if (kda_count) {
+            status = copy(prefix_kda, kda, size_t(kda_count) * kda_column * sizeof(float));
+            if (status == cudaSuccess) {
+                status = copy(prefix_conv, conv, size_t(kda_count) * conv_column * sizeof(Bf16));
+            }
+        }
+
+        // The committed KV rows remain in place. Only the last partial page's
+        // bounds can have changed since the checkpoint on an append-only sequence.
+        const auto page = length / CTX_V6_PAGE_TOKENS;
+        const bool owns_tail = (length % CTX_V6_PAGE_TOKENS != 0u) && (page % ranks == comm.rank);
+        if (owns_tail) {
+            for (size_t layer = 0; layer < pools.size() && status == cudaSuccess; ++layer) {
+                const auto& pool = pools[layer];
+                const size_t local = page / ranks;
+                status = copy(prefix_page_bounds + layer, pool.d_page_bounds + local, sizeof(CtxV6PageBounds));
+                if (status == cudaSuccess) {
+                    status = copy(prefix_sub_bounds + layer * CTX_V6_SUBS_PER_PAGE,
+                                  pool.d_sub_bounds + local * CTX_V6_SUBS_PER_PAGE,
+                                  sizeof(CtxV6SubBounds) * CTX_V6_SUBS_PER_PAGE);
+                }
+            }
+        }
+        const auto sync = cudaStreamSynchronize(target_stream);
+        if (status == cudaSuccess) status = sync;
+        if (status != cudaSuccess) {
+            phase = Phase::failed;
+            return cuda_status(status);
+        }
+        if (save) {
+            prefix_length = length;
+        } else {
+            for (auto& pool : pools) {
+                pool.committed_kv_len = length;
+                pool.staged_count = pool.staged_mla_count = pool.staged_dsa_count = 0u;
+            }
+            committed = length;
+        }
+        return KIMI_FAST_OK;
     }
 
     KimiFastStatus allocate() {
@@ -177,7 +237,9 @@ struct Tp5RootDecoder::State {
         if (cudaMalloc(&scratch, sizeof(RootBuffers)) != cudaSuccess ||
             cudaMallocHost(&h_input, sizeof(uint32_t)) != cudaSuccess ||
             (kda_count && (cudaMalloc(&kda, size_t(kda_count) * kda_column * sizeof(float)) != cudaSuccess ||
-                           cudaMalloc(&conv, size_t(kda_count) * conv_column * sizeof(Bf16)) != cudaSuccess))) {
+                           cudaMalloc(&conv, size_t(kda_count) * conv_column * sizeof(Bf16)) != cudaSuccess ||
+                           cudaMalloc(&prefix_kda, size_t(kda_count) * kda_column * sizeof(float)) != cudaSuccess ||
+                           cudaMalloc(&prefix_conv, size_t(kda_count) * conv_column * sizeof(Bf16)) != cudaSuccess))) {
             return KIMI_FAST_ERR_OOM;
         }
         if (expert_floats) {
@@ -187,6 +249,9 @@ struct Tp5RootDecoder::State {
         }
         if (mla_count) {
             pools.resize(mla_count);
+            if (cudaMalloc(&prefix_page_bounds, size_t(mla_count) * sizeof(CtxV6PageBounds)) != cudaSuccess ||
+                cudaMalloc(&prefix_sub_bounds, size_t(mla_count) * CTX_V6_SUBS_PER_PAGE *
+                    sizeof(CtxV6SubBounds)) != cudaSuccess) return KIMI_FAST_ERR_OOM;
             // Even short test sequences reserve one page per rank. Admission still uses capacity.
             const CtxV6PoolConfig conf{std::max(capacity, ranks * CTX_V6_PAGE_TOKENS), rank, ranks, 1u};
             for (auto& pool : pools) {
@@ -427,6 +492,14 @@ KimiFastStatus Tp5RootDecoder::reset() {
 }
 
 uint32_t Tp5RootDecoder::length() const { return state_ ? state_->committed : 0u; }
+
+KimiFastStatus Tp5RootDecoder::save_prefix(cudaStream_t stream) {
+    return state_ ? state_->copy_prefix(true, state_->committed, stream) : KIMI_FAST_ERR_INVALID_ARG;
+}
+
+KimiFastStatus Tp5RootDecoder::restore_prefix(uint32_t length, cudaStream_t stream) {
+    return state_ ? state_->copy_prefix(false, length, stream) : KIMI_FAST_ERR_INVALID_ARG;
+}
 
 KimiFastStatus Tp5RootDecoder::begin(uint32_t token, cudaStream_t stream, bool sample) {
     if (!state_ || state_->phase != State::Phase::idle || token >= KIMI_VOCAB) return KIMI_FAST_ERR_INVALID_ARG;
