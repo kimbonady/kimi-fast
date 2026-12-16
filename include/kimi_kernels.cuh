@@ -927,6 +927,13 @@ void launch_shared_k2_mlp(
     cudaStream_t stream,
     float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
 
+// Shared expert contribution for TP5 [rows, 7168], before the FP32 rank reduction.
+// weights is the packed shared_k2 tensor and workspace holds the B tables and split-K partials.
+size_t tp5_shared_k2_workspace_bytes(uint32_t rank);
+cudaError_t launch_tp5_shared_k2_mlp(const __nv_bfloat16* input, const uint8_t* weights, size_t weight_bytes,
+                                    uint32_t rank, uint32_t rows, void* workspace, size_t workspace_bytes,
+                                    float* output, cudaStream_t stream);
+
 // Shared MLP for 1..KIMI_MOE_WIDE_ROWS explicit rows that streams each shared weight once
 // for all rows. Bit-identical per row to launch_shared_k2_mlp. Returns false on bad args
 // or a launch error.
