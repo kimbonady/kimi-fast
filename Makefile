@@ -441,6 +441,7 @@ CU_SRCS := \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
 	src/tp5_moe_decode.cu \
+	src/target_root_decode.cu \
 	src/moe_decode_wht.cu \
 	src/kimi_glp_runtime.cu \
 	src/kernels_extra_dspark.cu \
@@ -550,6 +551,8 @@ src/engine_batch.o src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scop
 src/engine_api.o: src/l18_finch.h src/c18_credit.h dspark_tree/ast_resident_head.h
 src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
 src/tp5_moe_decode.o: src/tp5_moe_decode.h pack/kimi_routed_expert_shard.h pack/kimi_shard_geometry.h
+src/target_root_decode.o: src/target_root_decode.h pack/kimi_shard_geometry.h
+src/kernels_moe_trellis.o: pack/kimi_shard_geometry.h
 src/kernels_kda_mla.o: include/kimi_kda_fused_decode.cuh include/kimi_mla_projection.cuh pack/kimi_shard_geometry.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h

@@ -552,4 +552,15 @@ bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
                         std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales = kimi::MoeLayout::Full,
                         bool rotated = false);
 
+struct PackedDenseLayer {
+    PackV6LayerMeta meta{};
+    std::vector<PackV6TensorDesc> tensors;
+    std::vector<uint8_t> bytes;
+};
+
+// Bound an individual dense section to its layer descriptor for isolated forward tests.
+// Tensor offsets returned in output are relative to the beginning of output.bytes.
+bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
+                              size_t max_bytes, PackedDenseLayer& output, std::string& why);
+
 }  // namespace kimi_v6

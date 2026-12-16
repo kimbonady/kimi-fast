@@ -24,6 +24,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <future>
+#include <set>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -697,6 +698,75 @@ bool compact_impl(const std::string& src_path, const std::string& dst_path, Comp
 }
 
 }  // namespace
+
+bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
+                              size_t max_bytes, PackedDenseLayer& output, std::string& why) {
+    UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0) { why = "cannot open " + path + ": " + errno_str(); return false; }
+    SrcPack pack;
+    if (!read_src_manifest(input.get(), pack, why)) return false;
+    const auto& header = pack.hdr;
+    if ((world != 5u && world != 6u) || rank >= world || header.rank != rank || header.world_size != world ||
+        ((header.flags & PACK_V6_FLAG_TP5_EXPERIMENT) != 0u) != (world == 5u) ||
+        (header.flags & PACK_V6_FLAG_EC_MXFP8) != 0u ||
+        header.total_model_layers != KIMI_NUM_LAYERS || header.start_layer >= KIMI_NUM_LAYERS ||
+        header.num_layers > KIMI_NUM_LAYERS - header.start_layer ||
+        layer < header.start_layer || layer - header.start_layer >= header.num_layers) {
+        why = "pack identity or dense layer range mismatch";
+        return false;
+    }
+
+    const auto& meta = pack.layers[layer - header.start_layer];
+    if (meta.layer_idx != layer || meta.dense_sec >= pack.secs.size()) {
+        why = "dense layer metadata mismatch";
+        return false;
+    }
+    const auto& section = pack.secs[meta.dense_sec];
+    if (section.kind != SEC_DENSE || meta.dense_bytes == 0u || meta.dense_bytes > max_bytes ||
+        !range_ok(meta.dense_off, meta.dense_bytes, section.logical_bytes)) {
+        why = "dense layer extent or allocation limit mismatch";
+        return false;
+    }
+
+    PackedDenseLayer candidate;
+    candidate.meta = meta;
+    std::set<std::string> names;
+    for (const auto& tensor : pack.tensors) {
+        if (tensor.section_idx != meta.dense_sec || tensor.layer_idx != layer) continue;
+        if (tensor.offset_in_section < meta.dense_off ||
+            tensor.offset_in_section % PACK_V6_TENSOR_ALIGN != 0u ||
+            !range_ok(tensor.offset_in_section - meta.dense_off, tensor.byte_len, meta.dense_bytes) ||
+            tensor.byte_len == 0u || !names.insert(tensor.name).second) {
+            why = std::string("invalid or duplicate dense tensor ") + tensor.name;
+            return false;
+        }
+        auto& relative = candidate.tensors.emplace_back(tensor);
+        relative.offset_in_section -= meta.dense_off;
+    }
+    if (candidate.tensors.empty()) { why = "no tensors in dense layer"; return false; }
+
+    const uint64_t file_offset = section.file_off + meta.dense_off;
+    candidate.bytes.resize(meta.dense_bytes);
+    if (!pread_full(input.get(), candidate.bytes.data(), candidate.bytes.size(), file_offset)) {
+        why = "cannot read dense layer";
+        return false;
+    }
+    uint64_t previous_end = 0u;
+    std::sort(candidate.tensors.begin(), candidate.tensors.end(),
+              [](const auto& a, const auto& b) { return a.offset_in_section < b.offset_in_section; });
+    for (const auto& tensor : candidate.tensors) {
+        if (tensor.offset_in_section < previous_end ||
+            xxh64(candidate.bytes.data() + tensor.offset_in_section, tensor.byte_len, 0) != tensor.xxh64) {
+            why = std::string("dense tensor overlap or XXH64 mismatch: ") + tensor.name;
+            return false;
+        }
+        previous_end = tensor.offset_in_section + tensor.byte_len;
+    }
+    drop_cache(input.get(), file_offset, meta.dense_bytes, false);
+    output = std::move(candidate);
+    why.clear();
+    return true;
+}
 
 bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
                        std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales, bool rotated) {
