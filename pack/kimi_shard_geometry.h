@@ -40,6 +40,20 @@ constexpr Range attention_heads(uint32_t world, uint32_t rank) {
     return distribute(96u, world, rank);
 }
 
+constexpr uint32_t packed_attention_heads(uint32_t world, uint32_t rank) {
+    const uint32_t heads = attention_heads(world, rank).count;
+    return (heads + 7u) & ~7u;
+}
+
+constexpr Range dense_channels(uint32_t world, uint32_t rank) {
+    return distribute(33792u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
+}
+
+constexpr uint32_t packed_dense_channels(uint32_t world, uint32_t rank) {
+    if (!valid_rank(world, rank)) return 0u;
+    return dense_channels(world, 0u).count;
+}
+
 constexpr Range shared_channels(uint32_t world, uint32_t rank) {
     return distribute(6144u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
 }

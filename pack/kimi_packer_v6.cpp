@@ -1020,16 +1020,22 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     using Clock = std::chrono::steady_clock;
     auto t0 = Clock::now();
 
-    if (opts.world_size != KIMI_TP_WORLD || opts.rank >= opts.world_size) {
+    const bool tp5_probe = opts.world_size == 5u;
+    if ((opts.world_size != KIMI_TP_WORLD && !tp5_probe) || opts.rank >= opts.world_size) {
         std::fprintf(stderr, "[pack_v6] Invalid rank=%u world=%u (expected TP6)\n",
                      opts.rank, opts.world_size);
         return false;
     }
     if (opts.start_layer >= KIMI_NUM_LAYERS ||
         opts.num_layers == 0u ||
-        opts.start_layer + opts.num_layers > KIMI_NUM_LAYERS) {
+        opts.num_layers > KIMI_NUM_LAYERS - opts.start_layer) {
         std::fprintf(stderr, "[pack_v6] Invalid layer range [%u, %u)\n",
                      opts.start_layer, opts.start_layer + opts.num_layers);
+        return false;
+    }
+    if (tp5_probe && (opts.start_layer != 0u || opts.num_layers != 1u ||
+                     opts.pack_vocab || opts.pack_moe || !opts.dspark_dir.empty())) {
+        std::fprintf(stderr, "[pack_v6] TP5 probe supports only layer 0 with no vocab, MoE or drafter\n");
         return false;
     }
 #ifdef __linux__
@@ -1045,6 +1051,13 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
 
     const uint32_t num_threads = std::max(1u, opts.num_threads);
     const uint32_t rank = opts.rank;
+    const auto heads = kimi::shards::attention_heads(opts.world_size, rank);
+    const uint32_t padded_heads = kimi::shards::packed_attention_heads(opts.world_size, rank);
+    const uint32_t attn_begin = heads.first * KIMI_HEAD_DIM;
+    const uint32_t attn_rows = heads.count * KIMI_HEAD_DIM;
+    const uint32_t attn_padded = padded_heads * KIMI_HEAD_DIM;
+    const auto dense = kimi::shards::dense_channels(opts.world_size, rank);
+    const uint32_t dense_padded = kimi::shards::packed_dense_channels(opts.world_size, rank);
     std::atomic<uint64_t> ec_bpw_num{0};
     std::atomic<uint64_t> ec_bpw_den{0};
 
@@ -1055,6 +1068,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     if (opts.compact_scales) flags |= PACK_V6_FLAG_COMPACT_SCALES;
     if (opts.pack_vocab)     flags |= PACK_V6_FLAG_HAS_VOCAB;
     if (!opts.dspark_dir.empty()) flags |= PACK_V6_FLAG_HAS_DSPARK;
+    if (tp5_probe) flags |= PACK_V6_FLAG_TP5_LAYER0_PROBE;
 
     uint32_t sec_idx_map[SEC_MAX];
     for (uint32_t i = 0; i < SEC_MAX; i++) sec_idx_map[i] = 0xFFFFFFFFu;
@@ -1262,6 +1276,31 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                                       0u, N, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
         };
 
+        auto stage_padded_rows = [&](const char* st_name, const std::string& out_name,
+                                     uint32_t first, uint32_t rows, uint32_t pitch, uint32_t cols) -> bool {
+            if (rows == pitch) return stage_quant_rows(st_name, out_name, first, rows, cols);
+            auto it = df.tensors.find(st_name);
+            if (it == df.tensors.end()) return false;
+            std::vector<uint16_t> padded(uint64_t(pitch) * cols);
+            if (!df.read_range(it->second, uint64_t(first) * cols * 2u,
+                               padded.data(), uint64_t(rows) * cols * 2u)) return false;
+            return stage_quant_matrix(out_tensors, out_name, L, padded.data(), pitch, cols,
+                                      first, rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
+        };
+
+        auto stage_padded_cols = [&](const char* st_name, const std::string& out_name, uint32_t rows,
+                                     uint32_t full, uint32_t first, uint32_t cols, uint32_t pitch) -> bool {
+            if (cols == pitch) return stage_quant_cols(st_name, out_name, rows, full, first, cols);
+            std::vector<uint16_t> slice;
+            if (!df.read_bf16_col_slice(st_name, rows, full, first, cols, slice)) return false;
+            std::vector<uint16_t> padded(uint64_t(rows) * pitch);
+            for (uint32_t row = 0u; row < rows; ++row) {
+                std::copy_n(slice.data() + uint64_t(row) * cols, cols, padded.data() + uint64_t(row) * pitch);
+            }
+            return stage_quant_matrix(out_tensors, out_name, L, padded.data(), rows, pitch,
+                                      0u, rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
+        };
+
         // 1. Common layer norms & residuals
         if (!stage_bf16_vec("input_layernorm.weight",         sp + "input_ln",      7168u) ||
             !stage_bf16_vec("post_attention_layernorm.weight", sp + "post_attn_ln", 7168u) ||
@@ -1272,32 +1311,32 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             return false;
         }
 
-        // 2. o_proj TP6 column slice [7168, 12288] -> [7168, 2048]
-        if (!stage_quant_cols("self_attn.o_proj.bf16", sp + "o_proj",
-                              7168u, 12288u, rank * 2048u, 2048u)) return false;
+        // The extra attention slots in the probe have a zero output projection.
+        if (!stage_padded_cols("self_attn.o_proj.bf16", sp + "o_proj",
+                               7168u, 12288u, attn_begin, attn_rows, attn_padded)) return false;
 
         // 3. Attention weights (KDA vs MLA+DSA)
         if (!lm.is_mla) {
-            // Fused qkvg [8192, 7168] from 4 x [2048, 7168] TP6 row slices
+            // Pad Q, K, V and G independently to their local slot widths.
             const char* qnames[4] = {"self_attn.q_proj.bf16", "self_attn.k_proj.bf16",
                                      "self_attn.v_proj.bf16", "self_attn.g_proj.bf16"};
-            std::vector<uint16_t> qkvg(8192ull * 7168ull);
+            std::vector<uint16_t> qkvg(uint64_t(4u * attn_padded) * 7168u);
             for (int s = 0; s < 4; s++) {
                 auto it = df.tensors.find(qnames[s]);
                 if (it == df.tensors.end()) return false;
-                if (!df.read_range(it->second, uint64_t(rank) * 2048ull * 7168ull * 2ull,
-                                   qkvg.data() + uint64_t(s) * 2048ull * 7168ull,
-                                   2048ull * 7168ull * 2ull)) return false;
+                if (!df.read_range(it->second, uint64_t(attn_begin) * 7168u * 2u,
+                                   qkvg.data() + uint64_t(s) * attn_padded * 7168u,
+                                   uint64_t(attn_rows) * 7168u * 2u)) return false;
             }
-            if (!stage_quant_matrix(out_tensors, sp + "qkvg", L, qkvg.data(), 8192u, 7168u,
-                                    rank * 2048u, 8192u, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
+            if (!stage_quant_matrix(out_tensors, sp + "qkvg", L, qkvg.data(), 4u * attn_padded, 7168u,
+                                    attn_begin, 4u * attn_rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
                 return false;
             }
             qkvg.clear(); qkvg.shrink_to_fit();
 
-            if (!stage_quant_rows("self_attn.f_a_proj.bf16", sp + "f_a", 0u,          128u,  7168u) ||
-                !stage_quant_rows("self_attn.f_b_proj.bf16", sp + "f_b", rank * 2048u, 2048u, 128u) ||
-                !stage_quant_rows("self_attn.b_proj.bf16",   sp + "b",   rank * 16u,   16u,   7168u)) {
+            if (!stage_quant_rows("self_attn.f_a_proj.bf16", sp + "f_a", 0u, 128u, 7168u) ||
+                !stage_padded_rows("self_attn.f_b_proj.bf16", sp + "f_b", attn_begin, attn_rows, attn_padded, 128u) ||
+                !stage_padded_rows("self_attn.b_proj.bf16", sp + "b", heads.first, heads.count, padded_heads, 7168u)) {
                 return false;
             }
 
@@ -1305,14 +1344,14 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             auto stage_conv = [&](const char* st_name, const std::string& out_name) -> bool {
                 auto it = df.tensors.find(st_name);
                 if (it == df.tensors.end()) return false;
-                std::vector<float> ftmp(2048u * 4u);
-                if (!df.read_range(it->second, uint64_t(rank) * 2048ull * 4ull * 4ull,
+                std::vector<float> ftmp(attn_rows * 4u);
+                if (!df.read_range(it->second, uint64_t(attn_begin) * 4u * 4u,
                                    ftmp.data(), ftmp.size() * 4ull)) return false;
                 StagedTensor t{};
                 t.name = out_name; t.dtype = DTYPE_BF16; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 2048u; t.rank_rows = 2048u;
-                t.dims[0] = 2048u; t.dims[1] = 4u;
-                t.data.resize(2048u * 4u * 2u);
+                t.layer_idx = L; t.rank_row0 = attn_begin; t.rank_rows = attn_rows;
+                t.dims[0] = attn_padded; t.dims[1] = 4u;
+                t.data.resize(attn_padded * 4u * 2u);
                 uint16_t* dst = reinterpret_cast<uint16_t*>(t.data.data());
                 for (size_t i = 0; i < ftmp.size(); i++) dst[i] = f32_to_bf16_rne(ftmp[i]);
                 out_tensors.push_back(std::move(t));
@@ -1330,17 +1369,17 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             {
                 StagedTensor t{};
                 t.name = sp + "dt_bias"; t.dtype = DTYPE_F32; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 2048u; t.rank_rows = 2048u; t.dims[0] = 2048u;
-                t.data.resize(2048u * 4u);
-                if (!df.read_range(it_dt->second, uint64_t(rank) * 2048ull * 4ull, t.data.data(), t.data.size())) return false;
+                t.layer_idx = L; t.rank_row0 = attn_begin; t.rank_rows = attn_rows; t.dims[0] = attn_padded;
+                t.data.resize(attn_padded * 4u);
+                if (!df.read_range(it_dt->second, uint64_t(attn_begin) * 4u, t.data.data(), attn_rows * 4u)) return false;
                 out_tensors.push_back(std::move(t));
             }
             {
                 StagedTensor t{};
                 t.name = sp + "a_log"; t.dtype = DTYPE_F32; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 16u; t.rank_rows = 16u; t.dims[0] = 16u;
-                t.data.resize(16u * 4u);
-                if (!df.read_range(it_al->second, uint64_t(rank) * 16ull * 4ull, t.data.data(), t.data.size())) return false;
+                t.layer_idx = L; t.rank_row0 = heads.first; t.rank_rows = heads.count; t.dims[0] = padded_heads;
+                t.data.resize(padded_heads * 4u);
+                if (!df.read_range(it_al->second, uint64_t(heads.first) * 4u, t.data.data(), heads.count * 4u)) return false;
                 out_tensors.push_back(std::move(t));
             }
             if (!stage_bf16_vec("self_attn.o_norm.weight", sp + "o_norm", 128u)) return false;
@@ -1395,9 +1434,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
 
         // 4. MLP / MoE Dense projections (TP6 output-row sharded!)
         if (lm.is_dense_ffn) {
-            if (!stage_quant_rows("mlp.gate_proj.bf16", sp + "mlp_gate", rank * 5632u, 5632u, 7168u) ||
-                !stage_quant_rows("mlp.up_proj.bf16",   sp + "mlp_up",   rank * 5632u, 5632u, 7168u) ||
-                !stage_quant_cols("mlp.down_proj.bf16", sp + "mlp_down", 7168u, 33792u, rank * 5632u, 5632u)) {
+            if (!stage_padded_rows("mlp.gate_proj.bf16", sp + "mlp_gate", dense.first, dense.count, dense_padded, 7168u) ||
+                !stage_padded_rows("mlp.up_proj.bf16", sp + "mlp_up", dense.first, dense.count, dense_padded, 7168u) ||
+                !stage_padded_cols("mlp.down_proj.bf16", sp + "mlp_down", 7168u, 33792u,
+                                   dense.first, dense.count, dense_padded)) {
                 return false;
             }
         } else {

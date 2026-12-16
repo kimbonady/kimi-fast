@@ -65,6 +65,7 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 // Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
+static constexpr uint32_t PACK_V6_FLAG_TP5_LAYER0_PROBE       = 1u << 10; // CPU/GPU fixture, not a serving pack
 
 // Special PackV6TensorDesc::layer_idx sentinels
 static constexpr uint32_t PACK_V6_LAYER_VISION = 0xFFFFFFFDu;
