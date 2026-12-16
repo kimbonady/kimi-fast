@@ -1696,7 +1696,7 @@ struct EngineInit {
         }
 
         eng->tp6_sharded_moe_dense = (cfg->world_size == 6u && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u);
-        eng->dr_desc = kimi::make_kimi_tp6_down_router_desc(cfg->world_size);
+        eng->dr_desc = kimi::make_kimi_down_router_desc(cfg->world_size);
         return KIMI_FAST_OK;
     }
 

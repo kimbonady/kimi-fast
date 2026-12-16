@@ -52,7 +52,7 @@ build/comm_prefill_v5.o: comm_prefill_v5.cu prefill_comm_opt.h router_rows.h com
 $(TARGET_LIB): $(LIB_OBJS) | build
 	$(AR) rcs $@ $(LIB_OBJS)
 
-$(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
+$(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h kimi_router_geometry.h ../pack/kimi_shard_geometry.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
 $(TARGET_VIS_TST): test_vision_inject.cu $(TARGET_LIB) kimi_comm_v5.h ../include/kimi_vision_inject.h ../src/vision_broadcast.h ../src/prefill_slots.h $(FLAGS_STAMP) | build

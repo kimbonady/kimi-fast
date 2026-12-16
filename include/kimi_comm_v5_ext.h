@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 #include "kimi_dspark_shortlist.h"
-#include "../comm/kimi_comm_v5.h"
+#include "../comm/kimi_router_geometry.h"
 
 namespace kimi {
 
@@ -130,21 +130,5 @@ void launch_comm_v5_kv_select_allgather_row(
 // Zero-cost conversion of kimi::RouterCand / kimi_v5::RouterCand <-> CommV5RouterCand (12 B):
 // Both kimi::RouterCand and CommV5RouterCand have identical layout {float biased, float sig, uint32_t id}!
 static_assert(sizeof(CommV5RouterCand) == 12u, "CommV5RouterCand size mismatch");
-
-// Build the exact Kimi TP6 down_proj + router descriptor ([608x4, 576x2] = 3584, route_scale = 1.0f!)
-inline CommV5DownRouterDesc make_kimi_tp6_down_router_desc(uint32_t world_size) {
-    CommV5DownRouterDesc d{};
-    uint32_t off = 0u;
-    for (uint32_t r = 0u; r < world_size && r < COMM_V5_MAX_RANKS; r++) {
-        uint32_t c = (world_size == 6u) ? ((r < 4u) ? 608u : 576u) : (KIMI_ROUTED_HIDDEN / world_size);
-        d.down_offs[r] = off;
-        d.down_cols[r] = c;
-        off += c;
-    }
-    d.total_down_cols = off;
-    d.top_k           = KIMI_TOP_K;
-    d.route_scale     = KIMI_ROUTE_SCALE;  // 1.0f exact Kimi-K3.1-Pro!
-    return d;
-}
 
 }  // namespace kimi

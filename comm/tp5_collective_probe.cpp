@@ -1,5 +1,4 @@
-#include "kimi_comm_v5.h"
-#include "../pack/kimi_shard_geometry.h"
+#include "kimi_router_geometry.h"
 
 #include <arpa/inet.h>
 #include <charconv>
@@ -60,15 +59,7 @@ std::unique_ptr<T, DeviceFree> allocate(size_t count) {
 bool check_ragged_router(const CommV5DevMem& memory) {
     constexpr uint32_t top_k = 16u;
     constexpr uint32_t total_columns = 3584u;
-    CommV5DownRouterDesc descriptor{};
-    descriptor.top_k = top_k;
-    descriptor.route_scale = 1.0f;
-    descriptor.total_down_cols = total_columns;
-    for (uint32_t rank = 0u; rank < ranks; ++rank) {
-        const auto range = kimi::shards::routed_down_rows(ranks, rank);
-        descriptor.down_cols[rank] = range.count;
-        descriptor.down_offs[rank] = range.first;
-    }
+    const auto descriptor = kimi::make_kimi_down_router_desc(ranks);
 
     const uint32_t local_columns = descriptor.down_cols[memory.rank];
     std::vector<comm_v5_bf16_t> columns(local_columns);
