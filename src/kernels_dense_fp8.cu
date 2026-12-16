@@ -516,10 +516,11 @@ bool launch_mxfp8_gemv_multi(
 
 cudaError_t launch_mxfp8_gemv_root_fp32(
     const uint8_t* xq, const uint8_t* xs, const uint8_t* weight, const uint8_t* scales,
-    uint32_t n, uint32_t k, float* out, cudaStream_t stream)
+    uint32_t n, uint32_t k, float* out, cudaStream_t stream, uint32_t rows)
 {
     if (!xq || !xs || !weight || !scales || !out || n == 0u || (n & 7u) ||
-        k < 64u || (k & 63u) || (reinterpret_cast<uintptr_t>(weight) & 15u) ||
+        k < 64u || (k & 63u) || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (reinterpret_cast<uintptr_t>(weight) & 15u) ||
         (reinterpret_cast<uintptr_t>(scales) & 1u)) {
         return cudaErrorInvalidValue;
     }
@@ -530,7 +531,7 @@ cudaError_t launch_mxfp8_gemv_root_fp32(
     constexpr uint32_t cols_per_cta = 16u;
     return launch_pdl(dim3(1u + (n - 1u) / cols_per_cta), dim3(256u), 0u, stream,
         kimi_mxfp8_gemv_q4_kernel<1, 2, 4, 4, 2, false, 1, Fp8SegF32>,
-        xq, xs, segment, k, nullptr, 1u, RdmaQuarterHook{});
+        xq, xs, segment, k, nullptr, rows, RdmaQuarterHook{});
 }
 
 // ============================================================================

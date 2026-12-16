@@ -150,10 +150,10 @@ bool launch_mxfp8_gemv_multi(
     cudaStream_t stream,
     bool is_v7 = false);
 
-// L1-packed projection of one token, with FP32 output for a distributed reduction.
+// L1-packed projection of up to 16 tokens, with FP32 output for a distributed reduction.
 cudaError_t launch_mxfp8_gemv_root_fp32(
     const uint8_t* xq, const uint8_t* xs, const uint8_t* weight, const uint8_t* scales,
-    uint32_t n, uint32_t k, float* out, cudaStream_t stream);
+    uint32_t n, uint32_t k, float* out, cudaStream_t stream, uint32_t rows = 1u);
 
 // Direct-to-decode_send GEMV epilogue (16B aligned uint4 stores over NVLink-C2C) with
 // race-free dynamic bank resolution and prior NIC DMA send-credit wait (CUDA Graph safe).

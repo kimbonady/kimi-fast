@@ -195,6 +195,42 @@ int sign(uint32_t i) {
     return i < 6u ? first[i] : (i >= keep || i % 2u == 0u ? 1 : -1);
 }
 
+void run_prefill_dsa(Mesh& mesh) {
+    uint32_t pos = 0u;
+    int total = 0;
+    auto until = [&](uint32_t limit) {
+        while (pos < limit) {
+            std::array<uint32_t, kimi::TP5_PREFILL_ROWS> tokens{};
+            const uint32_t rows = std::min(kimi::TP5_PREFILL_ROWS, limit - pos);
+            for (uint32_t row = 0u; row < rows; ++row) {
+                const int value = sign(pos + row);
+                if (pos + row < keep) total += value;
+                tokens[row] = value > 0 ? pos_input : neg_input;
+            }
+            const bool sample = pos + rows == limit;
+            const uint32_t winner = total == 0 ? 0u : (total > 0 ? pos_winner : neg_winner);
+            mesh.submit_prefill(tokens.data(), rows, sample);
+            pos += rows;
+            mesh.verify(sample ? winner : UINT32_MAX, pos, rows);
+            if (sample || pos % 512u == 0u) {
+                std::printf("TP5 grouped prefill at %u: exact oracle%s\n", pos, sample ? " with projection" : "");
+                std::fflush(stdout);
+            }
+        }
+    };
+    until(keep - 1u);
+    mesh.save_prefix();
+    const int prefix_sum = total;
+    until(keep + 18u);
+    mesh.restore_prefix(keep - 1u);
+    pos = keep - 1u;
+    total = prefix_sum;
+    until(keep + 2u);
+    mesh.submit(pos_input);
+    mesh.verify(total == 0 ? 0u : (total > 0 ? pos_winner : neg_winner), pos + 1u);
+    std::puts("TP5 grouped prefill crossed the DSA boundary, restored a partial page, and resumed scalar decode");
+}
+
 constexpr uint32_t pages_at_512k = 2048u;
 constexpr uint32_t page_tokens = CTX_V6_PAGE_TOKENS;
 constexpr uint32_t width = CTX_V6_MLA_DIM;
@@ -300,11 +336,12 @@ void run_kv_512k() {
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) {
-        std::fprintf(stderr, "usage: %s PACK_DIR [STEPS]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s PACK_DIR [STEPS|--prefill-dsa]\n", argv[0]);
         return 2;
     }
+    const bool prefill_dsa = argc == 3 && std::strcmp(argv[2], "--prefill-dsa") == 0;
     uint32_t steps = 8u;
-    if (argc == 3) {
+    if (argc == 3 && !prefill_dsa) {
         const char* end = argv[2] + std::strlen(argv[2]);
         const auto read = std::from_chars(argv[2], end, steps);
         if (read.ec != std::errc{} || read.ptr != end || steps == 0u || steps > keep + 2u) return 2;
@@ -316,6 +353,10 @@ int main(int argc, char** argv) {
         }
         Mesh mesh(argv[1]);
         mesh.open(524288u);
+        if (prefill_dsa) {
+            run_prefill_dsa(mesh);
+            return 0;
+        }
         const uint32_t prefix = steps > keep ? keep - 1u : std::min(3u, steps);
         int history = 0;
         int saved_history = 0;

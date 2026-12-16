@@ -20,7 +20,7 @@ namespace {
 
 constexpr uint32_t ranks = 5u;
 constexpr uint32_t context_limit = 524288u;
-constexpr uint64_t boot_protocol = 0x34544F4F42355054ull; // TP5BOOT4
+constexpr uint64_t boot_protocol = 0x35544F4F42355054ull; // TP5BOOT5
 constexpr uint32_t ctrl_save_prefix = 32u;
 constexpr uint32_t ctrl_restore_prefix = 33u;
 
@@ -346,6 +346,6 @@ void kimi_fast_free(KimiFastHandle* h) {
     delete h;
 }
 
-const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v4"; }
+const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v5"; }
 
 }  // extern "C"

@@ -55,55 +55,73 @@ cudaError_t launch_tp5_embed_gather(
     return cudaSuccess;
 }
 
+static bool project_target_kda(
+    const LoadedLayer& layer, uint32_t heads,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    const RootKdaProjections& out, uint32_t rows, cudaStream_t stream)
+{
+    const uint32_t width = heads * KIMI_HEAD_DIM;
+    Fp8Seg inputs[6] = {};
+    for (uint32_t group = 0u; group < 4u; ++group) {
+        const size_t row = size_t(group) * width;
+        inputs[group] = {layer.w_qkvg + row * KIMI_HIDDEN,
+                         layer.s_qkvg + row * (KIMI_HIDDEN / 32u),
+                         out.qkvg[group], width};
+    }
+    inputs[4] = {layer.w_fa, layer.s_fa, out.fa, 128u};
+    inputs[5] = {layer.w_b, layer.s_b, out.beta, heads};
+    return launch_mxfp8_gemv_multi(norm_fp8, norm_scale, inputs, 6u, KIMI_HIDDEN, nullptr, rows, nullptr, stream) &&
+           launch_mxfp8_gemv_bf16_in_k128(out.fa, layer.w_fb, layer.s_fb, out.fb, width, nullptr, rows, stream);
+}
+
+static cudaError_t advance_target_kda(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank, uint32_t heads,
+    const RootKdaProjections& projected, uint32_t row, __nv_bfloat16* conv_history, float* state,
+    __nv_bfloat16* output, uint8_t* output_fp8, uint8_t* output_scale, cudaStream_t stream)
+{
+    const uint32_t width = heads * KIMI_HEAD_DIM;
+    const size_t offset = size_t(row) * width;
+    const auto* q = projected.qkvg[0] + offset;
+    const auto* k = projected.qkvg[1] + offset;
+    const auto* v = projected.qkvg[2] + offset;
+    const auto* g = projected.qkvg[3] + offset;
+    const auto* fb = projected.fb + offset;
+    const auto* beta = projected.beta + size_t(row) * heads;
+    auto* hist_q = conv_history;
+    auto* hist_k = hist_q + 3u * width;
+    auto* hist_v = hist_k + 3u * width;
+    if (world == 5u) {
+        return launch_kda_fused_root_tp5(
+            q, k, v, g, fb, beta, layer.conv_q, layer.conv_k, layer.conv_v,
+            layer.dt_bias, layer.a_log, layer.o_norm, hist_q, hist_k, hist_v,
+            state, output, output_fp8, output_scale, rank, stream);
+    }
+    launch_kda_fused_decode(q, k, v, g, fb, beta, layer.conv_q, layer.conv_k, layer.conv_v,
+                            layer.dt_bias, layer.a_log, layer.o_norm, hist_q, hist_k, hist_v, state, nullptr,
+                            output, output_fp8, output_scale, nullptr, 1u, stream);
+    return cudaPeekAtLastError();
+}
+
 static cudaError_t launch_target_kda_root_attention(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,
     const uint8_t* norm_fp8, const uint8_t* norm_scale,
     __nv_bfloat16* conv_history, float* state,
     const RootKdaScratch& scratch, cudaStream_t stream)
 {
-    if ((world != 5u && world != 6u) || rank >= world || layer.is_mla) return cudaErrorInvalidValue;
-    const uint32_t heads = shards::packed_attention_heads(world, rank);
-    const uint32_t width = heads * KIMI_HEAD_DIM;
-    if (!layer.w_qkvg || !layer.s_qkvg || !conv_history || !state ||
+    if ((world != 5u && world != 6u) || rank >= world || layer.is_mla ||
+        !layer.w_qkvg || !layer.s_qkvg || !conv_history || !state ||
         !scratch.qkvg || !scratch.fa || !scratch.fb || !scratch.beta || !scratch.output_scale) {
         return cudaErrorInvalidValue;
     }
-
-    Fp8Seg inputs[6] = {};
-    for (uint32_t group = 0u; group < 4u; ++group) {
-        const size_t row = size_t(group) * width;
-        inputs[group] = {layer.w_qkvg + row * KIMI_HIDDEN,
-                         layer.s_qkvg + row * (KIMI_HIDDEN / 32u),
-                         scratch.qkvg + row, width};
-    }
-    inputs[4] = {layer.w_fa, layer.s_fa, scratch.fa, 128u};
-    inputs[5] = {layer.w_b, layer.s_b, scratch.beta, heads};
-    if (!launch_mxfp8_gemv_multi(norm_fp8, norm_scale, inputs, 6u, KIMI_HIDDEN, nullptr, 1u, nullptr, stream) ||
-        !launch_mxfp8_gemv_bf16_in_k128(scratch.fa, layer.w_fb, layer.s_fb, scratch.fb, width, nullptr, 1u, stream)) {
+    const uint32_t heads = shards::packed_attention_heads(world, rank);
+    const uint32_t width = heads * KIMI_HEAD_DIM;
+    const RootKdaProjections projected{{scratch.qkvg, scratch.qkvg + width, scratch.qkvg + 2u * width,
+                                      scratch.qkvg + 3u * width}, scratch.fa, scratch.fb, scratch.beta};
+    if (!project_target_kda(layer, heads, norm_fp8, norm_scale, projected, 1u, stream)) {
         return cudaErrorInvalidValue;
     }
-
-    const auto* q = scratch.qkvg;
-    const auto* k = q + width;
-    const auto* v = k + width;
-    const auto* g = v + width;
-    auto* hist_q = conv_history;
-    auto* hist_k = hist_q + 3u * width;
-    auto* hist_v = hist_k + 3u * width;
-    if (world == 5u) {
-        const auto status = launch_kda_fused_root_tp5(
-            q, k, v, g, scratch.fb, scratch.beta, layer.conv_q, layer.conv_k, layer.conv_v,
-            layer.dt_bias, layer.a_log, layer.o_norm, hist_q, hist_k, hist_v,
-            state, scratch.output, scratch.output_fp8, scratch.output_scale, rank, stream);
-        if (status != cudaSuccess) return status;
-    } else {
-        launch_kda_fused_decode(q, k, v, g, scratch.fb, scratch.beta, layer.conv_q, layer.conv_k, layer.conv_v,
-                                layer.dt_bias, layer.a_log, layer.o_norm, hist_q, hist_k, hist_v, state, nullptr,
-                                scratch.output, scratch.output_fp8, scratch.output_scale, nullptr, 1u, stream);
-        if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
-    }
-
-    return cudaSuccess;
+    return advance_target_kda(layer, world, rank, heads, projected, 0u, conv_history, state,
+                              scratch.output, scratch.output_fp8, scratch.output_scale, stream);
 }
 
 cudaError_t launch_target_kda_root_partial(
@@ -133,6 +151,31 @@ cudaError_t launch_target_kda_root_partial_fp32(
     const uint32_t width = shards::packed_attention_heads(world, rank) * KIMI_HEAD_DIM;
     return launch_mxfp8_gemv_root_fp32(scratch.output_fp8, scratch.output_scale, layer.w_o, layer.s_o,
                                       KIMI_HIDDEN, width, partial, stream);
+}
+
+cudaError_t launch_target_kda_prefill_partial_fp32(
+    const LoadedLayer& layer, uint32_t rank, const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    __nv_bfloat16* conv_history, float* state, const RootKdaPrefillScratch& scratch,
+    float* partial, uint32_t rows, cudaStream_t stream)
+{
+    if (rank >= 5u || layer.is_mla || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        !layer.w_qkvg || !layer.s_qkvg || !conv_history || !state ||
+        !scratch.output || !scratch.output_fp8 || !scratch.output_scale || !partial) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t heads = shards::packed_attention_heads(5u, rank);
+    const uint32_t width = heads * KIMI_HEAD_DIM;
+    if (!project_target_kda(layer, heads, norm_fp8, norm_scale, scratch.input, rows, stream)) {
+        return cudaErrorInvalidValue;
+    }
+    for (uint32_t row = 0u; row < rows; ++row) {
+        const auto status = advance_target_kda(layer, 5u, rank, heads, scratch.input, row, conv_history, state,
+            scratch.output, scratch.output_fp8 + size_t(row) * width,
+            scratch.output_scale + size_t(row) * (width / 32u), stream);
+        if (status != cudaSuccess) return status;
+    }
+    return launch_mxfp8_gemv_root_fp32(scratch.output_fp8, scratch.output_scale, layer.w_o, layer.s_o,
+                                      KIMI_HIDDEN, width, partial, stream, rows);
 }
 
 cudaError_t launch_target_dense_root_partial(

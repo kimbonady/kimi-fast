@@ -26,6 +26,20 @@ struct RootKdaScratch {
     uint8_t* output_scale;     // attention width / 32
 };
 
+struct RootKdaProjections {
+    __nv_bfloat16* qkvg[4];   // four separate [rows, attention width] matrices
+    __nv_bfloat16* fa;        // [rows, 128]
+    __nv_bfloat16* fb;        // [rows, attention width]
+    __nv_bfloat16* beta;      // [rows, packed heads]
+};
+
+struct RootKdaPrefillScratch {
+    RootKdaProjections input;
+    __nv_bfloat16* output;   // scratch for one recurrent output row
+    uint8_t* output_fp8;     // [rows, attention width]
+    uint8_t* output_scale;   // [rows, attention width / 32]
+};
+
 struct RootDenseScratch {
     __nv_bfloat16* gate;
     __nv_bfloat16* up;
@@ -75,6 +89,13 @@ cudaError_t launch_target_kda_root_partial_fp32(
     const uint8_t* norm_fp8, const uint8_t* norm_scale,
     __nv_bfloat16* conv_history, float* state,
     const RootKdaScratch& scratch, float* partial, cudaStream_t stream);
+
+// Projects the whole block together, advances one shared KDA state in causal
+// order, then projects all recurrent outputs to rank-local FP32 partials.
+cudaError_t launch_target_kda_prefill_partial_fp32(
+    const LoadedLayer& layer, uint32_t rank, const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    __nv_bfloat16* conv_history, float* state, const RootKdaPrefillScratch& scratch,
+    float* partial, uint32_t rows, cudaStream_t stream);
 
 cudaError_t launch_target_dense_root_partial(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,

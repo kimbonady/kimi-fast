@@ -1011,9 +1011,101 @@ bool run_mla_layer(Mesh& tp6, Mesh& tp5, Scratch& scratch, std::istream& embeddi
     return pass;
 }
 
+void run_kda_prefill_parity(const char* packs, const char* embeddings_path) {
+    Mesh mesh(packs, 5u, false, 1u);
+    std::ifstream embeddings(embeddings_path, std::ios::binary);
+    std::vector<Hidden> fixture;
+    for (Hidden input; embeddings.read(reinterpret_cast<char*>(input.data()), sizeof(input));) {
+        fixture.push_back(input);
+    }
+    if (fixture.size() < 2u || embeddings.gcount() != 0) throw std::runtime_error("invalid KDA embedding fixture");
+    Scratch scalar(nullptr);
+    constexpr uint32_t max_rows = KIMI_MAX_DECODE_M;
+    constexpr uint32_t width = Scratch::attention;
+    constexpr uint32_t heads = width / KIMI_HEAD_DIM;
+    DeviceBuffer<Bf16> inputs(max_rows * KIMI_HIDDEN), norm(max_rows * KIMI_HIDDEN);
+    DeviceBuffer<uint8_t> norm_fp8(max_rows * KIMI_HIDDEN), norm_scale(max_rows * (KIMI_HIDDEN / 32u));
+    DeviceBuffer<Bf16> qkvg(4u * max_rows * width), fa(max_rows * 128u), fb(max_rows * width), beta(max_rows * heads);
+    DeviceBuffer<uint8_t> projected(max_rows * width), projected_scale(max_rows * width / 32u);
+    DeviceBuffer<float> result(2u * max_rows * KIMI_HIDDEN);
+    const size_t projection_elements = max_rows * width;
+    const kimi::RootKdaPrefillScratch batch{
+        {{qkvg.ptr, qkvg.ptr + projection_elements, qkvg.ptr + 2u * projection_elements,
+          qkvg.ptr + 3u * projection_elements}, fa.ptr, fb.ptr, beta.ptr},
+        scalar.attn.ptr, projected.ptr, projected_scale.ptr};
+    const kimi::RootKdaScratch root{scalar.qkvg.ptr, scalar.fa.ptr, scalar.fb.ptr, scalar.beta.ptr,
+        scalar.attn.ptr, scalar.aq.ptr, scalar.as.ptr};
+    std::vector<Hidden> tokens;
+    for (uint32_t i = 0u; i < 2u * max_rows; ++i) tokens.push_back(fixture[i % fixture.size()]);
+    auto read = [](const void* source, size_t bytes) {
+        std::vector<uint8_t> copy(bytes);
+        check(cudaMemcpy(copy.data(), source, bytes, cudaMemcpyDeviceToHost), "read KDA comparison bytes");
+        return copy;
+    };
+    kimi::AttnResPtrs banks{};
+    banks.num_cands = 1u;
+    banks.cands[0] = inputs.ptr;
+    for (uint32_t rank = 0u; rank < mesh.world; ++rank) {
+        auto& m = *mesh.ranks[rank];
+        for (const uint32_t rows : {1u, 3u, 12u, max_rows}) {
+            std::array<std::vector<uint8_t>, 3u> expected;
+            for (const bool batched : {false, true}) {
+                m.history.clear();
+                m.kda.clear();
+                for (uint32_t first = 0u; first < 2u * rows; first += rows) {
+                    if (batched) {
+                        check(cudaMemcpy(inputs.ptr, tokens.data() + first, rows * sizeof(Hidden),
+                                         cudaMemcpyHostToDevice), "upload KDA block");
+                        check(kimi::launch_attn_res_norm(banks, m.layer.attn_res_norm, m.layer.attn_res_proj,
+                            m.layer.input_ln, norm.ptr, norm_fp8.ptr, norm_scale.ptr, nullptr, rows,
+                            nullptr, kimi::AttnResImpl::Legacy), "normalize KDA block");
+                        check(kimi::launch_target_kda_prefill_partial_fp32(m.layer, rank, norm_fp8.ptr,
+                            norm_scale.ptr, m.history.ptr, m.kda.ptr, batch,
+                            result.ptr + size_t(first) * KIMI_HIDDEN, rows, nullptr), "prefill KDA block");
+                    } else {
+                        for (uint32_t token = first; token < first + rows; ++token) {
+                            scalar.normalize(tokens[token], m.layer, false);
+                            check(kimi::launch_target_kda_root_partial_fp32(m.layer, 5u, rank, scalar.nq.ptr,
+                                scalar.ns.ptr, m.history.ptr, m.kda.ptr, root,
+                                result.ptr + size_t(token) * KIMI_HIDDEN, nullptr), "decode KDA reference row");
+                        }
+                    }
+                }
+                std::array<std::vector<uint8_t>, 3u> observed{{
+                    read(result.ptr, size_t(2u * rows) * KIMI_HIDDEN * sizeof(float)),
+                    read(m.history.ptr, size_t(9u) * width * sizeof(Bf16)),
+                    read(m.kda.ptr, size_t(heads) * kStateWidth * sizeof(float))}};
+                if (!batched) {
+                    expected = std::move(observed);
+                } else for (uint32_t part = 0u; part < observed.size(); ++part) {
+                    if (observed[part] != expected[part]) {
+                        throw std::runtime_error("KDA mismatch rank " + std::to_string(rank) +
+                            ", rows " + std::to_string(rows) + ", " +
+                            std::array<const char*, 3>{"FP32 partials", "convolution", "recurrent state"}[part]);
+                    }
+                }
+            }
+            if (std::all_of(expected[0].begin(), expected[0].end(), [](uint8_t v) { return v == 0u; })) {
+                throw std::runtime_error("KDA fixture produced only zero output");
+            }
+            std::printf("TP5 rank %u: two blocks of %u exact FP32 partials, convolution and recurrent state\n",
+                        rank, rows);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--kda-prefill") == 0) {
+        try {
+            run_kda_prefill_parity(argv[2], argv[3]);
+            return 0;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s\n", error.what());
+            return 1;
+        }
+    }
     const bool fp32_attention = argc > 4 && std::strcmp(argv[argc - 1], "--fp32-attention") == 0;
     const int mode_argc = argc - int(fp32_attention);
     const bool mla = mode_argc == 5 && !fp32_attention && std::strcmp(argv[4], "--mla-layer") == 0;

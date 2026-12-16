@@ -29,6 +29,7 @@ constexpr uint32_t up_cols = shards::routed_up_rows(ranks, 0u).count;
 static_assert(keep == CTX_V6_DSA_KEEP && mla_width == CTX_V6_MLA_DIM);
 static_assert(TP5_PREFILL_ROWS <= COMM_V5_AUX_SHARED_SLOT_ROWS);
 static_assert(TP5_PREFILL_ROWS * KIMI_ROUTED_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
+static_assert(TP5_PREFILL_ROWS * KIMI_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
 
 struct NormOutput {
     Bf16* values;
@@ -61,6 +62,11 @@ struct PrefillBuffers {
     alignas(16) Bf16 embedding[TP5_PREFILL_ROWS * KIMI_HIDDEN];
     uint32_t input[TP5_PREFILL_ROWS], owners[TP5_PREFILL_ROWS];
     FfnBuffers<TP5_PREFILL_ROWS> ffn;
+    alignas(16) Bf16 qkvg[4][TP5_PREFILL_ROWS * attention];
+    alignas(16) Bf16 fa[TP5_PREFILL_ROWS * 128u], fb[TP5_PREFILL_ROWS * attention];
+    alignas(16) Bf16 beta[TP5_PREFILL_ROWS * heads];
+    alignas(16) uint8_t attn_q[TP5_PREFILL_ROWS * attention], attn_sc[TP5_PREFILL_ROWS * (attention / 32u)];
+    alignas(16) float attn_partial[TP5_PREFILL_ROWS * KIMI_HIDDEN], attn_sum[TP5_PREFILL_ROWS * KIMI_HIDDEN];
 };
 
 template <uint32_t Rows> struct TopKeys {
@@ -113,9 +119,9 @@ __global__ void short_causal_slots(uint32_t* slots, uint32_t* count, uint32_t le
     }
 }
 
-__global__ void add_attention(Bf16* bank, const float* attention_sum) {
+__global__ void add_attention(Bf16* bank, const float* attention_sum, uint32_t elements) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < KIMI_HIDDEN) {
+    if (c < elements) {
         const Bf16 attn = __float2bfloat16_rn(attention_sum[c]);
         bank[c] = __float2bfloat16_rn(__bfloat162float(bank[c]) + __bfloat162float(attn));
     }
@@ -315,25 +321,41 @@ struct Tp5RootDecoder::State {
     }
 
     cudaError_t normalize(const Bf16* weight, const Bf16* proj, const Bf16* out_weight,
-                          const NormOutput& output, Bf16* zero = nullptr) {
+                          const NormOutput& output, Bf16* zero = nullptr, uint32_t rows = 1u) {
         AttnResPtrs ptrs{};
         ptrs.num_cands = bank + 1u;
         for (uint32_t i = 0u; i <= bank; ++i) ptrs.cands[i] = bank_at(i, batch_row);
         return launch_attn_res_norm(ptrs, weight, proj, out_weight, output.values, output.fp8, output.scales,
-                                    nullptr, 1u, stream, AttnResImpl::Legacy, zero, zero ? 1u : 0u);
+                                    nullptr, rows, stream, AttnResImpl::Legacy, zero, zero ? rows : 0u);
     }
 
-    KimiFastStatus reduce_attention() {
-        auto& b = *scratch;
-        kimi_comm_v5_ar_f32_plain_fused(&comm, b.attn_partial, b.attn_sum, KIMI_HIDDEN,
+    KimiFastStatus reduce_attention(const float* partial, float* sum, uint32_t rows) {
+        kimi_comm_v5_ar_f32_plain_fused(&comm, partial, sum, rows * KIMI_HIDDEN,
                                        COMM_V5_SLOT_ATTN_AR, nullptr, 0u, stream);
         phase = Phase::ffn;
         return cuda_status(cudaPeekAtLastError());
     }
 
+    KimiFastStatus prefill_kda(const LoadedLayer& l, bool new_bank) {
+        auto& b = *prefill_scratch;
+        const auto output = b.ffn.row_norm(0u);
+        const auto status = normalize(l.attn_res_norm, l.attn_res_proj, l.input_ln, output,
+                                      new_bank ? bank_at(bank + 1u, 0u) : nullptr, batch_rows);
+        if (status != cudaSuccess) return cuda_status(status);
+        if (new_bank) ++bank;
+        const RootKdaPrefillScratch kda_buffers{{{b.qkvg[0], b.qkvg[1], b.qkvg[2], b.qkvg[3]},
+                                                 b.fa, b.fb, b.beta}, scratch->attn, b.attn_q, b.attn_sc};
+        const auto rc = launch_target_kda_prefill_partial_fp32(l, comm.rank, output.fp8, output.scales,
+            conv + kda_idx * conv_column, kda + kda_idx * kda_column, kda_buffers,
+            b.attn_partial, batch_rows, stream);
+        if (rc != cudaSuccess) return cuda_status(rc);
+        return reduce_attention(b.attn_partial, b.attn_sum, batch_rows);
+    }
+
     KimiFastStatus attention_input(const LoadedLayer& l) {
         auto& b = *scratch;
         const bool new_bank = layer_idx % KIMI_ATTN_RES_BLOCK == 0u && bank < KIMI_MAX_BANK;
+        if (batch_rows && !l.is_mla) return prefill_kda(l, new_bank);
         const auto status = normalize(l.attn_res_norm, l.attn_res_proj, l.input_ln, {b.norm, b.norm_fp8, b.norm_sc},
                                       new_bank ? bank_at(bank + 1u, batch_row) : nullptr);
         if (status != cudaSuccess) return cuda_status(status);
@@ -343,7 +365,7 @@ struct Tp5RootDecoder::State {
             const auto rc = launch_target_kda_root_partial_fp32(l, ranks, comm.rank, b.norm_fp8, b.norm_sc,
                 conv + kda_idx * conv_column, kda + kda_idx * kda_column, kda_scratch, b.attn_partial, stream);
             if (rc != cudaSuccess) return cuda_status(rc);
-            return reduce_attention();
+            return reduce_attention(b.attn_partial, b.attn_sum, 1u);
         }
 
         const auto rc = launch_target_mla_root_prepare(l, ranks, comm.rank, b.norm_fp8, b.norm_sc, mla_buffers(), stream);
@@ -393,7 +415,7 @@ struct Tp5RootDecoder::State {
         const uint32_t node = 0u;
         status = ctx_v6_commit_tree_path(&pools[mla_idx], &node, 1u, 0u, stream);
         if (status != KIMI_FAST_OK) return status;
-        return reduce_attention();
+        return reduce_attention(b.attn_partial, b.attn_sum, 1u);
     }
 
     void next_layer() {
@@ -436,14 +458,18 @@ struct Tp5RootDecoder::State {
     }
 
     KimiFastStatus ffn_input(const LoadedLayer& l) {
-        add_attention<<<(KIMI_HIDDEN + 255u) / 256u, 256, 0, stream>>>(bank_at(bank, batch_row), scratch->attn_sum);
+        const bool kda_batch = batch_rows && !l.is_mla;
+        const uint32_t rows = kda_batch ? batch_rows : 1u;
+        const uint32_t elements = rows * KIMI_HIDDEN;
+        const auto* sum = kda_batch ? prefill_scratch->attn_sum : scratch->attn_sum;
+        add_attention<<<(elements + 255u) / 256u, 256, 0, stream>>>(bank_at(bank, batch_row), sum, elements);
         if (cudaPeekAtLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
         const auto output = batch_rows ? prefill_scratch->ffn.row_norm(batch_row) : scratch->ffn.row_norm(0u);
-        const auto status = normalize(l.mlp_res_norm, l.mlp_res_proj, l.post_attn_ln, output);
+        const auto status = normalize(l.mlp_res_norm, l.mlp_res_proj, l.post_attn_ln, output, nullptr, rows);
         if (status != cudaSuccess) return cuda_status(status);
         if (!batch_rows) return start_ffn(l, scratch->ffn, 1u);
-        if (batch_row + 1u < batch_rows) {
-            // Recurrent attention and KV publication still run in token order within a layer.
+        if (!kda_batch && batch_row + 1u < batch_rows) {
+            // MLA attention and KV publication run in token order within a layer.
             ++batch_row;
             bank = layer_initial_bank;
             phase = Phase::attention;
