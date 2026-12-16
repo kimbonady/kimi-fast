@@ -20,7 +20,7 @@ namespace {
 
 constexpr uint32_t ranks = 5u;
 constexpr uint32_t context_limit = 524288u;
-constexpr uint64_t boot_protocol = 0x33544F4F42355054ull; // TP5BOOT3
+constexpr uint64_t boot_protocol = 0x34544F4F42355054ull; // TP5BOOT4
 constexpr uint32_t ctrl_save_prefix = 32u;
 constexpr uint32_t ctrl_restore_prefix = 33u;
 
@@ -82,13 +82,13 @@ struct KimiFastHandle {
             pending_commit = false;
             prefix.clear();
         }
-        const uint32_t ingest_count = sample ? count - 1u : count;
-        for (uint32_t i = 0u; i < ingest_count; ++i) {
-            const auto status = decoder->ingest(tokens[i], stream);
+        for (uint32_t first = 0u; first < count;) {
+            const uint32_t rows = std::min(kimi::TP5_PREFILL_ROWS, count - first);
+            const auto status = decoder->prefill(tokens + first, rows, output, stream,
+                                                 sample && first + rows == count);
             if (status != KIMI_FAST_OK) return status;
+            first += rows;
         }
-        if (sample) return decoder->decode(tokens[count - 1u], output, stream);
-        output = UINT32_MAX;
         return KIMI_FAST_OK;
     }
 
@@ -346,6 +346,6 @@ void kimi_fast_free(KimiFastHandle* h) {
     delete h;
 }
 
-const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v3"; }
+const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v4"; }
 
 }  // extern "C"

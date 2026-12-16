@@ -27,6 +27,41 @@ constexpr uint32_t mla_width = KIMI_KV_LATENT + KIMI_ROPE_DIM;
 constexpr uint32_t down_cols = shards::routed_down_rows(ranks, 0u).count;
 constexpr uint32_t up_cols = shards::routed_up_rows(ranks, 0u).count;
 static_assert(keep == CTX_V6_DSA_KEEP && mla_width == CTX_V6_MLA_DIM);
+static_assert(TP5_PREFILL_ROWS <= COMM_V5_AUX_SHARED_SLOT_ROWS);
+static_assert(TP5_PREFILL_ROWS * KIMI_ROUTED_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
+
+struct NormOutput {
+    Bf16* values;
+    uint8_t* fp8;
+    uint8_t* scales;
+};
+
+template <uint32_t Rows> struct FfnBuffers {
+    alignas(16) Bf16 norm[Rows * KIMI_HIDDEN], dense_partial[Rows * KIMI_HIDDEN];
+    alignas(16) uint8_t norm_fp8[Rows * KIMI_HIDDEN], norm_sc[Rows * (KIMI_HIDDEN / 32u)];
+    alignas(16) Bf16 dense_gate[Rows * dense], dense_up[Rows * dense];
+    alignas(16) uint8_t dense_q[Rows * dense], dense_sc[Rows * (dense / 32u)];
+
+    alignas(16) RouterCand local_router[Rows * KIMI_TOP_K];
+    alignas(16) float logits_router[Rows * KIMI_EXPERTS], gates[Rows * KIMI_TOP_K];
+    alignas(16) uint32_t experts[Rows * KIMI_TOP_K];
+    alignas(16) Bf16 down[Rows * down_cols], latent[Rows * KIMI_ROUTED_HIDDEN], up[Rows * up_cols];
+    alignas(16) float moe_partial[Rows * KIMI_ROUTED_HIDDEN], moe_sum[Rows * KIMI_ROUTED_HIDDEN];
+    alignas(16) float shared_partial[Rows * KIMI_HIDDEN], shared_owner[Rows * up_cols];
+    alignas(16) uint8_t routed_q[Rows * KIMI_ROUTED_HIDDEN], routed_sc[Rows * (KIMI_ROUTED_HIDDEN / 32u)];
+
+    NormOutput row_norm(uint32_t row) {
+        return {norm + size_t(row) * KIMI_HIDDEN, norm_fp8 + size_t(row) * KIMI_HIDDEN,
+                norm_sc + size_t(row) * (KIMI_HIDDEN / 32u)};
+    }
+};
+
+struct PrefillBuffers {
+    alignas(16) Bf16 bank[KIMI_MAX_BANK + 1u][TP5_PREFILL_ROWS * KIMI_HIDDEN];
+    alignas(16) Bf16 embedding[TP5_PREFILL_ROWS * KIMI_HIDDEN];
+    uint32_t input[TP5_PREFILL_ROWS], owners[TP5_PREFILL_ROWS];
+    FfnBuffers<TP5_PREFILL_ROWS> ffn;
+};
 
 template <uint32_t Rows> struct TopKeys {
     alignas(16) float scores[Rows * keep];
@@ -37,7 +72,7 @@ template <uint32_t Rows> struct TopKeys {
 
 struct RootBuffers {
     alignas(16) Bf16 bank[KIMI_MAX_BANK + 1u][KIMI_HIDDEN];
-    alignas(16) Bf16 embedding[KIMI_HIDDEN], norm[KIMI_HIDDEN], dense_partial[KIMI_HIDDEN], logits[vocabulary];
+    alignas(16) Bf16 embedding[KIMI_HIDDEN], norm[KIMI_HIDDEN], logits[vocabulary];
     alignas(16) uint8_t norm_fp8[KIMI_HIDDEN], norm_sc[KIMI_HIDDEN / 32u];
     alignas(16) float attn_partial[KIMI_HIDDEN], attn_sum[KIMI_HIDDEN];
     float argmax;
@@ -45,8 +80,6 @@ struct RootBuffers {
 
     alignas(16) Bf16 qkvg[4u * attention], fa[128u], fb[attention], beta[heads], attn[attention];
     alignas(16) uint8_t attn_q[attention], attn_sc[attention / 32u];
-    alignas(16) Bf16 dense_gate[dense], dense_up[dense];
-    alignas(16) uint8_t dense_q[dense], dense_sc[dense / 32u];
 
     alignas(16) Bf16 qa[1536u], qb[heads * 192u], g[attention], kva[mla_width];
     alignas(16) uint8_t qa_q[1536u], qa_sc[1536u / 32u];
@@ -60,13 +93,7 @@ struct RootBuffers {
     TopKeys<ranks> received;
     TopKeys<1u> selected;
 
-    alignas(16) RouterCand local_router[KIMI_TOP_K];
-    alignas(16) float logits_router[KIMI_EXPERTS], gates[KIMI_TOP_K];
-    alignas(16) uint32_t experts[KIMI_TOP_K];
-    alignas(16) Bf16 down[down_cols], latent[KIMI_ROUTED_HIDDEN], up[up_cols];
-    alignas(16) float moe_partial[KIMI_ROUTED_HIDDEN], moe_sum[KIMI_ROUTED_HIDDEN];
-    alignas(16) float shared_partial[KIMI_HIDDEN], shared_owner[up_cols];
-    alignas(16) uint8_t routed_q[KIMI_ROUTED_HIDDEN], routed_sc[KIMI_ROUTED_HIDDEN / 32u];
+    FfnBuffers<1u> ffn;
 };
 
 __global__ void init_attention_layout(RootBuffers* dst) {
@@ -113,6 +140,7 @@ struct Tp5RootDecoder::State {
         ctx_v6_dsa_scratch_free(&dsa);
         ctx_v6_mla_scratch_free_tp5(&mla);
         cudaFree(scratch);
+        cudaFree(prefill_scratch);
         if (h_input) cudaFreeHost(h_input);
         cudaFree(kda);
         cudaFree(conv);
@@ -133,10 +161,14 @@ struct Tp5RootDecoder::State {
     uint32_t kda_idx = 0u;
     uint32_t mla_idx = 0u;
     uint32_t kda_count = 0u;
+    uint32_t batch_rows = 0u;
+    uint32_t batch_row = 0u;
+    uint32_t layer_initial_bank = 0u;
     cudaStream_t stream = nullptr;
     Phase phase = Phase::idle;
     bool sample = true;
     RootBuffers* scratch = nullptr;
+    PrefillBuffers* prefill_scratch = nullptr;
     uint32_t* h_input = nullptr;
     float* kda = nullptr;
     Bf16* conv = nullptr;
@@ -231,11 +263,13 @@ struct Tp5RootDecoder::State {
             if (l.layer_idx != i || l.is_dense_ffn != (i == 0u)) return KIMI_FAST_ERR_FORMAT;
             if (l.is_mla) ++mla_count; else ++kda_count;
             if (!l.is_dense_ffn) {
-                expert_floats = std::max(expert_floats, tp5_moe_workspace_floats(rank, 1u, l.moe_rotated ? i : 0u));
+                expert_floats = std::max(expert_floats, tp5_moe_workspace_floats(rank, TP5_PREFILL_ROWS,
+                                                                              l.moe_rotated ? i : 0u));
             }
         }
         if (cudaMalloc(&scratch, sizeof(RootBuffers)) != cudaSuccess ||
-            cudaMallocHost(&h_input, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&prefill_scratch, sizeof(PrefillBuffers)) != cudaSuccess ||
+            cudaMallocHost(&h_input, TP5_PREFILL_ROWS * sizeof(uint32_t)) != cudaSuccess ||
             (kda_count && (cudaMalloc(&kda, size_t(kda_count) * kda_column * sizeof(float)) != cudaSuccess ||
                            cudaMalloc(&conv, size_t(kda_count) * conv_column * sizeof(Bf16)) != cudaSuccess ||
                            cudaMalloc(&prefix_kda, size_t(kda_count) * kda_column * sizeof(float)) != cudaSuccess ||
@@ -274,12 +308,18 @@ struct Tp5RootDecoder::State {
                 b.q_abs, b.q_pe, b.attn, b.attn_q, b.attn_sc};
     }
 
-    cudaError_t normalize(const Bf16* weight, const Bf16* proj, const Bf16* out_weight, Bf16* zero = nullptr) {
-        auto& b = *scratch;
+    uint32_t position() const { return committed + batch_row; }
+
+    Bf16* bank_at(uint32_t index, uint32_t row) const {
+        return batch_rows ? prefill_scratch->bank[index] + size_t(row) * KIMI_HIDDEN : scratch->bank[index];
+    }
+
+    cudaError_t normalize(const Bf16* weight, const Bf16* proj, const Bf16* out_weight,
+                          const NormOutput& output, Bf16* zero = nullptr) {
         AttnResPtrs ptrs{};
         ptrs.num_cands = bank + 1u;
-        for (uint32_t i = 0u; i <= bank; ++i) ptrs.cands[i] = b.bank[i];
-        return launch_attn_res_norm(ptrs, weight, proj, out_weight, b.norm, b.norm_fp8, b.norm_sc,
+        for (uint32_t i = 0u; i <= bank; ++i) ptrs.cands[i] = bank_at(i, batch_row);
+        return launch_attn_res_norm(ptrs, weight, proj, out_weight, output.values, output.fp8, output.scales,
                                     nullptr, 1u, stream, AttnResImpl::Legacy, zero, zero ? 1u : 0u);
     }
 
@@ -294,7 +334,8 @@ struct Tp5RootDecoder::State {
     KimiFastStatus attention_input(const LoadedLayer& l) {
         auto& b = *scratch;
         const bool new_bank = layer_idx % KIMI_ATTN_RES_BLOCK == 0u && bank < KIMI_MAX_BANK;
-        const auto status = normalize(l.attn_res_norm, l.attn_res_proj, l.input_ln, new_bank ? b.bank[bank + 1u] : nullptr);
+        const auto status = normalize(l.attn_res_norm, l.attn_res_proj, l.input_ln, {b.norm, b.norm_fp8, b.norm_sc},
+                                      new_bank ? bank_at(bank + 1u, batch_row) : nullptr);
         if (status != cudaSuccess) return cuda_status(status);
         if (new_bank) ++bank;
         if (!l.is_mla) {
@@ -302,7 +343,6 @@ struct Tp5RootDecoder::State {
             const auto rc = launch_target_kda_root_partial_fp32(l, ranks, comm.rank, b.norm_fp8, b.norm_sc,
                 conv + kda_idx * conv_column, kda + kda_idx * kda_column, kda_scratch, b.attn_partial, stream);
             if (rc != cudaSuccess) return cuda_status(rc);
-            ++kda_idx;
             return reduce_attention();
         }
 
@@ -313,8 +353,8 @@ struct Tp5RootDecoder::State {
         if (ctx_status != KIMI_FAST_OK) return ctx_status;
         ctx_status = ctx_v6_dsa_stage_keys(&pool, b.index_k, l.idx_knorm_w, l.idx_knorm_b, 1u, stream);
         if (ctx_status != KIMI_FAST_OK) return ctx_status;
-        if (committed < keep) {
-            short_causal_slots<<<1, 256, 0, stream>>>(b.selected.slots, b.selected.counts, committed);
+        if (position() < keep) {
+            short_causal_slots<<<1, 256, 0, stream>>>(b.selected.slots, b.selected.counts, position());
         } else {
             ctx_status = ctx_v6_dsa_select_topk(&pool, &dsa, b.index_q, b.index_w, nullptr, nullptr, nullptr,
                 1u, keep, comm.rank == 0u, 1u, b.local.slots, b.local.pos, b.local.scores, b.local.counts, nullptr, stream);
@@ -329,14 +369,14 @@ struct Tp5RootDecoder::State {
     KimiFastStatus gather_mla() {
         auto& b = *scratch;
         const auto& pool = pools[mla_idx];
-        if (committed >= keep) {
+        if (position() >= keep) {
             const auto status = ctx_v6_dsa_merge_ranks_topk(b.received.scores, b.received.pos, b.received.slots,
                 b.received.counts, 1u, ranks, keep, b.selected.slots, b.selected.pos, b.selected.scores, b.selected.counts, stream);
             if (status != KIMI_FAST_OK) return status;
         }
         launch_comm_v5_kv_select_allgather_row(comm, pool.d_mla_pages, CTX_V6_PAGE_TOKENS * mla_width,
             pool.max_local_pages, b.pages, pool.max_logical_pages, pool.d_stage_mla, 1u, b.selected.slots,
-            b.selected.counts, std::min(committed + 1u, keep), b.selected_mla, COMM_V5_SLOT_AUX, stream);
+            b.selected.counts, std::min(position() + 1u, keep), b.selected_mla, COMM_V5_SLOT_AUX, stream);
         phase = Phase::mla_output;
         return cuda_status(cudaPeekAtLastError());
     }
@@ -344,7 +384,7 @@ struct Tp5RootDecoder::State {
     KimiFastStatus finish_mla(const LoadedLayer& l) {
         auto& b = *scratch;
         auto status = ctx_v6_mla_attend_gathered_batched_tp5(CTX_V6_DESC_KEYS_ALIGNED16,
-            &b.desc, &b.row_seq, 1u, 1u, comm.rank, committed < 128u ? nullptr : &mla,
+            &b.desc, &b.row_seq, 1u, 1u, comm.rank, position() < 128u ? nullptr : &mla,
             b.q_abs, b.q_pe, b.out_latent, stream);
         if (status != KIMI_FAST_OK) return status;
         const auto rc = launch_target_mla_root_partial_fp32(l, ranks, comm.rank, b.out_latent, mla_buffers(), b.attn_partial, stream);
@@ -353,89 +393,107 @@ struct Tp5RootDecoder::State {
         const uint32_t node = 0u;
         status = ctx_v6_commit_tree_path(&pools[mla_idx], &node, 1u, 0u, stream);
         if (status != KIMI_FAST_OK) return status;
-        ++mla_idx;
         return reduce_attention();
     }
 
     void next_layer() {
+        if (model.layers[layer_idx].is_mla) ++mla_idx; else ++kda_idx;
+        layer_initial_bank = bank;
+        batch_row = 0u;
         ++layer_idx;
-        if (layer_idx == model.layers.size()) phase = sample ? Phase::head : Phase::result;
-        else phase = Phase::attention;
+        if (layer_idx == model.layers.size()) {
+            if (batch_rows) batch_row = batch_rows - 1u;
+            phase = sample ? Phase::head : Phase::result;
+        } else phase = Phase::attention;
     }
 
-    KimiFastStatus ffn_input(const LoadedLayer& l) {
-        auto& b = *scratch;
-        add_attention<<<(KIMI_HIDDEN + 255u) / 256u, 256, 0, stream>>>(b.bank[bank], b.attn_sum);
-        if (cudaPeekAtLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
-        const auto status = normalize(l.mlp_res_norm, l.mlp_res_proj, l.post_attn_ln);
-        if (status != cudaSuccess) return cuda_status(status);
+    template <uint32_t Rows>
+    KimiFastStatus start_ffn(const LoadedLayer& l, FfnBuffers<Rows>& b, uint32_t rows) {
         if (l.is_dense_ffn) {
             const RootDenseScratch dense_scratch{b.dense_gate, b.dense_up, b.dense_q, b.dense_sc};
             const auto rc = launch_target_dense_root_partial(l, ranks, comm.rank, b.norm_fp8, b.norm_sc,
-                                                              dense_scratch, b.dense_partial, stream);
+                                                              dense_scratch, b.dense_partial, stream, rows);
             if (rc != cudaSuccess) return cuda_status(rc);
-            kimi_comm_v5_ar_bf16_fused_add_residual(&comm, b.dense_partial, b.bank[bank], KIMI_HIDDEN, KIMI_HIDDEN,
+            kimi_comm_v5_ar_bf16_fused_add_residual(&comm, b.dense_partial, bank_at(bank, 0u),
+                rows * KIMI_HIDDEN, KIMI_HIDDEN,
                 nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, stream);
             next_layer();
         } else {
             const Fp8Seg down{l.w_down_proj, l.s_down_proj, b.down, l.down_count};
-            if (!launch_mxfp8_gemv_multi(b.norm_fp8, b.norm_sc, &down, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, stream)) {
+            if (!launch_mxfp8_gemv_multi(b.norm_fp8, b.norm_sc, &down, 1u, KIMI_HIDDEN, nullptr, rows, nullptr, stream)) {
                 return KIMI_FAST_ERR_CUDA;
             }
             launch_router_bf16_local_topk16(b.norm, l.w_router, l.router_bias, l.router_offset, l.router_count,
-                                           b.local_router, b.logits_router, nullptr, 1u, stream);
+                                           b.local_router, b.logits_router, nullptr, rows, stream);
             const auto desc = make_kimi_down_router_desc(ranks);
             static_assert(sizeof(RouterCand) == sizeof(CommV5RouterCand));
             kimi_comm_v5_down_router_ag_fused(&comm, &desc, b.down,
                 reinterpret_cast<const CommV5RouterCand*>(b.local_router), b.latent, nullptr, nullptr,
-                b.gates, b.experts, 1u, COMM_V5_SLOT_DOWN_ROUTER_AG, stream);
+                b.gates, b.experts, rows, COMM_V5_SLOT_DOWN_ROUTER_AG, stream);
             phase = Phase::experts;
         }
         return cuda_status(cudaPeekAtLastError());
     }
 
-    KimiFastStatus run_experts(const LoadedLayer& l) {
-        auto& b = *scratch;
+    KimiFastStatus ffn_input(const LoadedLayer& l) {
+        add_attention<<<(KIMI_HIDDEN + 255u) / 256u, 256, 0, stream>>>(bank_at(bank, batch_row), scratch->attn_sum);
+        if (cudaPeekAtLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+        const auto output = batch_rows ? prefill_scratch->ffn.row_norm(batch_row) : scratch->ffn.row_norm(0u);
+        const auto status = normalize(l.mlp_res_norm, l.mlp_res_proj, l.post_attn_ln, output);
+        if (status != cudaSuccess) return cuda_status(status);
+        if (!batch_rows) return start_ffn(l, scratch->ffn, 1u);
+        if (batch_row + 1u < batch_rows) {
+            // Recurrent attention and KV publication still run in token order within a layer.
+            ++batch_row;
+            bank = layer_initial_bank;
+            phase = Phase::attention;
+            return KIMI_FAST_OK;
+        }
+        return start_ffn(l, prefill_scratch->ffn, batch_rows);
+    }
+
+    template <uint32_t Rows>
+    KimiFastStatus run_experts(const LoadedLayer& l, FfnBuffers<Rows>& b, uint32_t rows) {
         const auto routed = launch_tp5_moe_decode(b.latent, b.experts, b.gates,
-            static_cast<const uint8_t*>(l.moe_tp6_buf.ptr), l.moe_tp6_buf.bytes, comm.rank, 1u,
+            static_cast<const uint8_t*>(l.moe_tp6_buf.ptr), l.moe_tp6_buf.bytes, comm.rank, rows,
             expert_work, expert_floats, b.moe_partial, stream, l.moe_layout, l.moe_rotated ? layer_idx : 0u);
         if (routed != cudaSuccess) return cuda_status(routed);
         const auto shared = launch_tp5_shared_k2_mlp(b.norm, l.shared_gate_k2, l.shared_k2_bytes,
-            comm.rank, 1u, shared_work, shared_bytes, b.shared_partial, stream);
+            comm.rank, rows, shared_work, shared_bytes, b.shared_partial, stream);
         if (shared == cudaSuccess) phase = Phase::expert_reduce;
         return cuda_status(shared);
     }
 
-    KimiFastStatus reduce_experts() {
-        auto& b = *scratch;
-        kimi_comm_v5_ar_f32_plain_fused(&comm, b.moe_partial, b.moe_sum, KIMI_ROUTED_HIDDEN,
+    template <uint32_t Rows>
+    KimiFastStatus reduce_experts(FfnBuffers<Rows>& b, uint32_t rows) {
+        kimi_comm_v5_ar_f32_plain_fused(&comm, b.moe_partial, b.moe_sum, rows * KIMI_ROUTED_HIDDEN,
             COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, stream);
         phase = Phase::shared;
         return cuda_status(cudaPeekAtLastError());
     }
 
-    KimiFastStatus reduce_shared(const LoadedLayer& l) {
-        auto& b = *scratch;
-        launch_routed_norm_quant(b.moe_sum, l.routed_norm, b.routed_q, b.routed_sc, nullptr, 1u, stream);
+    template <uint32_t Rows>
+    KimiFastStatus reduce_shared(const LoadedLayer& l, FfnBuffers<Rows>& b, uint32_t rows) {
+        launch_routed_norm_quant(b.moe_sum, l.routed_norm, b.routed_q, b.routed_sc, nullptr, rows, stream);
         const Fp8Seg up{l.w_up_proj, l.s_up_proj, b.up, l.up_count};
         if (!launch_mxfp8_gemv_multi(b.routed_q, b.routed_sc, &up, 1u, KIMI_ROUTED_HIDDEN,
-                                    nullptr, 1u, nullptr, stream)) return KIMI_FAST_ERR_CUDA;
-        kimi_comm_v5_shared_col_reduce_f32(&comm, b.shared_partial, b.shared_owner, 1u, COMM_V5_SLOT_AUX, stream);
+                                    nullptr, rows, nullptr, stream)) return KIMI_FAST_ERR_CUDA;
+        kimi_comm_v5_shared_col_reduce_f32(&comm, b.shared_partial, b.shared_owner, rows, COMM_V5_SLOT_AUX, stream);
         phase = Phase::routed_output;
         return cuda_status(cudaPeekAtLastError());
     }
 
-    KimiFastStatus output_routed(const LoadedLayer& l) {
-        auto& b = *scratch;
+    template <uint32_t Rows>
+    KimiFastStatus output_routed(const LoadedLayer& l, FfnBuffers<Rows>& b, uint32_t rows) {
         launch_comm_v5_up_allgather_add_residual_f32(comm, b.up, l.up_count, b.shared_owner,
-            b.bank[bank], nullptr, 1u, COMM_V5_SLOT_UP_AG, stream, 4);
+            bank_at(bank, 0u), nullptr, rows, COMM_V5_SLOT_UP_AG, stream, 4);
         next_layer();
         return cuda_status(cudaPeekAtLastError());
     }
 
     KimiFastStatus output_head() {
         auto& b = *scratch;
-        const auto status = normalize(model.res_norm, model.res_proj, model.final_norm);
+        const auto status = normalize(model.res_norm, model.res_proj, model.final_norm, {b.norm, b.norm_fp8, b.norm_sc});
         if (status != cudaSuccess) return cuda_status(status);
         const auto vocab = shards::vocab_rows(ranks, comm.rank);
         const Fp8Seg head{model.lm_w, model.lm_s, b.logits, vocab.count};
@@ -448,6 +506,16 @@ struct Tp5RootDecoder::State {
         return cuda_status(cudaPeekAtLastError());
     }
 
+    template <uint32_t Rows> KimiFastStatus record_routed(const LoadedLayer& layer, FfnBuffers<Rows>& b, uint32_t rows) {
+        switch (phase) {
+        case Phase::experts: return run_experts(layer, b, rows);
+        case Phase::expert_reduce: return reduce_experts(b, rows);
+        case Phase::shared: return reduce_shared(layer, b, rows);
+        case Phase::routed_output: return output_routed(layer, b, rows);
+        default: return KIMI_FAST_ERR_INVALID_ARG;
+        }
+    }
+
     KimiFastStatus record() {
         if (transport_fault()) return KIMI_FAST_ERR_RDMA;
         if (phase == Phase::head) return output_head();
@@ -457,11 +525,9 @@ struct Tp5RootDecoder::State {
         case Phase::kv_exchange: return gather_mla();
         case Phase::mla_output: return finish_mla(layer);
         case Phase::ffn: return ffn_input(layer);
-        case Phase::experts: return run_experts(layer);
-        case Phase::expert_reduce: return reduce_experts();
-        case Phase::shared: return reduce_shared(layer);
-        case Phase::routed_output: return output_routed(layer);
-        default: return KIMI_FAST_ERR_INVALID_ARG;
+        default:
+            return batch_rows ? record_routed(layer, prefill_scratch->ffn, batch_rows)
+                              : record_routed(layer, scratch->ffn, 1u);
         }
     }
 };
@@ -509,12 +575,38 @@ KimiFastStatus Tp5RootDecoder::begin(uint32_t token, cudaStream_t stream, bool s
     s.stream = stream;
     s.sample = sample;
     s.layer_idx = s.bank = s.kda_idx = s.mla_idx = 0u;
+    s.batch_rows = s.batch_row = s.layer_initial_bank = 0u;
     *s.h_input = token;
     auto& b = *s.scratch;
     auto status = cudaMemcpyAsync(&b.input, s.h_input, sizeof(token), cudaMemcpyHostToDevice, stream);
     if (status == cudaSuccess) {
         status = launch_tp5_embed_gather(s.comm, s.model.embed, b.bank[0], nullptr, &b.input,
                                          1u, b.embedding, &b.owner, stream);
+    }
+    s.phase = status == cudaSuccess ? State::Phase::attention : State::Phase::failed;
+    return cuda_status(status);
+}
+
+KimiFastStatus Tp5RootDecoder::begin_prefill(const uint32_t* tokens, uint32_t rows, cudaStream_t stream, bool sample) {
+    if (!tokens || rows == 0u || rows > TP5_PREFILL_ROWS || !state_ || state_->phase != State::Phase::idle ||
+        !std::all_of(tokens, tokens + rows, [](uint32_t token) { return token < KIMI_VOCAB; })) {
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    if (rows == 1u) return begin(tokens[0], stream, sample);
+    auto& s = *state_;
+    if (s.transport_fault()) return KIMI_FAST_ERR_RDMA;
+    if (rows > s.capacity - s.committed) return KIMI_FAST_ERR_OOM;
+    s.stream = stream;
+    s.sample = sample;
+    s.layer_idx = s.bank = s.kda_idx = s.mla_idx = 0u;
+    s.batch_row = s.layer_initial_bank = 0u;
+    s.batch_rows = rows;
+    std::copy_n(tokens, rows, s.h_input);
+    auto& b = *s.prefill_scratch;
+    auto status = cudaMemcpyAsync(b.input, s.h_input, size_t(rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+    if (status == cudaSuccess) {
+        status = launch_tp5_embed_gather(s.comm, s.model.embed, b.bank[0], nullptr, b.input, rows,
+                                         b.embedding, b.owners, stream);
     }
     s.phase = status == cudaSuccess ? State::Phase::attention : State::Phase::failed;
     return cuda_status(status);
@@ -542,7 +634,8 @@ KimiFastStatus Tp5RootDecoder::finish(uint32_t& next_token) {
     }
     if (status == KIMI_FAST_OK) {
         next_token = token;
-        ++s.committed;
+        s.committed += s.batch_rows ? s.batch_rows : 1u;
+        s.batch_rows = s.batch_row = 0u;
         s.phase = State::Phase::idle;
     } else {
         s.phase = State::Phase::failed;
@@ -560,7 +653,15 @@ KimiFastStatus Tp5RootDecoder::ingest(uint32_t token, cudaStream_t stream) {
 }
 
 KimiFastStatus Tp5RootDecoder::run(uint32_t token, uint32_t& next_token, cudaStream_t stream, bool sample) {
-    auto status = begin(token, stream, sample);
+    return complete(begin(token, stream, sample), next_token);
+}
+
+KimiFastStatus Tp5RootDecoder::prefill(const uint32_t* tokens, uint32_t rows, uint32_t& next_token,
+                                      cudaStream_t stream, bool sample) {
+    return complete(begin_prefill(tokens, rows, stream, sample), next_token);
+}
+
+KimiFastStatus Tp5RootDecoder::complete(KimiFastStatus status, uint32_t& next_token) {
     bool pending = status == KIMI_FAST_OK;
     while (pending) status = advance(pending);
     return status == KIMI_FAST_OK ? finish(next_token) : status;

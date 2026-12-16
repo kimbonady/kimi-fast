@@ -7,6 +7,8 @@
 
 namespace kimi {
 
+constexpr uint32_t TP5_PREFILL_ROWS = 16u;
+
 // Borrowed from a single rank's checked TP5 pack.
 struct Tp5RootModel {
     const std::vector<LoadedLayer>& layers;
@@ -32,6 +34,8 @@ public:
 
     KimiFastStatus decode(uint32_t token, uint32_t& next_token, cudaStream_t stream);
     KimiFastStatus ingest(uint32_t token, cudaStream_t stream);
+    KimiFastStatus prefill(const uint32_t* tokens, uint32_t rows, uint32_t& next_token,
+                           cudaStream_t stream, bool sample);
     uint32_t length() const;
     KimiFastStatus save_prefix(cudaStream_t stream);
     KimiFastStatus restore_prefix(uint32_t length, cudaStream_t stream);
@@ -39,11 +43,13 @@ public:
     // The same submission path split at collective boundaries, for schedulers
     // hosting several ranks on one GPU. Advance every rank before waiting.
     KimiFastStatus begin(uint32_t token, cudaStream_t stream, bool sample = true);
+    KimiFastStatus begin_prefill(const uint32_t* tokens, uint32_t rows, cudaStream_t stream, bool sample);
     KimiFastStatus advance(bool& pending);
     KimiFastStatus finish(uint32_t& next_token);
 
 private:
     KimiFastStatus run(uint32_t token, uint32_t& next_token, cudaStream_t stream, bool sample);
+    KimiFastStatus complete(KimiFastStatus submitted, uint32_t& next_token);
     struct State;
     std::unique_ptr<State> state_;
 };

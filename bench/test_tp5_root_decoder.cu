@@ -86,23 +86,20 @@ public:
         for (uint32_t r = 0u; r < ranks; ++r) {
             check_status(lanes[r].decoder->begin(token, lanes[r].stream, sample), "enqueue embedding", r);
         }
-        uint32_t phase = 0u;
-        join(phase++);
-        bool more = true;
-        while (more) {
-            for (uint32_t r = 0u; r < ranks; ++r) {
-                bool pending = false;
-                check_status(lanes[r].decoder->advance(pending), "enqueue target layer", r);
-                if (r == 0u) more = pending;
-                else check(pending == more, "ranks disagree on the collective schedule");
-            }
-            join(phase++);
-        }
+        advance_step();
     }
 
-    void verify(uint32_t expected, uint32_t length) {
+    void submit_prefill(const uint32_t* tokens, uint32_t rows, bool sample) {
         for (uint32_t r = 0u; r < ranks; ++r) {
-            check(lanes[r].decoder->length() + 1u == length, "published length before finishing the step");
+            check_status(lanes[r].decoder->begin_prefill(tokens, rows, lanes[r].stream, sample),
+                         "enqueue prefill embeddings", r);
+        }
+        advance_step();
+    }
+
+    void verify(uint32_t expected, uint32_t length, uint32_t rows = 1u) {
+        for (uint32_t r = 0u; r < ranks; ++r) {
+            check(lanes[r].decoder->length() + rows == length, "published length before finishing the step");
             uint32_t result = UINT32_MAX;
             check_status(lanes[r].decoder->finish(result), "finish target logit reduction", r);
             if (result != expected || lanes[r].decoder->length() != length) {
@@ -155,6 +152,21 @@ public:
     }
 
 private:
+    void advance_step() {
+        uint32_t phase = 0u;
+        join(phase++);
+        bool more = true;
+        while (more) {
+            for (uint32_t r = 0u; r < ranks; ++r) {
+                bool pending = false;
+                check_status(lanes[r].decoder->advance(pending), "enqueue target layer", r);
+                if (r == 0u) more = pending;
+                else check(pending == more, "ranks disagree on the collective schedule");
+            }
+            join(phase++);
+        }
+    }
+
     void join(uint32_t phase) {
         for (uint32_t r = 0u; r < ranks; ++r) {
             check(cudaStreamSynchronize(lanes[r].stream) == cudaSuccess, "synchronize rank stream");
@@ -324,6 +336,7 @@ int main(int argc, char** argv) {
         mesh.submit(neg_input, false);
         mesh.verify(UINT32_MAX, steps + 1u);
         mesh.restore_prefix(prefix);
+        const int prefix_history = saved_history;
         for (uint32_t i = prefix; i < prefix + 3u; ++i) {
             if (i < keep) saved_history += sign(i);
             const uint32_t expected = saved_history == 0 ? 0u : (saved_history > 0 ? pos_winner : neg_winner);
@@ -331,6 +344,27 @@ int main(int argc, char** argv) {
             mesh.verify(expected, i + 1u);
         }
         std::printf("TP5 restored prefix at %u tokens and matched three oracle steps\n", prefix);
+        mesh.restore_prefix(prefix);
+        uint32_t prefill_pos = prefix;
+        int prefill_history = prefix_history;
+        for (const uint32_t rows : {kimi::TP5_PREFILL_ROWS, 3u}) {
+            std::array<uint32_t, kimi::TP5_PREFILL_ROWS> tokens{};
+            for (uint32_t row = 0u; row < rows; ++row) {
+                const int value = sign(prefill_pos + row);
+                if (prefill_pos + row < keep) prefill_history += value;
+                tokens[row] = value > 0 ? pos_input : neg_input;
+            }
+            const bool sample = rows == 3u;
+            const uint32_t winner = prefill_history == 0 ? 0u : (prefill_history > 0 ? pos_winner : neg_winner);
+            mesh.submit_prefill(tokens.data(), rows, sample);
+            prefill_pos += rows;
+            mesh.verify(sample ? winner : UINT32_MAX, prefill_pos, rows);
+        }
+        const int next = sign(prefill_pos);
+        if (prefill_pos < keep) prefill_history += next;
+        mesh.submit(next > 0 ? pos_input : neg_input);
+        mesh.verify(prefill_history == 0 ? 0u : (prefill_history > 0 ? pos_winner : neg_winner), prefill_pos + 1u);
+        std::printf("TP5 microbatch 16 + 3 from prefix %u, then scalar decode: exact oracle\n", prefix);
         mesh.reset();
         mesh.verify_reset_invalidates_prefix(prefix);
         mesh.submit(neg_input);

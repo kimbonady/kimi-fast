@@ -138,7 +138,7 @@ cudaError_t launch_target_kda_root_partial_fp32(
 cudaError_t launch_target_dense_root_partial(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,
     const uint8_t* norm_fp8, const uint8_t* norm_scale,
-    const RootDenseScratch& scratch, __nv_bfloat16* partial, cudaStream_t stream)
+    const RootDenseScratch& scratch, __nv_bfloat16* partial, cudaStream_t stream, uint32_t rows)
 {
     if ((world != 5u && world != 6u) || rank >= world || !layer.is_dense_ffn ||
         !scratch.hidden_fp8 || !scratch.hidden_scale) {
@@ -147,14 +147,14 @@ cudaError_t launch_target_dense_root_partial(
     const uint32_t width = shards::packed_dense_channels(world, rank);
     const Fp8Seg input[] = {{layer.w_dense_gate, layer.s_dense_gate, scratch.gate, width},
                             {layer.w_dense_up, layer.s_dense_up, scratch.up, width}};
-    if (!launch_mxfp8_gemv_multi(norm_fp8, norm_scale, input, 2u, KIMI_HIDDEN, nullptr, 1u, nullptr, stream)) {
+    if (!launch_mxfp8_gemv_multi(norm_fp8, norm_scale, input, 2u, KIMI_HIDDEN, nullptr, rows, nullptr, stream)) {
         return cudaErrorInvalidValue;
     }
-    launch_situ_quant(scratch.gate, scratch.up, scratch.hidden_fp8, scratch.hidden_scale, width, nullptr, 1u, stream);
+    launch_situ_quant(scratch.gate, scratch.up, scratch.hidden_fp8, scratch.hidden_scale, width, nullptr, rows, stream);
     if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
     const Fp8Seg output{layer.w_dense_down, layer.s_dense_down, partial, KIMI_HIDDEN};
     return launch_mxfp8_gemv_multi(scratch.hidden_fp8, scratch.hidden_scale, &output,
-                                  1u, width, nullptr, 1u, nullptr, stream) ? cudaSuccess : cudaErrorInvalidValue;
+                                  1u, width, nullptr, rows, nullptr, stream) ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 cudaError_t launch_target_mla_root_prepare(
