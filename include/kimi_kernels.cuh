@@ -386,6 +386,17 @@ void launch_kda_fused_decode(
     __nv_bfloat16* conv_tree_hist = nullptr,   // optional [16, 3, 3, 2048] post-node conv history
     float* kda_y_scratch = nullptr);           // optional [16, 2048] FP32 scratch -> enables 64-CTA split-V KDA!
 
+// One target-only decode row at TP5. Per-head buffers have 24 packed heads.
+// The active heads advance in place, and the unused columns produce zero.
+cudaError_t launch_kda_fused_root_tp5(
+    const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+    const __nv_bfloat16* g_raw, const __nv_bfloat16* fb_raw, const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
+    const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
+    __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
+    float* kda_state, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
+    uint32_t rank, cudaStream_t stream);
+
 // v8 Heterogeneous Batched Tree-KDA + Fused FP32->MXFP8 Act-Quant (0-ULP match to single-stream KDA!)
 void launch_batched_kda_step_quant(
     const uint32_t* d_row_in_slots,  // [B] KDA slab input slot per row
