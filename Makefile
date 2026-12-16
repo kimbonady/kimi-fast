@@ -553,7 +553,7 @@ src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra
 src/tp5_moe_decode.o: src/tp5_moe_decode.h pack/kimi_routed_expert_shard.h pack/kimi_shard_geometry.h
 src/target_root_decode.o: src/target_root_decode.h pack/kimi_shard_geometry.h
 src/kernels_moe_trellis.o: pack/kimi_shard_geometry.h
-src/engine_api.o: comm/kimi_router_geometry.h pack/kimi_shard_geometry.h
+src/engine_api.o src/kimi_comm_v5_ext.o: comm/kimi_router_geometry.h pack/kimi_shard_geometry.h
 src/kernels_kda_mla.o: include/kimi_kda_fused_decode.cuh include/kimi_mla_projection.cuh pack/kimi_shard_geometry.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
@@ -688,6 +688,9 @@ build/kimi_pack_compact: pack/kimi_pack_compact_main.cpp $(PACK_LIB) | build
 # MoE layer, the converter and the bridge.
 build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/test_tp5_up_residual: bench/test_tp5_up_residual.cu src/kimi_comm_v5_ext.o $(COMM_LIB) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
 
 # The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm objects.
 SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)

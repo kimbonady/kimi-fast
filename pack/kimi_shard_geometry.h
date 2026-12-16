@@ -4,6 +4,12 @@
 
 namespace kimi::shards {
 
+#if defined(__CUDACC__)
+#define KIMI_SHARD_HD __host__ __device__
+#else
+#define KIMI_SHARD_HD
+#endif
+
 struct Range {
     uint32_t first;
     uint32_t count;
@@ -15,11 +21,11 @@ inline constexpr uint32_t kRoutedOutputTiles = 28u;
 inline constexpr uint32_t kRoutedCodeTileBytes = 3072u;
 inline constexpr uint32_t kRoutedCodeUnitBytes = kRoutedOutputTiles * kRoutedCodeTileBytes;
 
-constexpr bool valid_rank(uint32_t world, uint32_t rank) {
+KIMI_SHARD_HD constexpr bool valid_rank(uint32_t world, uint32_t rank) {
     return (world == 4u || world == 5u || world == 6u) && rank < world;
 }
 
-constexpr Range distribute(uint32_t units, uint32_t world, uint32_t rank, uint32_t scale = 1u) {
+KIMI_SHARD_HD constexpr Range distribute(uint32_t units, uint32_t world, uint32_t rank, uint32_t scale = 1u) {
     if (!valid_rank(world, rank)) return {};
     const uint32_t base = units / world;
     const uint32_t larger = units % world;
@@ -70,7 +76,7 @@ constexpr Range routed_down_rows(uint32_t world, uint32_t rank) {
     return distribute(3584u / 32u, world, rank, 32u);
 }
 
-constexpr Range routed_up_rows(uint32_t world, uint32_t rank) {
+KIMI_SHARD_HD constexpr Range routed_up_rows(uint32_t world, uint32_t rank) {
     return distribute(7168u / 32u, world, rank, 32u);
 }
 
@@ -95,5 +101,7 @@ constexpr Range vocab_rows(uint32_t world, uint32_t rank) {
     return world == 6u ? distribute(163840u / 16u, world, rank, 16u)
                       : distribute(163840u / 256u, world, rank, 256u);
 }
+
+#undef KIMI_SHARD_HD
 
 }  // namespace kimi::shards

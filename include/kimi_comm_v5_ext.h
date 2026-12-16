@@ -1,5 +1,5 @@
 // kimi_comm_v5_ext.h — Kimi-specific Collectives built on comm_v5's Exact Parity/Epoch/Slot Protocol
-//   1. Output-row TP6 up_proj AllGather + Fused (prefix + up + shared_f32) Residual Add (M <= 256!)
+//   1. Output-row TP5/TP6 up_proj AllGather + fused (prefix + up + shared_f32) residual add.
 //   2. Uneven Vocab (163,840) Distributed Argmax AllGather (active rows only, 0-spill!)
 //   3. TP6 DSpark Top-256 Vocab Shortlist AllGather + Exact Global Top-256 + Global LSE Merge!
 #pragma once
@@ -13,13 +13,13 @@
 
 namespace kimi {
 
-// Output-row TP6 up_proj AllGather ([1216x2, 1184x4] = 7168) + fused residual add:
+// Output-row up_proj AllGather (TP5: 1440x4 + 1408, TP6: 1216x2 + 1184x4).
 //   dst_prefix[r, gc] = bf16(dst_prefix[r, gc] + up_rk[r, c] + ms_full_f32[r, 3584 + gc])
-// Supports decode (d_state != nullptr, M <= 16) AND prefill slices (d_state == nullptr, M <= 256)!
+// For up to 256 rows. For a wide TP5 call, explicit_m must bound d_state->active_rows.
 void launch_comm_v5_up_allgather_add_residual_f32(
     const CommV5DevMem& mem,
     const __nv_bfloat16* local_up_bf16,  // [M, up_count]
-    uint32_t up_count,                   // 1216 (r<2) or 1184 (r>=2)
+    uint32_t up_count,                   // local output shard width
     const float* ms_full_f32,            // [M, 10752] (shared_f32 starts at +3584)
     __nv_bfloat16* dst_prefix,           // [M, 7168]
     const KimiStepState* d_state,
