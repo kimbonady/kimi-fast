@@ -101,6 +101,62 @@ bool check_ragged_router(const CommV5DevMem& memory) {
     return true;
 }
 
+bool check_owned_rows(const CommV5DevMem& memory) {
+    uint32_t owners[ranks] = {0u, 1u, 2u, 3u, 4u};
+    std::vector<uint16_t> local(ranks * width);
+    auto pattern = [](uint32_t rank, uint32_t row, uint32_t col) {
+        return static_cast<uint16_t>(0x8000u + rank * 12071u + row * 3329u + col * 7919u);
+    };
+    for (uint32_t row = 0u; row < ranks; ++row) {
+        for (uint32_t col = 0u; col < width; ++col) {
+            local[size_t(row) * width + col] = pattern(memory.rank, row, col);
+        }
+    }
+
+    auto input = allocate<comm_v5_bf16_t>(local.size());
+    auto output = allocate<comm_v5_bf16_t>(local.size());
+    auto device_owners = allocate<uint32_t>(ranks);
+    check_cuda(cudaMemcpy(input.get(), local.data(), local.size() * sizeof(local[0]), cudaMemcpyHostToDevice), "owned rows input");
+    check_cuda(cudaMemcpy(device_owners.get(), owners, sizeof(owners), cudaMemcpyHostToDevice), "owner IDs");
+    kimi_comm_v5_gather_owned_bf16(&memory, input.get(), output.get(), ranks, width, device_owners.get(),
+                                  COMM_V5_SLOT_AUX, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "owned embedding rows");
+    check_cuda(cudaMemcpy(local.data(), output.get(), local.size() * sizeof(local[0]), cudaMemcpyDeviceToHost), "owned rows output");
+    for (uint32_t row = 0u; row < ranks; ++row) {
+        for (uint32_t col = 0u; col < width; ++col) {
+            if (local[size_t(row) * width + col] != pattern(owners[row], row, col)) return false;
+        }
+    }
+    return true;
+}
+
+bool check_shared_reduction(const CommV5DevMem& memory) {
+    constexpr uint32_t rows = 4u;
+    const auto cols = kimi::shards::routed_up_rows(ranks, memory.rank);
+    std::vector<float> partial(rows * width);
+    const auto value = [](uint32_t rank, uint32_t row, uint32_t col) {
+        return float(16u * (rank + 1u) + row + col % 17u);
+    };
+    for (uint32_t row = 0u; row < rows; ++row) {
+        for (uint32_t col = 0u; col < width; ++col) partial[size_t(row) * width + col] = value(memory.rank, row, col);
+    }
+    std::vector<float> gathered(rows * cols.count);
+    auto input = allocate<float>(partial.size());
+    auto output = allocate<float>(gathered.size());
+    check_cuda(cudaMemcpy(input.get(), partial.data(), partial.size() * sizeof(float), cudaMemcpyHostToDevice), "shared input");
+    kimi_comm_v5_shared_col_reduce_f32(&memory, input.get(), output.get(), rows, COMM_V5_SLOT_AUX, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "shared FP32 reduction");
+    check_cuda(cudaMemcpy(gathered.data(), output.get(), gathered.size() * sizeof(float), cudaMemcpyDeviceToHost), "shared output");
+    for (uint32_t row = 0u; row < rows; ++row) {
+        for (uint32_t col = 0u; col < cols.count; ++col) {
+            float expected = 0.0f;
+            for (uint32_t rank = 0u; rank < ranks; ++rank) expected += value(rank, row, cols.first + col);
+            if (gathered[size_t(row) * cols.count + col] != expected) return false;
+        }
+    }
+    return true;
+}
+
 int run(const CommV5Config& config) {
     auto input = allocate<float>(width);
     auto output = allocate<float>(width);
@@ -135,8 +191,16 @@ int run(const CommV5Config& config) {
         std::fprintf(stderr, "rank %u failed the ragged router all-gather\n", config.rank);
         return 1;
     }
-    std::printf("rank %u: %u exact FP32 values, ragged columns and top-16 exact across %u ranks\n",
-                config.rank, width, ranks);
+    if (!check_owned_rows(memory) || kimi_comm_v5_get_error(handle) != COMM_V5_OK) {
+        std::fprintf(stderr, "rank %u failed the owned-row gather\n", config.rank);
+        return 1;
+    }
+    if (!check_shared_reduction(memory) || kimi_comm_v5_get_error(handle) != COMM_V5_OK) {
+        std::fprintf(stderr, "rank %u failed the shared column reduction\n", config.rank);
+        return 1;
+    }
+    std::printf("rank %u: FP32 all-reduce, ragged down_proj, top-16, owned rows and shared FP32 slices exact across %u ranks\n",
+                config.rank, ranks);
     // Keep every rank alive until all peers have read and checked their receive buffers.
     const uint8_t pass = 1u;
     uint8_t mesh_pass = 0u;
@@ -169,6 +233,7 @@ int main(int argc, char** argv) {
     config.dev1 = argv[6];
     config.gid_idx1 = static_cast<int>(gid1);
     config.gid_idx1_set = 1u;
+    config.single_rail_thresh = 22528u;
     config.proxy_cores[0] = config.proxy_cores[1] = -1;
     return run(config);
 }
