@@ -66,6 +66,7 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
 static constexpr uint32_t PACK_V6_FLAG_TP5_EXPERIMENT         = 1u << 10; // Experimental layout, rejected by the serving loader
+static constexpr uint32_t PACK_V6_FLAG_TP5_ROTATED_MOE        = 1u << 11; // MoE stride is in each tensor descriptor
 
 // Special PackV6TensorDesc::layer_idx sentinels
 static constexpr uint32_t PACK_V6_LAYER_VISION = 0xFFFFFFFDu;
@@ -362,6 +363,7 @@ struct PackV6Options {
     // CompactExpertScales layout comes from compact_pack_v6() (kimi_pack_v6 --compact-scales, build/kimi_pack_compact).
     bool        compact_scales = false;
     bool        tp5_compact_expert_scales = false;
+    bool        tp5_rotate_moe_shards = false;
     bool        sharded_embed  = false;  // Default false (full self-contained embed_tokens in SEC_EMBED)!
     bool        verbose        = true;
 };
@@ -547,6 +549,7 @@ bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, C
 // Read one routed layer of an experimental TP5 pack into host memory for a layer test.
 // The header, manifest and selected layer payload must pass XXH64. A failed read leaves output untouched.
 bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
-                        std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales = kimi::MoeLayout::Full);
+                        std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales = kimi::MoeLayout::Full,
+                        bool rotated = false);
 
 }  // namespace kimi_v6

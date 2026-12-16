@@ -20,6 +20,7 @@ static void print_usage(const char* prog) {
         "  --dspark <dir>         Optional DSpark checkpoint directory\n"
         "  --rank <0..5>          Rank index (default: 0)\n"
         "  --experimental-tp5    Write an experimental five-rank pack\n"
+        "  --rotate-tp5-moe      Cycle the four-block expert shard through all five ranks by layer\n"
         "  --start-layer <0..92>  First layer to pack (default: 0)\n"
         "  --num-layers <1..93>   Number of layers to pack (default: 93)\n"
         "  --threads <N>          Parallel worker threads (default: 8 pack / 4 verify)\n"
@@ -196,6 +197,8 @@ int main(int argc, char** argv) {
             opts.rank = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--experimental-tp5") == 0) {
             opts.world_size = 5u;
+        } else if (std::strcmp(argv[i], "--rotate-tp5-moe") == 0) {
+            opts.tp5_rotate_moe_shards = true;
         } else if (std::strcmp(argv[i], "--start-layer") == 0 && i + 1 < argc) {
             opts.start_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--num-layers") == 0 && i + 1 < argc) {

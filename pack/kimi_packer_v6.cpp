@@ -1060,6 +1060,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
 
     const bool tp5_probe = opts.world_size == 5u;
     const bool tp5_compact = opts.tp5_compact_expert_scales;
+    const bool tp5_rotated = opts.tp5_rotate_moe_shards;
     if ((opts.world_size != KIMI_TP_WORLD && !tp5_probe) || opts.rank >= opts.world_size) {
         std::fprintf(stderr, "[pack_v6] Invalid rank=%u world=%u (expected TP6)\n",
                      opts.rank, opts.world_size);
@@ -1078,6 +1079,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     }
     if (tp5_compact && (!tp5_probe || !opts.pack_moe)) {
         std::fprintf(stderr, "[pack_v6] Experimental TP5 compact scales require TP5 MoE packing\n");
+        return false;
+    }
+    if (tp5_rotated && (!tp5_probe || !opts.pack_moe)) {
+        std::fprintf(stderr, "[pack_v6] Rotating expert shards require TP5 MoE packing\n");
         return false;
     }
 #ifdef __linux__
@@ -1100,14 +1105,15 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     const uint32_t attn_padded = padded_heads * KIMI_HEAD_DIM;
     const auto dense = kimi::shards::dense_channels(opts.world_size, rank);
     const uint32_t dense_padded = kimi::shards::packed_dense_channels(opts.world_size, rank);
-    const auto routed = kimi::shards::routed_units(opts.world_size, rank);
-    const auto routed_layout = kimi::shards::full_expert_layout(routed.count);
-    const auto compact_layout = kimi::shards::compact_expert_layout(routed.count);
+    const auto fixed_shard = kimi::shards::routed_units(opts.world_size, rank);
+    const auto fixed_layout = kimi::shards::full_expert_layout(fixed_shard.count);
     static_assert(kimi::shards::full_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_FULL);
     static_assert(kimi::shards::compact_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_CS);
-    uint32_t routed_stride = static_cast<uint32_t>(routed_layout.record_bytes);
-    if (opts.compact_scales) routed_stride = KIMI_EXPERT_STRIDE_COMP;
-    if (tp5_compact) routed_stride = static_cast<uint32_t>(compact_layout.record_bytes);
+    auto stride_for_units = [&](uint32_t units) -> uint32_t {
+        if (opts.compact_scales) return KIMI_EXPERT_STRIDE_COMP;
+        if (tp5_compact) return static_cast<uint32_t>(kimi::shards::compact_expert_layout(units).record_bytes);
+        return static_cast<uint32_t>(kimi::shards::full_expert_layout(units).record_bytes);
+    };
     std::atomic<uint64_t> ec_bpw_num{0};
     std::atomic<uint64_t> ec_bpw_den{0};
 
@@ -1120,6 +1126,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     if (!opts.dspark_dir.empty()) flags |= PACK_V6_FLAG_HAS_DSPARK;
     if (tp5_probe) flags |= PACK_V6_FLAG_TP5_EXPERIMENT;
     if (tp5_compact) flags |= PACK_V6_FLAG_COMPACT_EXPERT_SCALES;
+    if (tp5_rotated) flags |= PACK_V6_FLAG_TP5_ROTATED_MOE;
 
     uint32_t sec_idx_map[SEC_MAX];
     for (uint32_t i = 0; i < SEC_MAX; i++) sec_idx_map[i] = 0xFFFFFFFFu;
@@ -1717,15 +1724,21 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         // Section 3: SEC_MOE_K1P5 (parallel 896-expert pack per layer, streamed!)
         // --------------------------------------------------------------------
         if (!pw.begin_section(SEC_MOE_K1P5)) return false;
-        const uint32_t exp_stride = routed_stride;
-        const uint64_t expert_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
-        const uint64_t layer_moe_bytes = expert_bytes + (tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u);
-        std::vector<uint8_t> moe_layer_buf(layer_moe_bytes);
+        const uint32_t tail_bytes = tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u;
+        std::vector<uint8_t> moe_layer_buf;
+        moe_layer_buf.reserve(uint64_t(KIMI_EXPERTS) * stride_for_units(tp5_rotated ? 5u : fixed_shard.count) + tail_bytes);
 
         for (uint32_t i = 0; i < opts.num_layers; i++) {
             auto& lm = layer_metas[i];
             if (!lm.has_moe) continue;
             uint32_t L = lm.layer_idx;
+            const auto routed = tp5_rotated ? kimi::shards::tp5_routed_units(rank, L) : fixed_shard;
+            const auto routed_layout = kimi::shards::full_expert_layout(routed.count);
+            const auto compact_layout = kimi::shards::compact_expert_layout(routed.count);
+            const uint32_t exp_stride = stride_for_units(routed.count);
+            const uint64_t expert_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
+            const uint64_t layer_moe_bytes = expert_bytes + tail_bytes;
+            moe_layer_buf.resize(layer_moe_bytes);
 
             char idx_p[512], k1p5_p[512];
             std::snprintf(idx_p,  sizeof(idx_p),  "%s/experts/exlr8-layer-%03u.index.safetensors",
@@ -1866,7 +1879,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             if (!pw.append_tensor(tname, DTYPE_TRELLIS_K1P5, layout,
                                   L, moe_layer_buf.data(), layer_moe_bytes,
                                   0u, KIMI_EXPERTS, KIMI_EXPERTS, exp_stride,
-                                  tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u)) return false;
+                                  tail_bytes)) return false;
             f_idx.close();
             f_k1p5.close();
             if (opts.verbose) {
@@ -2014,9 +2027,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     hdr.manifest_bytes = manifest_bytes;
     hdr.manifest_xxh64 = xxh64(manifest_buf.data(), manifest_buf.size(), 0);
     hdr.total_file_bytes = align_up(pw.file_pos, PACK_V6_DIRECT_ALIGN);
-    hdr.expert_stride_bytes = routed_stride;
-    hdr.expert_scales_bytes = opts.compact_scales ? KIMI_EXPERT_SCALES_COMP
-                                                 : static_cast<uint32_t>(routed_stride - 3u * routed_layout.code_bytes);
+    if (!tp5_rotated) {
+        hdr.expert_stride_bytes = stride_for_units(fixed_shard.count);
+        hdr.expert_scales_bytes = static_cast<uint32_t>(hdr.expert_stride_bytes - 3u * fixed_layout.code_bytes);
+    }
     hdr.header_xxh64 = xxh64(&hdr, offsetof(PackV6Header, header_xxh64), 0);
 
     std::vector<uint8_t> hdr_page(PACK_V6_HEADER_BYTES, 0);

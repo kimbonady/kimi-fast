@@ -8,8 +8,9 @@
 
 namespace kimi {
 
-// Workspace size in float elements. Zero indicates an unsupported rank or row count.
-size_t tp5_moe_workspace_floats(uint32_t rank, uint32_t rows);
+// Workspace size in float elements. Set rotated_layer to the layer number for a
+// rotated pack, or keep it at zero for fixed shards. Zero size means invalid geometry.
+size_t tp5_moe_workspace_floats(uint32_t rank, uint32_t rows, uint32_t rotated_layer = 0u);
 
 // Full F16 or validated CompactExpertScales records for one TP5 rank.
 // Inputs are device arrays: latent [rows, 3584],
@@ -20,6 +21,6 @@ cudaError_t launch_tp5_moe_decode(const __nv_bfloat16* latent, const uint32_t* p
                                   const float* gates, const uint8_t* blobs, size_t blob_bytes,
                                   uint32_t rank, uint32_t rows, float* workspace,
                                   size_t workspace_floats, float* output, cudaStream_t stream,
-                                  MoeLayout scales = MoeLayout::Full);
+                                  MoeLayout scales = MoeLayout::Full, uint32_t rotated_layer = 0u);
 
 }  // namespace kimi

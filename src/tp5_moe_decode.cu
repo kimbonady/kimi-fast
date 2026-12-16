@@ -209,18 +209,19 @@ extern "C" __global__ void kimi_tp5_moe_fold(const uint32_t* picks, const float*
     output[size_t(row) * KIMI_ROUTED_HIDDEN + col] = result;
 }
 
-size_t tp5_moe_workspace_floats(uint32_t rank, uint32_t rows) {
-    const uint32_t units = shards::routed_units(5u, rank).count;
-    if (units == 0u || rows == 0u || rows > kMaxRows) return 0u;
+size_t tp5_moe_workspace_floats(uint32_t rank, uint32_t rows, uint32_t rotated_layer) {
+    const uint32_t units = shards::tp5_routed_units(rank, rotated_layer).count;
+    if (units == 0u || rows == 0u || rows > kMaxRows || rotated_layer >= KIMI_NUM_LAYERS) return 0u;
     return size_t(rows) * KIMI_TOP_K * (units * kRoutedUnitChannels + KIMI_ROUTED_HIDDEN);
 }
 
 cudaError_t launch_tp5_moe_decode(const __nv_bfloat16* latent, const uint32_t* picks,
                                   const float* gates, const uint8_t* blobs, size_t blob_bytes,
                                   uint32_t rank, uint32_t rows, float* workspace,
-                                  size_t workspace_floats, float* output, cudaStream_t stream, MoeLayout scales) {
-    const size_t required = tp5_moe_workspace_floats(rank, rows);
-    const uint32_t units = shards::routed_units(5u, rank).count;
+                                  size_t workspace_floats, float* output, cudaStream_t stream, MoeLayout scales,
+                                  uint32_t rotated_layer) {
+    const size_t required = tp5_moe_workspace_floats(rank, rows, rotated_layer);
+    const uint32_t units = shards::tp5_routed_units(rank, rotated_layer).count;
     if (scales != MoeLayout::Full && scales != MoeLayout::Compact) return cudaErrorInvalidValue;
     const size_t expected = scales == MoeLayout::Compact
         ? shards::compact_expert_layout(units).record_bytes * KIMI_EXPERTS + moe_cs::kSignTailBytes

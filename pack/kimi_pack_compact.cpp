@@ -365,6 +365,7 @@ bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, PackV6Layout layout,
     if (order.empty() || order.size() != n_moe_layers) { why = "MoE tensor count does not match the layer metas"; return false; }
     const uint32_t start = sp.hdr.start_layer;
     const uint32_t tail_bytes = layout == LAYOUT_MOE_CS_TP5_PROBE ? kimi::moe_cs::kSignTailBytes : 0u;
+    const bool rotated = (sp.hdr.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u;
     std::vector<uint8_t> bound(sp.layers.size(), 0u);
     uint64_t next_off = 0u;
     for (uint32_t i : order) {
@@ -380,9 +381,15 @@ bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, PackV6Layout layout,
         bound[li] = 1u;
         char want_name[64];
         std::snprintf(want_name, sizeof(want_name), "L%02u.moe_k1p5", t.layer_idx);
+        size_t stride = sp.hdr.expert_stride_bytes;
+        if (rotated) {
+            const uint32_t units = kimi::shards::tp5_routed_units(sp.hdr.rank, t.layer_idx).count;
+            stride = layout == LAYOUT_MOE_CS_TP5_PROBE ? kimi::shards::compact_expert_layout(units).record_bytes
+                                                       : kimi::shards::full_expert_layout(units).record_bytes;
+        }
         if (std::strncmp(t.name, want_name, sizeof(t.name)) != 0 || t.dtype != DTYPE_TRELLIS_K1P5 ||
-            t.layout != layout || t.byte_len != uint64_t(KIMI_EXPERTS) * sp.hdr.expert_stride_bytes + tail_bytes ||
-            t.dims[0] != KIMI_EXPERTS || t.dims[1] != sp.hdr.expert_stride_bytes ||
+            t.layout != layout || t.byte_len != uint64_t(KIMI_EXPERTS) * stride + tail_bytes ||
+            t.dims[0] != KIMI_EXPERTS || t.dims[1] != stride ||
             (t.offset_in_section % PACK_V6_DIRECT_ALIGN) != 0u || !lm_ok) {
             why = std::string("unexpected MoE tensor ") + t.name;
             return false;
@@ -692,8 +699,8 @@ bool compact_impl(const std::string& src_path, const std::string& dst_path, Comp
 }  // namespace
 
 bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
-                       std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales) {
-    const auto geometry = kimi::shards::routed_units(5u, rank);
+                       std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales, bool rotated) {
+    const auto geometry = kimi::shards::tp5_routed_units(rank, rotated ? layer : 0u);
     if (geometry.count == 0u || layer == 0u || layer >= KIMI_NUM_LAYERS) {
         why = "invalid rank or routed layer for TP5";
         return false;
@@ -706,6 +713,7 @@ bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
     const auto& header = pack.hdr;
     if (header.world_size != 5u || header.rank != rank ||
         (header.flags & PACK_V6_FLAG_TP5_EXPERIMENT) == 0u ||
+        ((header.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u) != rotated ||
         header.total_model_layers != KIMI_NUM_LAYERS || header.start_layer >= KIMI_NUM_LAYERS ||
         header.num_layers > KIMI_NUM_LAYERS - header.start_layer ||
         layer < header.start_layer || layer - header.start_layer >= header.num_layers) {
@@ -721,7 +729,7 @@ bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
     const size_t stride = compact ? kimi::shards::compact_expert_layout(geometry.count).record_bytes
                                   : layout.record_bytes;
     const size_t codes = 3u * layout.code_bytes;
-    const uint32_t section = find_moe_section(pack, stride, stride - codes, why, compact);
+    const uint32_t section = find_moe_section(pack, rotated ? 0u : stride, rotated ? 0u : stride - codes, why, compact);
     if (section == UINT32_MAX) return false;
     std::vector<uint32_t> order, meta_indices;
     const auto tensor_layout = compact ? LAYOUT_MOE_CS_TP5_PROBE : LAYOUT_MOE_FULL_TP5_PROBE;

@@ -17,6 +17,9 @@ int main() {
     assert(tp5_moe_workspace_floats(5u, 1u) == 0u);
     assert(tp5_moe_workspace_floats(0u, 0u) == 0u);
     assert(tp5_moe_workspace_floats(0u, 17u) == 0u);
+    assert(tp5_moe_workspace_floats(0u, 1u, 2u) == large_workspace);
+    assert(tp5_moe_workspace_floats(1u, 1u, 2u) == small_workspace);
+    assert(tp5_moe_workspace_floats(0u, 1u, 93u) == 0u);
 
     // The launcher must reject these combinations before any CUDA work.
     alignas(16) __nv_bfloat16 x[1];

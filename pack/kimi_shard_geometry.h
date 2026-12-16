@@ -36,6 +36,14 @@ constexpr Range routed_units(uint32_t world, uint32_t rank) {
     return distribute(kRoutedUnits, world, rank);
 }
 
+// Layer zero means fixed ownership. For routed layers 1..92 the four-block shard
+// cycles through physical ranks 0..4, and the remaining slices keep their order.
+constexpr Range tp5_routed_units(uint32_t rank, uint32_t rotated_layer = 0u) {
+    if (rank >= 5u || rotated_layer == 0u) return routed_units(5u, rank);
+    const uint32_t light = (rotated_layer - 1u) % 5u;
+    return routed_units(5u, (rank + 5u - light) % 5u);
+}
+
 constexpr Range attention_heads(uint32_t world, uint32_t rank) {
     return distribute(96u, world, rank);
 }
