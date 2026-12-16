@@ -582,7 +582,7 @@ src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
 $(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h comm/prefill_comm_opt.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
-src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h dspark_tree/d2_sibling.h sched/prefill_pick.h sched/draft_tip.hpp dspark_tree/tip_window.hpp sched/sched_internal.h sched/packed_roots.h sched/prefill_plan.h sched/cold_prefix.h spec_boost/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h src/verbs_rails.h dspark_tree/d2_sibling.h sched/prefill_pick.h sched/draft_tip.hpp dspark_tree/tip_window.hpp sched/sched_internal.h sched/packed_roots.h sched/prefill_plan.h sched/cold_prefix.h spec_boost/spec_horizon.hpp dspark_tree/dspark_passes.h
 $(CU_SRCS:.cu=.o): src/s18_shared.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
 src/engine_api.o: src/batch_step_control.h sched/restore_ancestors.h sched/tip_retry.h

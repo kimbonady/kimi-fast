@@ -131,6 +131,7 @@ struct Tp5RootDecoder::State {
     uint32_t kda_count = 0u;
     cudaStream_t stream = nullptr;
     Phase phase = Phase::idle;
+    bool sample = true;
     RootBuffers* scratch = nullptr;
     uint32_t* h_input = nullptr;
     float* kda = nullptr;
@@ -293,7 +294,8 @@ struct Tp5RootDecoder::State {
 
     void next_layer() {
         ++layer_idx;
-        phase = layer_idx == model.layers.size() ? Phase::head : Phase::attention;
+        if (layer_idx == model.layers.size()) phase = sample ? Phase::head : Phase::result;
+        else phase = Phase::attention;
     }
 
     KimiFastStatus ffn_input(const LoadedLayer& l) {
@@ -426,12 +428,13 @@ KimiFastStatus Tp5RootDecoder::reset() {
 
 uint32_t Tp5RootDecoder::length() const { return state_ ? state_->committed : 0u; }
 
-KimiFastStatus Tp5RootDecoder::begin(uint32_t token, cudaStream_t stream) {
+KimiFastStatus Tp5RootDecoder::begin(uint32_t token, cudaStream_t stream, bool sample) {
     if (!state_ || state_->phase != State::Phase::idle || token >= KIMI_VOCAB) return KIMI_FAST_ERR_INVALID_ARG;
     auto& s = *state_;
     if (s.transport_fault()) return KIMI_FAST_ERR_RDMA;
     if (s.committed >= s.capacity) return KIMI_FAST_ERR_OOM;
     s.stream = stream;
+    s.sample = sample;
     s.layer_idx = s.bank = s.kda_idx = s.mla_idx = 0u;
     *s.h_input = token;
     auto& b = *s.scratch;
@@ -460,7 +463,7 @@ KimiFastStatus Tp5RootDecoder::finish(uint32_t& next_token) {
     auto status = cuda_status(cudaStreamSynchronize(s.stream));
     if (s.transport_fault()) status = KIMI_FAST_ERR_RDMA;
     uint32_t token = UINT32_MAX;
-    if (status == KIMI_FAST_OK) {
+    if (status == KIMI_FAST_OK && s.sample) {
         status = cuda_status(cudaMemcpy(&token, &s.scratch->result, sizeof(token), cudaMemcpyDeviceToHost));
         if (status == KIMI_FAST_OK && token >= KIMI_VOCAB) status = KIMI_FAST_ERR_FORMAT;
     }
@@ -475,7 +478,16 @@ KimiFastStatus Tp5RootDecoder::finish(uint32_t& next_token) {
 }
 
 KimiFastStatus Tp5RootDecoder::decode(uint32_t token, uint32_t& next_token, cudaStream_t stream) {
-    auto status = begin(token, stream);
+    return run(token, next_token, stream, true);
+}
+
+KimiFastStatus Tp5RootDecoder::ingest(uint32_t token, cudaStream_t stream) {
+    uint32_t unused;
+    return run(token, unused, stream, false);
+}
+
+KimiFastStatus Tp5RootDecoder::run(uint32_t token, uint32_t& next_token, cudaStream_t stream, bool sample) {
+    auto status = begin(token, stream, sample);
     bool pending = status == KIMI_FAST_OK;
     while (pending) status = advance(pending);
     return status == KIMI_FAST_OK ? finish(next_token) : status;

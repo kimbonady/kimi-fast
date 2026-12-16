@@ -329,12 +329,15 @@ const SINGLE_STREAM_MAX_CONTEXT: u32 = 262_144;
 /// Single-stream context of an engine that shards the batched KV cache across ranks. Whether it
 /// does is not reported to the front, so every multi-rank engine is held to this limit.
 const SINGLE_STREAM_MULTI_RANK_CONTEXT: u32 = 4_096;
+const CAP_SINGLE_NATIVE_CONTEXT: u64 = 1 << 63;
 
 impl EngineCaps {
     /// Capabilities of the single-stream serving path, which decodes one greedy request at a
     /// time without the batched prefix cache, within its own (smaller) KV cache.
-    fn single_stream(self, supports_logprobs: bool, world_size: u32) -> Self {
-        let context_cap = if world_size > 1 {
+    fn single_stream(self, supports_logprobs: bool, world_size: u32, native_context: bool) -> Self {
+        let context_cap = if native_context {
+            self.max_context_tokens
+        } else if world_size > 1 {
             SINGLE_STREAM_MULTI_RANK_CONTEXT
         } else {
             SINGLE_STREAM_MAX_CONTEXT
@@ -2521,6 +2524,9 @@ impl FastEngine {
                 supports_logprobs: lib.single_logprobs.is_some(),
             }
         };
+        let native_single_context = has_valid_caps
+            && raw_caps.max_context_tokens != 0
+            && (raw_caps.reserved[0] & CAP_SINGLE_NATIVE_CONTEXT) != 0;
 
         #[cfg(feature = "KIMI_VISION")]
         let vision_api = if !force_single && caps.supports_batching {
@@ -2529,13 +2535,13 @@ impl FastEngine {
             lib.single_images.is_some()
         };
         #[cfg(feature = "KIMI_VISION")]
-        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0 &&
+        let vision = vision_api.then_some(has_valid_caps && (raw_caps.reserved[0] & 1) != 0 && p.rank == 0 &&
             (raw_caps.reserved[2] <= 1 || (lib.upload_images.is_some() && lib.set_image_upload.is_some())));
         let aligned_chunk = {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
         };
-        let single_logprobs = lib.single_logprobs.is_some();
+        let single_logprobs = lib.single_logprobs.is_some() && (!native_single_context || raw_caps.supports_logprobs != 0);
 
         let native = Arc::new(NativeHandle { lib, handle });
         #[cfg(feature = "KIMI_VISION")]
@@ -2570,7 +2576,7 @@ impl FastEngine {
         } else {
             (
                 EngineMode::SingleStream(Mutex::new(guard)),
-                caps.single_stream(single_logprobs, p.world_size),
+                caps.single_stream(single_logprobs, p.world_size, native_single_context),
             )
         };
 
@@ -3821,6 +3827,33 @@ mod tests {
                 let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None, None).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
+
+            unsafe extern "C" fn native_single(
+                _: *mut KimiFastHandle,
+                caps: *mut KimiFastCaps,
+            ) -> i32 {
+                unsafe {
+                    *caps = KimiFastCaps {
+                        abi_version: KIMI_BATCH_ABI_VERSION,
+                        max_context_tokens: 524_288,
+                        max_concurrency: 1,
+                        kv_pool_tokens: 524_288,
+                        reserved: [CAP_SINGLE_NATIVE_CONTEXT, 0, 0],
+                        ..KimiFastCaps::default()
+                    };
+                }
+                0
+            }
+            let lib = KimiFastLib {
+                query_caps: Some(native_single),
+                ..mock_lib(resolve_absent)
+            };
+            let p = InitParams { world_size: 5, max_context: 524_288, ..params(0) };
+            let engine = FastEngine::open_mode(lib, &p, false, false, false, None, None).unwrap();
+            assert!(!engine.supports_batching());
+            assert!(!engine.caps.supports_logprobs);
+            assert_eq!(engine.caps.max_context_tokens, 524_288);
+            assert_eq!(engine.caps.kv_pool_tokens, 524_288);
         }
 
         fn active_seq(tx: tokio_mpsc::Sender<BatchEvent>, top_logprobs: Option<usize>) -> ActiveBatchSeq {

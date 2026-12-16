@@ -31,15 +31,17 @@ public:
     KimiFastStatus reset();
 
     KimiFastStatus decode(uint32_t token, uint32_t& next_token, cudaStream_t stream);
+    KimiFastStatus ingest(uint32_t token, cudaStream_t stream);
     uint32_t length() const;
 
     // The same submission path split at collective boundaries, for schedulers
     // hosting several ranks on one GPU. Advance every rank before waiting.
-    KimiFastStatus begin(uint32_t token, cudaStream_t stream);
+    KimiFastStatus begin(uint32_t token, cudaStream_t stream, bool sample = true);
     KimiFastStatus advance(bool& pending);
     KimiFastStatus finish(uint32_t& next_token);
 
 private:
+    KimiFastStatus run(uint32_t token, uint32_t& next_token, cudaStream_t stream, bool sample);
     struct State;
     std::unique_ptr<State> state_;
 };

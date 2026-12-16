@@ -82,9 +82,9 @@ public:
         for (uint32_t r = 0u; r < ranks; ++r) lanes[r].open(kimi_comm_v5_sim_dev_mem(transport.get(), r), capacity);
     }
 
-    void submit(uint32_t token) {
+    void submit(uint32_t token, bool sample = true) {
         for (uint32_t r = 0u; r < ranks; ++r) {
-            check_status(lanes[r].decoder->begin(token, lanes[r].stream), "enqueue embedding", r);
+            check_status(lanes[r].decoder->begin(token, lanes[r].stream, sample), "enqueue embedding", r);
         }
         uint32_t phase = 0u;
         join(phase++);
@@ -298,12 +298,19 @@ int main(int argc, char** argv) {
         mesh.reset();
         mesh.submit(neg_input);
         mesh.verify(neg_winner, 1u);
+        mesh.reset();
+        mesh.submit(neg_input, false);
+        mesh.verify(UINT32_MAX, 1u);
+        mesh.submit(pos_input, false);
+        mesh.verify(UINT32_MAX, 2u);
+        mesh.submit(neg_input);
+        mesh.verify(neg_winner, 3u);
         mesh.open(1u);
         mesh.submit(pos_input);
         mesh.verify(pos_winner, 1u);
         mesh.verify_full(1u);
         mesh.verify_failed_transport();
-        std::printf("TP5 passed %u four-layer target steps with 512k capacity, causal values, reset and admission\n", steps);
+        std::printf("TP5 passed %u four-layer target steps, prompt ingestion, 512k capacity, reset and admission\n", steps);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "TP5 target decode failed: %s\n", e.what());
