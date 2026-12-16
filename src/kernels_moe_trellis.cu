@@ -61,24 +61,6 @@ __device__ __forceinline__ void store_64tile_blk(const uint4& v, uint32_t tid, u
     }
 }
 
-// Execute 8 x m16n8k16 FP16 MMAs across one 64-tile (128x128) block for 1..8 rows
-template <uint32_t K2>
-__device__ __forceinline__ void blk_mma_pmul1x(
-    const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
-    const WordMap& wm, float acc[4])
-{
-    constexpr uint32_t TW = 4u * K2;  // 12 words for K2=3, 16 words for K2=4
-    const uint32_t* xb = btab + (lane << 1u);
-#pragma unroll
-    for (uint32_t u = 0u; u < 8u; u++) {
-        uint32_t fa[4];
-        decode_tile_pmul1x_f16<K2>(wtiles + (u * 8u + j) * TW, wm, fa);
-        uint2 b2 = *reinterpret_cast<const uint2*>(xb + u * 64u);
-        uint32_t fb[2] = {b2.x, b2.y};
-        mma_m16n8k16_f16(acc, fa, fb);
-    }
-}
-
 // blk_mma_pmul1x for up to NG 8-row groups: each weight tile is decoded once and applied
 // to every live group. Group q sees the same MMA chain as a blk_mma_pmul1x call on its own.
 template <uint32_t K2, uint32_t NG>

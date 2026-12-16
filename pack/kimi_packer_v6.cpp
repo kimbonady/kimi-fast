@@ -4,6 +4,7 @@
 #include "kimi_routed_expert_shard.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>

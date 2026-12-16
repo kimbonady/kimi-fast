@@ -440,6 +440,7 @@ CU_SRCS := \
 	src/z2b_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
+	src/tp5_moe_decode.cu \
 	src/moe_decode_wht.cu \
 	src/kimi_glp_runtime.cu \
 	src/kernels_extra_dspark.cu \
@@ -548,6 +549,7 @@ src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
 src/engine_batch.o src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h src/l18_finch.h
 src/engine_api.o: src/l18_finch.h src/c18_credit.h dspark_tree/ast_resident_head.h
 src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
+src/tp5_moe_decode.o: src/tp5_moe_decode.h pack/kimi_routed_expert_shard.h pack/kimi_shard_geometry.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
 src/kernels_z2b_mxfp8.o: src/b18_finch.cuh
@@ -687,6 +689,9 @@ SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o 
 src/engine_api.o src/engine_batch.o src/engine_decode.o build/test_decode_moe_wht: src/short_routed.cuh
 build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) $(LDFLAGS) -o $@
+
+build/test_tp5_moe_contract: bench/test_tp5_moe_contract.cu src/tp5_moe_decode.o | build
+	$(NVCC) $(NVCCFLAGS) $^ -o $@
 
 build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -Isrc bench/test_fc1_btab_ab.cu src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@

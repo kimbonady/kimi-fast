@@ -2,7 +2,6 @@
 
 #include "kimi_shard_geometry.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -15,8 +14,8 @@ using ExpertRecord = std::vector<uint8_t>;
 // followed by the expanded scales. Replicated scales cover 28 output tiles.
 struct FullExpertLayout {
     size_t code_bytes;
-    std::array<size_t, 3> replica_scale_offsets;
-    std::array<size_t, 3> local_scale_offsets;
+    size_t replica_scale_offsets[3];
+    size_t local_scale_offsets[3];
     size_t record_bytes;
 };
 
