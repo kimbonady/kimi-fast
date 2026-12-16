@@ -43,7 +43,7 @@ FORCE:
 build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h vision_frame.h vision_socket.h vision_upload.h ../include/kimi_fast_batch.h prefill_reservation.h ../include/kimi_vision_switch.h $(FLAGS_STAMP) | build
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
 
-build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
+build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh ../pack/kimi_shard_geometry.h $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/comm_prefill_v5.o: comm_prefill_v5.cu prefill_comm_opt.h router_rows.h comm_prefill_v5.cuh ../prefill/dsa_dispatch.h ../sched/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build

@@ -1,8 +1,18 @@
 #pragma once
 
 #include "kimi_loader.h"
+#include "../comm/kimi_comm_v5.h"
 
 namespace kimi {
+
+constexpr uint32_t TP5_EMBED_SLOT_ROWS = COMM_V5_DECODE_SLOT_BYTES / (KIMI_HIDDEN * sizeof(__nv_bfloat16));
+
+// Each rank supplies its contiguous 32,768-row vocabulary shard. Use scratch for
+// min(rows, TP5_EMBED_SLOT_ROWS) rows of activations and their device owner IDs.
+cudaError_t launch_tp5_embed_gather(
+    const CommV5DevMem& comm, const __nv_bfloat16* local_table, __nv_bfloat16* out,
+    const KimiStepState* state, const uint32_t* tokens, uint32_t rows,
+    __nv_bfloat16* local_rows, uint32_t* row_owners, cudaStream_t stream);
 
 // Scratch owned by the caller for one target token. The widths are the local
 // packed head count times KIMI_HEAD_DIM and the local packed dense FFN width.

@@ -692,6 +692,9 @@ build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS
 build/test_tp5_up_residual: bench/test_tp5_up_residual.cu src/kimi_comm_v5_ext.o $(COMM_LIB) | build
 	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
 
+build/test_tp5_embeddings: bench/test_tp5_embeddings.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
 # The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm objects.
 SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)
 src/engine_api.o src/engine_batch.o src/engine_decode.o build/test_decode_moe_wht: src/short_routed.cuh

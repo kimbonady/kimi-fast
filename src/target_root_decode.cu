@@ -5,6 +5,56 @@
 
 namespace kimi {
 
+namespace {
+
+__global__ void tp5_embed_rows(const __nv_bfloat16* table, __nv_bfloat16* local, uint32_t* owners,
+                              const KimiStepState* state, const uint32_t* tokens, uint32_t rank) {
+    constexpr uint32_t vocab_rows = shards::vocab_rows(5u, 0u).count;
+    constexpr uint32_t vectors_per_row = KIMI_HIDDEN / 8u;
+    const uint32_t row = blockIdx.x;
+    uint32_t token = 0u;
+    uint32_t owner = 5u;
+    if (!state || row < state->active_rows) {
+        token = state ? state->tokens[row] : tokens[row];
+        if (token >= KIMI_VOCAB) token = 0u;
+        owner = token / vocab_rows;
+    }
+    if (threadIdx.x == 0u) owners[row] = owner;
+
+    auto* out = reinterpret_cast<uint4*>(local) + size_t(row) * vectors_per_row;
+    const auto* src = reinterpret_cast<const uint4*>(table) + size_t(token % vocab_rows) * vectors_per_row;
+    for (uint32_t col = threadIdx.x; col < vectors_per_row; col += blockDim.x) {
+        out[col] = owner == rank ? src[col] : uint4{};
+    }
+}
+
+}  // namespace
+
+cudaError_t launch_tp5_embed_gather(
+    const CommV5DevMem& comm, const __nv_bfloat16* local_table, __nv_bfloat16* out,
+    const KimiStepState* state, const uint32_t* tokens, uint32_t rows,
+    __nv_bfloat16* local_rows, uint32_t* row_owners, cudaStream_t stream)
+{
+    if (comm.ranks != 5u || comm.rank >= 5u || !comm.ctl || !local_table || !out ||
+        !local_rows || !row_owners || rows == 0u || (state ? rows > KIMI_MAX_DECODE_M : !tokens) ||
+        ((reinterpret_cast<uintptr_t>(local_table) | reinterpret_cast<uintptr_t>(out) |
+          reinterpret_cast<uintptr_t>(local_rows)) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
+    for (uint32_t first = 0u; first < rows;) {
+        const uint32_t remaining = rows - first;
+        const uint32_t batch = remaining < TP5_EMBED_SLOT_ROWS ? remaining : TP5_EMBED_SLOT_ROWS;
+        tp5_embed_rows<<<batch, 256, 0, stream>>>(local_table, local_rows, row_owners, state,
+                                                 tokens ? tokens + first : nullptr, comm.rank);
+        if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
+        kimi_comm_v5_gather_owned_bf16(&comm, local_rows, out + size_t(first) * KIMI_HIDDEN, batch,
+                                      KIMI_HIDDEN, row_owners, COMM_V5_SLOT_AUX, stream);
+        if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
+        first += batch;
+    }
+    return cudaSuccess;
+}
+
 cudaError_t launch_target_kda_root_partial(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,
     const uint8_t* norm_fp8, const uint8_t* norm_scale,

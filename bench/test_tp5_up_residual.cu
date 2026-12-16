@@ -31,8 +31,8 @@ struct TestCase {
     uint32_t output_offset = 0u;
 };
 
-static float shared_value(uint32_t row, uint32_t col) {
-    return float(int((row + 3u * col) % 121u) - 60) * 0.00029f;
+static float shared_part(uint32_t rank, uint32_t row, uint32_t col) {
+    return float(int((11u * rank + row + 3u * col) % 121u) - 60) * 0.00029f;
 }
 
 static __nv_bfloat16 up_value(uint32_t rank, uint32_t row, uint32_t col) {
@@ -51,7 +51,7 @@ static void test(uint32_t ranks) {
     }
 
     for (const TestCase tc : {TestCase{1, 1, 1, false}, {16, 11, 0, true}, {32, 32, 3, false},
-                              {64, 64, 4, false}, {250, 250, 1, false}, {251, 251, 0, false},
+                              {4, 4, 4, false}, {64, 64, 4, false}, {250, 250, 1, false}, {251, 251, 0, false},
                               {256, 256, 4, true}, {256, 249, 4, true}, {256, 256, 3, false},
                               {5, 5, 1, false, 2}}) {
         const auto initial = __float2bfloat16_rn(-0.175f);
@@ -62,7 +62,9 @@ static void test(uint32_t ranks) {
         std::vector<float> full_shared(size_t(tc.rows) * (routed + hidden), 123.0f);
         for (uint32_t row = 0; row < tc.rows; ++row) {
             for (uint32_t c = 0; c < hidden; ++c) {
-                full_shared[size_t(row) * (routed + hidden) + routed + c] = shared_value(row, c);
+                float sum = 0.0f;
+                for (uint32_t r = 0; r < ranks; ++r) sum += shared_part(r, row, c);
+                full_shared[size_t(row) * (routed + hidden) + routed + c] = sum;
             }
         }
 
@@ -74,21 +76,18 @@ static void test(uint32_t ranks) {
             CUDA_OK(cudaMemcpy(state, &host_state, sizeof(host_state), cudaMemcpyHostToDevice));
         }
         __nv_bfloat16 *local[6]{}, *out[6]{};
-        float* shared[6]{};
+        float *shared[6]{}, *shared_local[6]{};
         uint32_t col_first = 0;
         for (uint32_t r = 0; r < ranks; ++r) {
             const auto width = widths[r];
             std::vector<__nv_bfloat16> shard(size_t(tc.rows) * width);
-            std::vector<float> dense;
-            if (owner_dense) dense.resize(shard.size());
             for (uint32_t row = 0; row < tc.rows; ++row) {
                 for (uint32_t c = 0; c < width; ++c) {
                     const size_t ix = size_t(row) * width + c;
                     const uint32_t gc = col_first + c;
                     const auto up = up_value(r, row, c);
-                    const float residual = shared_value(row, gc);
+                    const float residual = full_shared[size_t(row) * (routed + hidden) + routed + gc];
                     shard[ix] = up;
-                    if (owner_dense) dense[ix] = residual;
                     if (row < tc.active) {
                         expected[size_t(row) * hidden + gc] = pure_gather ? up : __float2bfloat16_rn(
                             __bfloat162float(initial) + __bfloat162float(up) + residual);
@@ -98,10 +97,21 @@ static void test(uint32_t ranks) {
             col_first += width;
             CUDA_OK(cudaMalloc(&local[r], shard.size() * sizeof(shard[0])));
             CUDA_OK(cudaMemcpy(local[r], shard.data(), shard.size() * sizeof(shard[0]), cudaMemcpyHostToDevice));
-            const auto& shared_rows = owner_dense ? dense : full_shared;
-            if (!pure_gather) {
-                CUDA_OK(cudaMalloc(&shared[r], shared_rows.size() * sizeof(float)));
-                CUDA_OK(cudaMemcpy(shared[r], shared_rows.data(), shared_rows.size() * sizeof(float), cudaMemcpyHostToDevice));
+            if (owner_dense) {
+                std::vector<float> partial(size_t(tc.rows) * hidden);
+                for (uint32_t row = 0; row < tc.rows; ++row) {
+                    for (uint32_t c = 0; c < hidden; ++c) {
+                        partial[size_t(row) * hidden + c] = shared_part(r, row, c);
+                    }
+                }
+                CUDA_OK(cudaMalloc(&shared_local[r], partial.size() * sizeof(float)));
+                CUDA_OK(cudaMemcpy(shared_local[r], partial.data(), partial.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMalloc(&shared[r], shard.size() * sizeof(float)));
+            } else if (!pure_gather) {
+                CUDA_OK(cudaMalloc(&shared[r], full_shared.size() * sizeof(float)));
+                CUDA_OK(cudaMemcpy(shared[r], full_shared.data(), full_shared.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice));
             }
             CUDA_OK(cudaMalloc(&out[r], (prefix.size() + tc.output_offset) * sizeof(prefix[0])));
             CUDA_OK(cudaMemcpy(out[r] + tc.output_offset, prefix.data(), prefix.size() * sizeof(prefix[0]),
@@ -110,7 +120,17 @@ static void test(uint32_t ranks) {
         check(col_first == hidden, "reference split does not cover the hidden width");
         CUDA_OK(cudaDeviceSynchronize());
         for (uint32_t r = 0; r < ranks; ++r) {
-            kimi::launch_comm_v5_up_allgather_add_residual_f32(kimi_comm_v5_sim_dev_mem(mesh, r),
+            const auto mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+            if (owner_dense) {
+                for (uint32_t first = 0; first < tc.rows; first += COMM_V5_AUX_SHARED_SLOT_ROWS) {
+                    const uint32_t remaining = tc.rows - first;
+                    const uint32_t rows = remaining < COMM_V5_AUX_SHARED_SLOT_ROWS
+                        ? remaining : COMM_V5_AUX_SHARED_SLOT_ROWS;
+                    kimi_comm_v5_shared_col_reduce_f32(&mem, shared_local[r] + size_t(first) * hidden,
+                        shared[r] + size_t(first) * widths[r], rows, COMM_V5_SLOT_AUX, streams[r]);
+                }
+            }
+            kimi::launch_comm_v5_up_allgather_add_residual_f32(mem,
                 local[r], widths[r], shared[r], out[r] + tc.output_offset, state,
                 tc.rows, COMM_V5_SLOT_UP_AG, streams[r], tc.mode);
         }
@@ -129,6 +149,7 @@ static void test(uint32_t ranks) {
                 }
             }
             CUDA_OK(cudaFree(local[r]));
+            CUDA_OK(cudaFree(shared_local[r]));
             CUDA_OK(cudaFree(shared[r]));
             CUDA_OK(cudaFree(out[r]));
         }
