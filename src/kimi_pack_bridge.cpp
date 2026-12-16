@@ -277,6 +277,10 @@ uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle) {
     return handle && handle->box ? handle->box->pack.header.manifest_xxh64 : 0;
 }
 
+uint64_t pack_v6_tp5_common_hash(const PackV6OwnedHandle* handle) {
+    return handle && handle->box ? handle->box->pack.tp5_common_xxh64 : 0u;
+}
+
 void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
     if (!handle) return;
     delete handle->box;

@@ -457,6 +457,7 @@ struct LoadedPackV6 {
     std::vector<PackV6LayerMeta>   layers;
     std::vector<PackV6TensorDesc>  tensors;
     std::vector<VmmBuf>            section_bufs;
+    uint64_t                       tp5_common_xxh64 = 0u;  // Pack contract and replicated tensor descriptors
 
     const PackV6TensorDesc* find_tensor(const char* name) const;
     const void* tensor_ptr(const PackV6TensorDesc& t) const;

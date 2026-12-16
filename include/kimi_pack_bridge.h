@@ -11,6 +11,7 @@ namespace kimi {
 
 struct PackV6OwnedHandle;
 uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle);  // 0 for an unpacked rank
+uint64_t pack_v6_tp5_common_hash(const PackV6OwnedHandle* handle);  // TP5 profile + replicated weights
 
 // Attempts to locate and load a pre-packed rank{rank}.kimi shard via pack_v6 O_DIRECT-to-VMM.
 // The path is $KIMI_FAST_PACK_DIR/rank{rank}.kimi when KIMI_FAST_PACK_DIR is set and non-empty ("off", "none"

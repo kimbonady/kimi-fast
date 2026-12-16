@@ -33,13 +33,18 @@ namespace kimi_v6 {
 
 namespace {
 
-bool validate_tp5_manifest(const LoadedPackV6& pack, std::string& why) {
+bool validate_tp5_manifest(LoadedPackV6& pack, std::string& why) {
     namespace shards = kimi::shards;
     const auto& hdr = pack.header;
     const bool compact = (hdr.flags & PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
     const bool rotated = (hdr.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u;
     const bool with_moe = hdr.num_layers > 1u;
     const bool with_draft = (hdr.flags & PACK_V6_FLAG_HAS_DSPARK) != 0u;
+    const uint32_t common_header[] = {hdr.version, hdr.precision_contract, hdr.world_size, hdr.start_layer,
+                                      hdr.num_layers, hdr.total_model_layers, hdr.flags};
+    Xxh64Stream common;
+    common.reset(0u);
+    common.update(common_header, sizeof(common_header));
 
     const uint32_t units = shards::tp5_routed_units(hdr.rank).count;
     const auto fixed = shards::full_expert_layout(units);
@@ -110,29 +115,34 @@ bool validate_tp5_manifest(const LoadedPackV6& pack, std::string& why) {
     uint64_t offset = 0u;
     uint64_t bytes = pack.sections[sec].logical_bytes;
     auto expect = [&](const std::string& name, PackV6Dtype dtype, PackV6Layout layout, shards::Range owned,
-                      std::array<uint32_t, 4> shape, uint64_t len) {
-        auto it = tensors.find(prefix + name);
+                      std::array<uint32_t, 4> shape, uint64_t len, bool replicated = false) {
+        const auto qualified = prefix + name;
+        auto it = tensors.find(qualified);
         if (it != tensors.end()) {
             const auto& t = *it->second;
             if (t.section_idx == sec && t.layer_idx == layer && t.dtype == dtype && t.layout == layout &&
                 t.rank_row0 == owned.first && t.rank_rows == owned.count && t.byte_len == len &&
                 std::equal(shape.begin(), shape.end(), std::begin(t.dims)) && t.offset_in_section >= offset &&
                 t.offset_in_section - offset <= bytes && len <= bytes - (t.offset_in_section - offset)) {
+                if (replicated) {
+                    common.update(qualified.c_str(), qualified.size() + 1u);
+                    common.update(&t.xxh64, sizeof(t.xxh64));
+                }
                 tensors.erase(it);
                 return true;
             }
         }
-        why = "missing or invalid TP5 tensor " + prefix + name;
+        why = "missing or invalid TP5 tensor " + qualified;
         return false;
     };
-    auto linear = [&](const char* name, uint32_t n, uint32_t k, shards::Range owned) {
+    auto linear = [&](const char* name, uint32_t n, uint32_t k, shards::Range owned, bool replicated = false) {
         return expect(std::string(name) + ".w", DTYPE_MXFP8_L1_W, LAYOUT_L1_TILE_8X64, owned,
-                      {n, k}, uint64_t(n) * k) &&
+                      {n, k}, uint64_t(n) * k, replicated) &&
                expect(std::string(name) + ".s", DTYPE_MXFP8_SCALE, LAYOUT_ROW_MAJOR, owned,
-                      {n, k / 32u}, uint64_t(n) * (k / 32u));
+                      {n, k / 32u}, uint64_t(n) * (k / 32u), replicated);
     };
     auto bf16 = [&](const char* name, uint32_t n, uint32_t k = 0u) {
-        return expect(name, DTYPE_BF16, LAYOUT_ROW_MAJOR, {0u, n}, {n, k}, uint64_t(n) * std::max(k, 1u) * 2u);
+        return expect(name, DTYPE_BF16, LAYOUT_ROW_MAJOR, {0u, n}, {n, k}, uint64_t(n) * std::max(k, 1u) * 2u, true);
     };
     const auto vocab = shards::vocab_rows(5u, hdr.rank);
     if (!expect("embed_tokens", DTYPE_BF16, LAYOUT_ROW_MAJOR, vocab, {vocab.count, KIMI_HIDDEN},
@@ -172,18 +182,18 @@ bool validate_tp5_manifest(const LoadedPackV6& pack, std::string& why) {
         }
         if (!linear("o_proj", KIMI_HIDDEN, width, {0u, KIMI_HIDDEN})) return false;
         if (mla) {
-            if (!linear("q_a", 1536u, KIMI_HIDDEN, {0u, 1536u}) || !bf16("q_ln", 1536u) ||
+            if (!linear("q_a", 1536u, KIMI_HIDDEN, {0u, 1536u}, true) || !bf16("q_ln", 1536u) ||
                 !linear("q_b", packed * 192u, 1536u, {heads.first * 192u, heads.count * 192u}) ||
-                !linear("kv_a", 576u, KIMI_HIDDEN, {0u, 576u}) || !bf16("kv_ln", KIMI_KV_LATENT) ||
+                !linear("kv_a", 576u, KIMI_HIDDEN, {0u, 576u}, true) || !bf16("kv_ln", KIMI_KV_LATENT) ||
                 !linear("kv_b", packed * 256u, KIMI_KV_LATENT, {heads.first * 256u, heads.count * 256u}) ||
                 !expect("w_uk", DTYPE_BF16, LAYOUT_ROW_MAJOR, heads, {packed, 128u, 512u}, packed * 128ull * 512u * 2u) ||
                 !expect("w_uv", DTYPE_BF16, LAYOUT_WUV_COALESCED, heads, {packed, 256u, 128u, 2u}, packed * 256ull * 128u * 4u) ||
-                !linear("g_proj", width, KIMI_HIDDEN, attn) || !linear("idx_wq", 4096u, 1536u, {0u, 4096u}) ||
-                !linear("idx_wk", 128u, KIMI_HIDDEN, {0u, 128u}) || !linear("idx_w", 32u, KIMI_HIDDEN, {0u, 32u}) ||
+                !linear("g_proj", width, KIMI_HIDDEN, attn) || !linear("idx_wq", 4096u, 1536u, {0u, 4096u}, true) ||
+                !linear("idx_wk", 128u, KIMI_HIDDEN, {0u, 128u}, true) || !linear("idx_w", 32u, KIMI_HIDDEN, {0u, 32u}, true) ||
                 !bf16("idx_kn_w", 128u) || !bf16("idx_kn_b", 128u)) return false;
         } else {
             if (!linear("qkvg", 4u * width, KIMI_HIDDEN, {attn.first, 4u * attn.count}) ||
-                !linear("f_a", 128u, KIMI_HIDDEN, {0u, 128u}) || !linear("f_b", width, 128u, attn) ||
+                !linear("f_a", 128u, KIMI_HIDDEN, {0u, 128u}, true) || !linear("f_b", width, 128u, attn) ||
                 !linear("b", packed, KIMI_HIDDEN, heads) || !bf16("o_norm", KIMI_HEAD_DIM) ||
                 !expect("dt_bias", DTYPE_F32, LAYOUT_ROW_MAJOR, attn, {width}, width * 4u) ||
                 !expect("a_log", DTYPE_F32, LAYOUT_ROW_MAJOR, heads, {packed}, packed * 4u)) return false;
@@ -242,7 +252,7 @@ bool validate_tp5_manifest(const LoadedPackV6& pack, std::string& why) {
         bytes = pack.sections[sec].logical_bytes;
         layer = PACK_V6_LAYER_DSPARK;
         prefix = "dspark.";
-        if (!linear("fc", KIMI_HIDDEN, 35840u, {0u, KIMI_HIDDEN}) || !bf16("hidden_norm", KIMI_HIDDEN) ||
+        if (!linear("fc", KIMI_HIDDEN, 35840u, {0u, KIMI_HIDDEN}, true) || !bf16("hidden_norm", KIMI_HIDDEN) ||
             !bf16("final_norm", KIMI_HIDDEN) || !bf16("markov_w1", KIMI_VOCAB, 512u) ||
             !bf16("markov_w2", KIMI_VOCAB, 512u)) return false;
         if (tensors.count("dspark.conf_w") && !bf16("conf_w", 1u, 7680u)) return false;
@@ -266,6 +276,7 @@ bool validate_tp5_manifest(const LoadedPackV6& pack, std::string& why) {
         why = "unexpected tensor or trailing dense bytes in TP5 manifest";
         return false;
     }
+    pack.tp5_common_xxh64 = common.digest();
     return true;
 }
 
@@ -464,6 +475,7 @@ const void* LoadedPackV6::tensor_ptr(const char* name) const {
 }
 
 void LoadedPackV6::clear() {
+    tp5_common_xxh64 = 0u;
     section_bufs.clear();
     tensors.clear();
     layers.clear();

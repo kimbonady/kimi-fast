@@ -94,6 +94,9 @@ static int run_verify(const std::string& path, uint32_t io_threads, uint32_t all
                     "logical weights=%.3f GiB\n", path.c_str(), h.rank, h.world_size, h.start_layer,
                     h.start_layer + h.num_layers - 1u, static_cast<unsigned long long>(h.manifest_xxh64),
                     double(st.logical_bytes) / double(1ull << 30));
+        if (h.flags & kimi_v6::PACK_V6_FLAG_TP5_EXPERIMENT) {
+            std::printf("  TP5 common=%016llx\n", static_cast<unsigned long long>(lp.tp5_common_xxh64));
+        }
         return 0;
     }
     double cached_delta_mb = double(st.cached_after_kb - st.cached_before_kb) / 1024.0;
