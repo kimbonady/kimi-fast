@@ -589,6 +589,18 @@ struct RoutedMesh {
         return input;
     }
 
+    void upload_selection(const Picks& ids, const Gates& gates) {
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            const auto& lane = *buffers[r];
+            const auto st = stream(r);
+            check(cudaMemcpyAsync(lane.ids.ptr, ids.data(), sizeof(ids), cudaMemcpyHostToDevice, st),
+                  "upload diagnostic expert order");
+            check(cudaMemcpyAsync(lane.gates.ptr, gates.data(), sizeof(gates), cudaMemcpyHostToDevice, st),
+                  "upload diagnostic expert gates");
+        }
+        join("upload diagnostic selection");
+    }
+
     RoutedOutput run(Scratch& scratch, const Hidden& residual, const Picks& ids, ExpertFixture& fixture) {
         for (uint32_t r = 0; r < mesh.world; ++r) {
             auto& lane = *buffers[r];
@@ -807,7 +819,21 @@ int main(int argc, char** argv) {
                         step, route6.ids == route5.ids ? "match" : "differ");
                     report_moe_deltas(ref_final, isolated_final);
                     numerical_pass &= compare("isolated routed FFN", step, ref_final.final, isolated_final.final);
-                    numerical_pass &= compare("complete routed layer", step, ref_final.final, actual_final.final);
+                    const bool full_pass = compare("complete routed layer", step, ref_final.final, actual_final.final);
+                    numerical_pass &= full_pass;
+                    if (!full_pass && std::is_permutation(route5.ids.begin(), route5.ids.end(), route6.ids.begin())) {
+                        Gates reordered{};
+                        for (size_t i = 0u; i < route6.ids.size(); ++i) {
+                            const auto it = std::find(route5.ids.begin(), route5.ids.end(), route6.ids[i]);
+                            reordered[i] = route5.gates[it - route5.ids.begin()];
+                        }
+                        moe5->upload_selection(route6.ids, reordered);
+                        const auto order_only = moe5->run(scratch, actual_attention, route6.ids, *fixture);
+                        compare("diagnostic TP6 expert order", step, ref_final.final, order_only.final);
+                        moe5->upload_selection(route6.ids, route6.gates);
+                        const auto reference_gates = moe5->run(scratch, actual_attention, route6.ids, *fixture);
+                        compare("diagnostic TP6 expert order and gates", step, ref_final.final, reference_gates.final);
+                    }
                 }
             }
             ++step;
