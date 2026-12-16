@@ -33,6 +33,35 @@ struct RootDenseScratch {
     uint8_t* hidden_scale;
 };
 
+// One target token, with rank-local projections laid out at the packed head width.
+struct RootMlaScratch {
+    __nv_bfloat16* qa;          // 1536
+    uint8_t* qa_fp8;            // 1536
+    uint8_t* qa_scale;          // 1536 / 32
+    __nv_bfloat16* qb;          // heads * 192
+    __nv_bfloat16* gate;        // heads * 128
+    __nv_bfloat16* kva;         // 576, before cache normalization
+    __nv_bfloat16* index_q;     // 32 * 128
+    __nv_bfloat16* index_k;     // 128, before index normalization
+    __nv_bfloat16* index_w;     // 32
+    __nv_bfloat16* q_abs;       // heads * 512
+    __nv_bfloat16* q_rope;      // heads * 64
+    __nv_bfloat16* output;      // heads * 128
+    uint8_t* output_fp8;        // heads * 128
+    uint8_t* output_scale;      // heads * 128 / 32
+};
+
+cudaError_t launch_target_mla_root_prepare(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    const RootMlaScratch& scratch, cudaStream_t stream);
+
+// Call after attention over the selected cache positions. The rank partial is
+// FP32 so the caller can delay the BF16 conversion until after its reduction.
+cudaError_t launch_target_mla_root_partial_fp32(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank, const __nv_bfloat16* latent,
+    const RootMlaScratch& scratch, float* partial, cudaStream_t stream);
+
 // Rank-local attention projection consumed by the ordinary BF16 all-reduce.
 // The KDA convolution history and recurrent state advance in place.
 cudaError_t launch_target_kda_root_partial(

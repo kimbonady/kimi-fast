@@ -4,6 +4,7 @@
 #include "../src/target_root_decode.h"
 #include "../src/tp5_moe_decode.h"
 #include "../comm/comm_decode_v5.cuh"
+#include "../ctx/kimi_ctx_v6.h"
 #include "kimi_comm_v5_ext.h"
 #include "kimi_kernels.cuh"
 
@@ -61,15 +62,16 @@ struct Rank {
         check(cudaMemcpy(weights.ptr, image.bytes.data(), image.bytes.size(), cudaMemcpyHostToDevice), "upload packed weights");
         history.clear();
         kda.clear();
-        const auto prefix = image.meta.layer_idx == 0u ? "L00." : "L01.";
+        const auto prefix = "L0" + std::to_string(image.meta.layer_idx) + ".";
         auto tensor = [&](const std::string& name, pack::PackV6Dtype dtype,
-                          pack::PackV6Layout layout, uint32_t n, uint32_t k, size_t item_size) {
+                          pack::PackV6Layout layout, uint32_t n, uint32_t k, size_t item_size,
+                          uint32_t d2 = 0u, uint32_t d3 = 0u) {
             const auto full_name = prefix + name;
             const auto it = std::find_if(image.tensors.begin(), image.tensors.end(),
                                          [&](const auto& t) { return full_name == t.name; });
             if (it == image.tensors.end() || it->dtype != dtype || it->layout != layout ||
-                it->dims[0] != n || it->dims[1] != k || it->dims[2] != 0u || it->dims[3] != 0u ||
-                it->byte_len != size_t(n) * std::max(k, 1u) * item_size) {
+                it->dims[0] != n || it->dims[1] != k || it->dims[2] != d2 || it->dims[3] != d3 ||
+                it->byte_len != size_t(n) * std::max(k, 1u) * std::max(d2, 1u) * std::max(d3, 1u) * item_size) {
                 throw std::runtime_error("unexpected descriptor for " + full_name);
             }
             return &*it;
@@ -87,11 +89,13 @@ struct Rank {
             norm_hashes.at(slot) = t->xxh64;
             return reinterpret_cast<Bf16*>(bind(t));
         };
-        if (image.meta.layer_idx > 1u || image.meta.is_mla || image.meta.has_moe ||
+        if ((image.meta.layer_idx > 1u && image.meta.layer_idx != 3u) ||
+            bool(image.meta.is_mla) != (image.meta.layer_idx == 3u) || image.meta.has_moe ||
             bool(image.meta.is_dense_ffn) != (image.meta.layer_idx == 0u)) {
-            throw std::runtime_error("expected KDA weights of layer 0 or the dense tensors of layer 1");
+            throw std::runtime_error("expected dense tensors from target layer 0, 1 or 3");
         }
         layer.is_dense_ffn = image.meta.is_dense_ffn;
+        layer.is_mla = image.meta.is_mla;
         layer.input_ln = norm("input_ln", 0u);
         layer.post_attn_ln = norm("post_attn_ln", 1u);
         layer.attn_res_norm = norm("attn_res_norm", 2u);
@@ -101,11 +105,35 @@ struct Rank {
         const uint32_t heads = kimi::shards::packed_attention_heads(world, rank);
         const uint32_t channels = width(world, rank);
         const uint32_t dense = kimi::shards::packed_dense_channels(world, rank);
+        linear("o_proj", KIMI_HIDDEN, channels, layer.w_o, layer.s_o);
+        if (layer.is_mla) {
+            linear("q_a", 1536u, KIMI_HIDDEN, layer.w_qa, layer.s_qa);
+            linear("q_b", heads * 192u, 1536u, layer.w_qb, layer.s_qb);
+            linear("kv_a", 576u, KIMI_HIDDEN, layer.w_kva, layer.s_kva);
+            linear("g_proj", channels, KIMI_HIDDEN, layer.w_g, layer.s_g);
+            linear("idx_wq", KIMI_IDX_HEADS * KIMI_IDX_DIM, 1536u, layer.w_idx_wq, layer.s_idx_wq);
+            linear("idx_wk", KIMI_IDX_DIM, KIMI_HIDDEN, layer.w_idx_wk, layer.s_idx_wk);
+            linear("idx_w", KIMI_IDX_HEADS, KIMI_HIDDEN, layer.w_idx_w, layer.s_idx_w);
+            layer.q_norm = bf16("q_ln", 1536u);
+            layer.kv_norm = bf16("kv_ln", KIMI_KV_LATENT);
+            layer.idx_knorm_w = bf16("idx_kn_w", KIMI_IDX_DIM);
+            layer.idx_knorm_b = bf16("idx_kn_b", KIMI_IDX_DIM);
+            const auto* uk = tensor("w_uk", pack::DTYPE_BF16, pack::LAYOUT_ROW_MAJOR, heads, 128u, 2u, 512u);
+            const auto* uv = tensor("w_uv", pack::DTYPE_BF16, pack::LAYOUT_WUV_COALESCED, heads, 256u, 2u, 128u, 2u);
+            const auto owned = kimi::shards::attention_heads(world, rank);
+            if (uk->rank_row0 != owned.first || uk->rank_rows != owned.count ||
+                uv->rank_row0 != owned.first || uv->rank_rows != owned.count) {
+                throw std::runtime_error("MLA head ownership differs from the pack manifest");
+            }
+            layer.kv_b_bf16 = reinterpret_cast<Bf16*>(bind(uk));
+            layer.wuv_packed = reinterpret_cast<__nv_bfloat162*>(bind(uv));
+            layer.wuk_stride_rows = uk->dims[1];
+            return;
+        }
         linear("qkvg", 4u * channels, KIMI_HIDDEN, layer.w_qkvg, layer.s_qkvg);
         linear("f_a", 128u, KIMI_HIDDEN, layer.w_fa, layer.s_fa);
         linear("f_b", channels, 128u, layer.w_fb, layer.s_fb);
         linear("b", heads, KIMI_HIDDEN, layer.w_b, layer.s_b);
-        linear("o_proj", KIMI_HIDDEN, channels, layer.w_o, layer.s_o);
         output_hashes[0] = tensor("o_proj.w", pack::DTYPE_MXFP8_L1_W, pack::LAYOUT_L1_TILE_8X64,
                                   KIMI_HIDDEN, channels, 1u)->xxh64;
         output_hashes[1] = tensor("o_proj.s", pack::DTYPE_MXFP8_SCALE, pack::LAYOUT_ROW_MAJOR,
@@ -788,21 +816,217 @@ bool compare(const char* label, uint32_t step, const Hidden& reference, const Hi
     return pass;
 }
 
+void check_ctx(KimiFastStatus status, const char* op) {
+    if (status != KIMI_FAST_OK) throw std::runtime_error(std::string(op) + ": " + std::to_string(status));
+}
+
+template <typename T> void copy_from_device(T* out, const T* in, size_t count) {
+    check(cudaMemcpy(out, in, count * sizeof(T), cudaMemcpyDeviceToHost), "read MLA result");
+}
+
+class MlaProbe {
+    static constexpr uint32_t tokens = 8192u;
+    static constexpr uint32_t keep = KIMI_IDX_KEEP;
+    static constexpr uint32_t packed = kimi::shards::packed_attention_heads(5u, 0u);
+    static constexpr uint32_t kv_width = KIMI_KV_LATENT + KIMI_ROPE_DIM;
+    static constexpr uint32_t width = packed * KIMI_HEAD_DIM;
+
+    std::array<CtxV6LayerPool, 6> pools{};
+    CtxV6DsaScratch dsa{};
+    CtxV6MlaScratch mla6{};
+    CtxV6MlaScratchTp5 mla5{};
+    DeviceBuffer<Bf16> qa{1536u}, qb{packed * 192u}, gate{width}, kva{kv_width};
+    DeviceBuffer<Bf16> index_q{KIMI_IDX_HEADS * KIMI_IDX_DIM}, index_k{KIMI_IDX_DIM}, index_w{KIMI_IDX_HEADS};
+    DeviceBuffer<Bf16> abs{packed * KIMI_KV_LATENT}, rope{packed * KIMI_ROPE_DIM}, latent{packed * KIMI_KV_LATENT};
+    DeviceBuffer<Bf16> gated{width}, gathered{keep * kv_width};
+    DeviceBuffer<uint8_t> qa_fp8{1536u}, qa_scale{1536u / 32u}, out_fp8{width}, out_scale{width / 32u};
+    DeviceBuffer<float> local_scores{6u * keep}, scores{keep}, partial{KIMI_HIDDEN};
+    DeviceBuffer<uint32_t> local_slots{6u * keep}, local_pos{6u * keep}, local_counts{6u};
+    DeviceBuffer<uint32_t> slots{keep}, pos{keep}, counts{1u}, seq{1u};
+    DeviceBuffer<CtxV6BatchGatheredSeqDesc> desc{1u};
+    const kimi::RootMlaScratch scratch{qa.ptr, qa_fp8.ptr, qa_scale.ptr, qb.ptr, gate.ptr, kva.ptr,
+        index_q.ptr, index_k.ptr, index_w.ptr, abs.ptr, rope.ptr, gated.ptr, out_fp8.ptr, out_scale.ptr};
+
+    void prepare(Mesh& mesh, Scratch& root, const Hidden& input, uint32_t rank) {
+        const auto& layer = mesh.ranks[rank]->layer;
+        root.normalize(input, layer, false);
+        check(kimi::launch_target_mla_root_prepare(layer, mesh.world, rank, root.nq.ptr, root.ns.ptr, scratch,
+                                                   root.stream), "prepare MLA and DSA projections");
+    }
+
+    void stage(CtxV6LayerPool& pool, const kimi::LoadedLayer& layer, cudaStream_t stream) {
+        check_ctx(ctx_v6_mla_stage_kv(&pool, kva.ptr, layer.kv_norm, 1u, stream), "stage MLA key");
+        check_ctx(ctx_v6_dsa_stage_keys(&pool, index_k.ptr, layer.idx_knorm_w, layer.idx_knorm_b, 1u, stream),
+                  "stage DSA key");
+    }
+
+public:
+    struct Output {
+        Hidden mixed{};
+        Hidden rounded_local{};
+        std::vector<uint32_t> selected = std::vector<uint32_t>(keep);
+        std::vector<Bf16> q_abs = std::vector<Bf16>(96u * KIMI_KV_LATENT);
+        std::vector<Bf16> q_rope = std::vector<Bf16>(96u * KIMI_ROPE_DIM);
+        std::vector<Bf16> attended = std::vector<Bf16>(96u * KIMI_KV_LATENT);
+        std::vector<Bf16> values = std::vector<Bf16>(96u * KIMI_HEAD_DIM);
+    };
+
+    ~MlaProbe() {
+        for (auto& pool : pools) ctx_v6_pool_free(&pool);
+        ctx_v6_dsa_scratch_free(&dsa);
+        ctx_v6_mla_scratch_free(&mla6);
+        ctx_v6_mla_scratch_free_tp5(&mla5);
+    }
+
+    void init(Mesh& mesh, Scratch& root, const Hidden& seed) {
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            const CtxV6PoolConfig conf{tokens + CTX_V6_MAX_TREE_M, r, mesh.world, 1u};
+            check_ctx(ctx_v6_pool_init(&conf, &pools[r]), "allocate paged MLA pool");
+        }
+        check_ctx(ctx_v6_dsa_scratch_init(pools[0].max_local_pages, 1u, &dsa), "allocate DSA scratch");
+        if (mesh.world == 5u) {
+            check_ctx(ctx_v6_mla_scratch_init_tp5(1u, &mla5), "allocate TP5 MLA scratch");
+        } else {
+            check_ctx(ctx_v6_mla_scratch_init(1u, &mla6), "allocate TP6 MLA scratch");
+        }
+
+        // Use the real projections and norms as a seed. Deterministic perturbations
+        // differentiate the 8K historical rows without requiring model prefill.
+        prepare(mesh, root, seed, 0u);
+        stage(pools[0], mesh.ranks[0]->layer, root.stream);
+        check(cudaStreamSynchronize(root.stream), "finish preparing the historical KV seed");
+        auto history = [](const Bf16* device, uint32_t cols) {
+            std::vector<Bf16> first(cols), rows(size_t(tokens) * cols);
+            copy_from_device(first.data(), device, cols);
+            uint32_t state = 0x78dde6e4u;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                state = 1664525u * state + 1013904223u;
+                const float noise = (float(state >> 24u) - 128.0f) / 1024.0f;
+                rows[i] = __float2bfloat16(__bfloat162float(first[i % cols]) * 0.6f + noise);
+            }
+            return rows;
+        };
+        const auto seed_mla = history(pools[0].d_stage_mla, kv_width);
+        const auto seed_dsa = history(pools[0].d_stage_dsa, KIMI_IDX_DIM);
+        DeviceBuffer<Bf16> d_hist_mla(seed_mla.size()), d_hist_dsa(seed_dsa.size());
+        check(cudaMemcpy(d_hist_dsa.ptr, seed_dsa.data(), seed_dsa.size() * sizeof(Bf16), cudaMemcpyHostToDevice),
+              "upload historical DSA keys");
+        check(cudaMemcpy(d_hist_mla.ptr, seed_mla.data(), seed_mla.size() * sizeof(Bf16), cudaMemcpyHostToDevice),
+              "upload historical MLA keys");
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            check_ctx(ctx_v6_dsa_ingest_committed(&pools[r], d_hist_dsa.ptr, 0u, tokens, root.stream), "ingest DSA keys");
+            check_ctx(ctx_v6_mla_ingest_committed(&pools[r], d_hist_mla.ptr, 0u, tokens, root.stream), "ingest MLA keys");
+        }
+        check(cudaMemsetAsync(seq.ptr, 0, sizeof(uint32_t), root.stream), "initialize MLA sequence map");
+        const CtxV6BatchGatheredSeqDesc candidate{gathered.ptr, nullptr, nullptr, counts.ptr,
+            nullptr, 0u, 1u, 0u, 0u, keep, CTX_V6_GATH_PER_ROW};
+        check(cudaStreamSynchronize(root.stream), "complete cache ingestion");
+        check(cudaMemcpy(desc.ptr, &candidate, sizeof(candidate), cudaMemcpyHostToDevice), "upload MLA descriptor");
+    }
+
+    Output run(Mesh& mesh, Scratch& root, const Hidden& input) {
+        const auto stream = root.stream;
+        prepare(mesh, root, input, 0u);
+        std::array<const CtxV6LayerPool*, 6> pool_by_rank{};
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            pool_by_rank[r] = &pools[r];
+            stage(pools[r], mesh.ranks[0]->layer, stream);
+            check_ctx(ctx_v6_dsa_select_topk(&pools[r], &dsa, index_q.ptr, index_w.ptr, nullptr, nullptr, nullptr,
+                1u, keep, r == 0u, 1u, local_slots.ptr + r * keep, local_pos.ptr + r * keep,
+                local_scores.ptr + r * keep, local_counts.ptr + r, nullptr, stream), "select DSA top keys");
+        }
+        check_ctx(ctx_v6_dsa_merge_ranks_topk(local_scores.ptr, local_pos.ptr, local_slots.ptr, local_counts.ptr,
+            1u, mesh.world, keep, slots.ptr, pos.ptr, scores.ptr, counts.ptr, stream), "merge DSA keys");
+        check_ctx(ctx_v6_mla_gather_selected_kv(pool_by_rank.data(), mesh.world, slots.ptr, counts.ptr,
+            keep, 1u, gathered.ptr, stream), "gather selected MLA keys");
+        check(cudaStreamSynchronize(stream), "complete MLA gather");
+        Output output;
+        uint32_t count;
+        copy_from_device(&count, counts.ptr, 1u);
+        if (count != keep) throw std::runtime_error("unexpected number of DSA keys");
+        copy_from_device(output.selected.data(), pos.ptr, keep);
+
+        std::array<float, KIMI_HIDDEN> full{}, rounded{};
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            if (r != 0u) prepare(mesh, root, input, r);
+            const auto heads = kimi::shards::attention_heads(mesh.world, r);
+            if (mesh.world == 5u) {
+                check_ctx(ctx_v6_mla_attend_gathered_batched_tp5(CTX_V6_DESC_KEYS_ALIGNED16,
+                    desc.ptr, seq.ptr, 1u, 1u, r, &mla5, abs.ptr, rope.ptr, latent.ptr, stream), "run TP5 MLA");
+            } else {
+                check_ctx(ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
+                    desc.ptr, seq.ptr, 1u, 1u, keep, &mla6, abs.ptr, rope.ptr, latent.ptr, stream), "run TP6 MLA");
+            }
+            check(kimi::launch_target_mla_root_partial_fp32(mesh.ranks[r]->layer, mesh.world, r,
+                latent.ptr, scratch, partial.ptr, stream), "unabsorb, gate and project MLA output");
+            check(cudaStreamSynchronize(stream), "complete MLA output projection");
+            copy_from_device(output.q_abs.data() + heads.first * KIMI_KV_LATENT, abs.ptr, heads.count * KIMI_KV_LATENT);
+            copy_from_device(output.q_rope.data() + heads.first * KIMI_ROPE_DIM, rope.ptr, heads.count * KIMI_ROPE_DIM);
+            copy_from_device(output.attended.data() + heads.first * KIMI_KV_LATENT, latent.ptr, heads.count * KIMI_KV_LATENT);
+            copy_from_device(output.values.data() + heads.first * KIMI_HEAD_DIM, gated.ptr, heads.count * KIMI_HEAD_DIM);
+            std::array<float, KIMI_HIDDEN> local;
+            copy_from_device(local.data(), partial.ptr, local.size());
+            for (uint32_t i = 0u; i < KIMI_HIDDEN; ++i) {
+                full[i] += local[i];
+                rounded[i] += __bfloat162float(__float2bfloat16(local[i]));
+            }
+        }
+        std::transform(full.begin(), full.end(), output.mixed.begin(), [](float v) { return __float2bfloat16(v); });
+        std::transform(rounded.begin(), rounded.end(), output.rounded_local.begin(),
+                       [](float v) { return __float2bfloat16(v); });
+        const uint32_t path = 0u;
+        for (uint32_t r = 0u; r < mesh.world; ++r) {
+            check_ctx(ctx_v6_commit_tree_path(&pools[r], &path, 1u, 0u, stream), "commit the staged MLA/DSA key");
+        }
+        check(cudaStreamSynchronize(stream), "complete MLA key commit");
+        return output;
+    }
+};
+
+bool run_mla_layer(Mesh& tp6, Mesh& tp5, Scratch& scratch, std::istream& embeddings) {
+    MlaProbe reference, candidate;
+    Hidden input;
+    if (!embeddings.read(reinterpret_cast<char*>(input.data()), sizeof(input)))
+        throw std::runtime_error("empty MLA embedding file");
+    reference.init(tp6, scratch, input);
+    candidate.init(tp5, scratch, input);
+    bool pass = true;
+    uint32_t step = 0u;
+    do {
+        const auto a = reference.run(tp6, scratch, input);
+        const auto b = candidate.run(tp5, scratch, input);
+        if (a.selected != b.selected) throw std::runtime_error("five-way and six-way DSA selections differ");
+        const auto same = [](const auto& x, const auto& y) {
+            return std::memcmp(x.data(), y.data(), x.size() * sizeof(Bf16)) == 0;
+        };
+        if (!same(a.q_abs, b.q_abs) || !same(a.q_rope, b.q_rope) || !same(a.attended, b.attended) ||
+            !same(a.values, b.values)) throw std::runtime_error("active MLA heads differ across rank geometries");
+        std::printf("step %u: exact DSA top-%u, RoPE, absorbed queries, attended values and gated outputs on 96 heads\n",
+                    step, KIMI_IDX_KEEP);
+        pass &= compare("MLA FP32 reduction vs TP6 FP32", step, a.mixed, b.mixed);
+        pass &= compare("MLA FP32 reduction vs TP6 BF16 rank partials", step, a.rounded_local, b.mixed);
+        ++step;
+    } while (embeddings.read(reinterpret_cast<char*>(input.data()), sizeof(input)));
+    if (embeddings.gcount() != 0) throw std::runtime_error("truncated MLA embedding row");
+    return pass;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool fp32_attention = argc > 4 && std::strcmp(argv[argc - 1], "--fp32-attention") == 0;
     const int mode_argc = argc - int(fp32_attention);
+    const bool mla = mode_argc == 5 && !fp32_attention && std::strcmp(argv[4], "--mla-layer") == 0;
     const bool plan = mode_argc == 6 && std::strcmp(argv[4], "--route-plan") == 0;
     const bool routed = mode_argc == 6 && std::strcmp(argv[4], "--routed-layer") == 0;
     const bool use_transport = routed || plan || (mode_argc == 5 && std::strcmp(argv[4], "--sim-mesh") == 0);
-    if ((mode_argc != 4 || fp32_attention) && !use_transport) {
+    if ((mode_argc != 4 || fp32_attention) && !use_transport && !mla) {
         std::fprintf(stderr, "usage: %s TP6_PACK_DIR TP5_PACK_DIR EMBEDDING_ROWS_BF16 "
-                             "[--sim-mesh | --route-plan FILE | --routed-layer FIXTURE_DIR] [--fp32-attention]\n", argv[0]);
+                             "[--sim-mesh | --mla-layer | --route-plan FILE | --routed-layer FIXTURE_DIR] [--fp32-attention]\n", argv[0]);
         return 2;
     }
     try {
-        const uint32_t layer_idx = plan || routed ? 1u : 0u;
+        const uint32_t layer_idx = mla ? 3u : (plan || routed ? 1u : 0u);
         Mesh tp6(argv[1], 6u, use_transport, layer_idx), tp5(argv[2], 5u, use_transport, layer_idx);
         if (tp6.ranks[0]->norm_hashes != tp5.ranks[0]->norm_hashes)
             throw std::runtime_error("TP5 and TP6 replicated layer norms disagree");
@@ -822,6 +1046,11 @@ int main(int argc, char** argv) {
         }
         std::ifstream embeddings(argv[3], std::ios::binary);
         if (!embeddings) throw std::runtime_error("unable to open token embeddings");
+        if (mla) {
+            const bool pass = run_mla_layer(tp6, tp5, scratch, embeddings);
+            check(cudaStreamDestroy(stream), "release compute stream");
+            return pass ? 0 : 1;
+        }
         uint32_t step = 0;
         if (use_transport) std::puts("Test production BF16 collectives on SimMesh and check each rank against the CPU oracle");
         if (fp32_attention) std::puts("TP5 attention projection and transport use FP32, rounded after rank reduction");

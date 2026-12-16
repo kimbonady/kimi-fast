@@ -157,4 +157,63 @@ cudaError_t launch_target_dense_root_partial(
                                   1u, width, nullptr, 1u, nullptr, stream) ? cudaSuccess : cudaErrorInvalidValue;
 }
 
+cudaError_t launch_target_mla_root_prepare(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    const RootMlaScratch& scratch, cudaStream_t stream)
+{
+    if ((world != 5u && world != 6u) || rank >= world || !layer.is_mla || !layer.q_norm ||
+        !layer.kv_b_bf16 || !norm_fp8 || !norm_scale || !scratch.qa_fp8 || !scratch.qa_scale ||
+        !scratch.q_abs || !scratch.q_rope ||
+        (layer.wuk_stride_rows != 128u && layer.wuk_stride_rows != 256u)) return cudaErrorInvalidValue;
+    const uint32_t heads = shards::packed_attention_heads(world, rank);
+    const Fp8Seg input[] = {
+        {layer.w_qa, layer.s_qa, scratch.qa, 1536u},
+        {layer.w_kva, layer.s_kva, scratch.kva, KIMI_KV_LATENT + KIMI_ROPE_DIM},
+        {layer.w_g, layer.s_g, scratch.gate, heads * KIMI_HEAD_DIM},
+        {layer.w_idx_wk, layer.s_idx_wk, scratch.index_k, KIMI_IDX_DIM},
+        {layer.w_idx_w, layer.s_idx_w, scratch.index_w, KIMI_IDX_HEADS},
+    };
+    const Fp8Seg query[] = {
+        {layer.w_qb, layer.s_qb, scratch.qb, heads * (KIMI_HEAD_DIM + KIMI_ROPE_DIM)},
+        {layer.w_idx_wq, layer.s_idx_wq, scratch.index_q, KIMI_IDX_HEADS * KIMI_IDX_DIM},
+    };
+    if (!launch_mxfp8_gemv_multi(norm_fp8, norm_scale, input, 5u, KIMI_HIDDEN, nullptr, 1u, nullptr, stream)) {
+        return cudaErrorInvalidValue;
+    }
+    launch_rms_norm_quant(scratch.qa, layer.q_norm, nullptr, scratch.qa_fp8, scratch.qa_scale, 1536u, nullptr, 1u, stream);
+    if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
+    if (!launch_mxfp8_gemv_multi(scratch.qa_fp8, scratch.qa_scale, query, 2u, 1536u, nullptr, 1u, nullptr, stream)) {
+        return cudaErrorInvalidValue;
+    }
+    if (world == 5u) {
+        return launch_mla_tp5_absorb_q(scratch.qb, layer.kv_b_bf16, scratch.q_abs, scratch.q_rope,
+                                        1u, rank, layer.wuk_stride_rows, stream);
+    }
+    launch_mla_absorb_q(scratch.qb, layer.kv_b_bf16, scratch.q_abs, scratch.q_rope, nullptr, 1u, stream,
+                       layer.wuk_stride_rows);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t launch_target_mla_root_partial_fp32(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank, const __nv_bfloat16* latent,
+    const RootMlaScratch& scratch, float* partial, cudaStream_t stream)
+{
+    if ((world != 5u && world != 6u) || rank >= world || !layer.is_mla || !layer.wuv_packed ||
+        !layer.w_o || !layer.s_o || !latent || !scratch.gate || !scratch.output_fp8 ||
+        !scratch.output_scale || !partial) return cudaErrorInvalidValue;
+    if (world == 5u) {
+        const auto status = launch_mla_tp5_unabsorb_v(latent, layer.wuv_packed, scratch.gate, scratch.output,
+                                                     scratch.output_fp8, scratch.output_scale, 1u, rank, stream);
+        if (status != cudaSuccess) return status;
+    } else {
+        launch_mla_unabsorb_v_coalesced_state(latent, layer.wuv_packed, scratch.gate, scratch.output,
+                                             scratch.output_fp8, scratch.output_scale, nullptr, 1u, stream);
+        if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
+    }
+    const uint32_t width = shards::packed_attention_heads(world, rank) * KIMI_HEAD_DIM;
+    return launch_mxfp8_gemv_root_fp32(scratch.output_fp8, scratch.output_scale, layer.w_o, layer.s_o,
+                                      KIMI_HIDDEN, width, partial, stream);
+}
+
 }  // namespace kimi
