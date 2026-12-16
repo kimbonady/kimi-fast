@@ -38,7 +38,10 @@ kimi_pack_compact: kimi_pack_compact_main.cpp libkimi_pack_v6.a $(PACK_HDRS)
 test_pack_v6: test_pack_v6.cu libkimi_pack_v6.a $(PACK_HDRS)
 	$(NVCC) $(NVFLAGS) $< libkimi_pack_v6.a -o $@ $(LDFLAGS)
 
+test_tp5_routed_layer: test_tp5_routed_layer.cpp kimi_packer_v6.o kimi_pack_compact.o kimi_routed_expert_shard.o
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 clean:
-	rm -f *.o libkimi_pack_v6.a kimi_pack_v6 kimi_pack_compact test_pack_v6
+	rm -f *.o libkimi_pack_v6.a kimi_pack_v6 kimi_pack_compact test_pack_v6 test_tp5_routed_layer
 
 .PHONY: all clean

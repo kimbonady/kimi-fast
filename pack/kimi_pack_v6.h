@@ -542,4 +542,9 @@ bool compact_pack_v6(const std::string& src_path, const std::string& dst_path,
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
                      std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx);
 
+// Read one routed layer of a full-scale experimental TP5 pack into host memory for a layer test.
+// The header, manifest and selected layer payload must pass XXH64. A failed read leaves output untouched.
+bool read_tp5_full_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
+                            std::vector<uint8_t>& output, std::string& why);
+
 }  // namespace kimi_v6
