@@ -20,7 +20,7 @@ namespace {
 
 constexpr uint32_t ranks = 5u;
 constexpr uint32_t context_limit = 524288u;
-constexpr uint64_t boot_protocol = 0x32544F4F42355054ull; // TP5BOOT2
+constexpr uint64_t boot_protocol = 0x33544F4F42355054ull; // TP5BOOT3
 constexpr uint32_t ctrl_save_prefix = 32u;
 constexpr uint32_t ctrl_restore_prefix = 33u;
 
@@ -74,18 +74,22 @@ struct KimiFastHandle {
                (start == 0u || start == decoder->length());
     }
 
-    KimiFastStatus consume(const uint32_t* tokens, uint32_t count, uint32_t start, uint32_t& output) {
+    KimiFastStatus consume(const uint32_t* tokens, uint32_t count, uint32_t start,
+                           bool sample, uint32_t& output) {
         if (start == 0u) {
             const auto status = decoder->reset();
             if (status != KIMI_FAST_OK) return status;
             pending_commit = false;
             prefix.clear();
         }
-        for (uint32_t i = 0u; i + 1u < count; ++i) {
+        const uint32_t ingest_count = sample ? count - 1u : count;
+        for (uint32_t i = 0u; i < ingest_count; ++i) {
             const auto status = decoder->ingest(tokens[i], stream);
             if (status != KIMI_FAST_OK) return status;
         }
-        return decoder->decode(tokens[count - 1u], output, stream);
+        if (sample) return decoder->decode(tokens[count - 1u], output, stream);
+        output = UINT32_MAX;
+        return KIMI_FAST_OK;
     }
 
     bool agree_boot(uint32_t count) const {
@@ -225,15 +229,24 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* caps) {
     return KIMI_BATCH_OK;
 }
 
+KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
+                                                uint32_t count, uint32_t start, uint32_t remaining,
+                                                uint32_t* next_token) {
+    if (!h || !h->ready || h->rank != 0u || seq_id != 0u || !next_token ||
+        remaining < count || !h->acquire(start, remaining) ||
+        !valid_tokens(tokens, count)) return KIMI_FAST_ERR_INVALID_ARG;
+    const bool sample = remaining == count;
+    const CtrlCmd cmd{sample ? CTRL_PREFILL : CTRL_PREFILL_REMAINING, 0u, count, start};
+    if (!kimi_comm_v5_bcast_ctrl(h->comm, &cmd, sizeof(cmd)) ||
+        (!sample && !kimi_comm_v5_bcast_ctrl(h->comm, &remaining, sizeof(remaining))) ||
+        !kimi_comm_v5_bcast_ctrl(h->comm, tokens, size_t(count) * sizeof(uint32_t))) return h->abort(KIMI_FAST_ERR_RDMA);
+    const auto status = h->consume(tokens, count, start, sample, *next_token);
+    return status == KIMI_FAST_OK ? status : h->abort(status);
+}
+
 KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
                                        uint32_t count, uint32_t start, uint32_t* next_token) {
-    if (!h || !h->ready || h->rank != 0u || seq_id != 0u || !next_token ||
-        !h->acquire(start, count) || !valid_tokens(tokens, count)) return KIMI_FAST_ERR_INVALID_ARG;
-    const CtrlCmd cmd{CTRL_PREFILL, 0u, count, start};
-    if (!kimi_comm_v5_bcast_ctrl(h->comm, &cmd, sizeof(cmd)) ||
-        !kimi_comm_v5_bcast_ctrl(h->comm, tokens, size_t(count) * sizeof(uint32_t))) return h->abort(KIMI_FAST_ERR_RDMA);
-    const auto status = h->consume(tokens, count, start, *next_token);
-    return status == KIMI_FAST_OK ? status : h->abort(status);
+    return kimi_fast_prefill_chunk_remaining(h, seq_id, tokens, count, start, count, next_token);
 }
 
 KimiFastStatus kimi_fast_single_lookup_prefix(KimiFastHandle* h, const uint32_t* tokens, uint32_t count,
@@ -301,11 +314,19 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
         if (cmd.seq_id) return h->abort(KIMI_FAST_ERR_FORMAT);
         uint32_t next_token = 0u;
         KimiFastStatus status = KIMI_FAST_ERR_INVALID_ARG;
-        if (cmd.op == CTRL_PREFILL && h->acquire(cmd.start_pos, cmd.count)) {
+        if (cmd.op == CTRL_PREFILL || cmd.op == CTRL_PREFILL_REMAINING) {
+            uint32_t remaining = cmd.count;
+            if (cmd.op == CTRL_PREFILL_REMAINING &&
+                !kimi_comm_v5_recv_ctrl(h->comm, &remaining, sizeof(remaining))) return h->abort(KIMI_FAST_ERR_RDMA);
+            if (!cmd.count || remaining < cmd.count || !h->acquire(cmd.start_pos, remaining)) {
+                return h->abort(KIMI_FAST_ERR_FORMAT);
+            }
             if (!kimi_comm_v5_recv_ctrl(h->comm, h->input.data(), size_t(cmd.count) * sizeof(uint32_t))) {
                 return h->abort(KIMI_FAST_ERR_RDMA);
             }
-            if (valid_tokens(h->input.data(), cmd.count)) status = h->consume(h->input.data(), cmd.count, cmd.start_pos, next_token);
+            if (valid_tokens(h->input.data(), cmd.count)) {
+                status = h->consume(h->input.data(), cmd.count, cmd.start_pos, remaining == cmd.count, next_token);
+            }
         } else if (cmd.op == CTRL_VERIFY && cmd.count < KIMI_VOCAB &&
                    cmd.start_pos == h->decoder->length() && cmd.start_pos < h->capacity) {
             status = h->decoder->decode(cmd.count, next_token, h->stream);
@@ -325,6 +346,6 @@ void kimi_fast_free(KimiFastHandle* h) {
     delete h;
 }
 
-const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v2"; }
+const char* kimi_fast_version() { return "libkimi_fast/tp5-target-512k-v3"; }
 
 }  // extern "C"

@@ -4,6 +4,7 @@
         kimi_fast_init_v2;
         kimi_fast_query_caps;
         kimi_fast_prefill_chunk;
+        kimi_fast_prefill_chunk_remaining;
         kimi_fast_single_lookup_prefix;
         kimi_fast_single_save_prefix;
         kimi_fast_step_verify;
