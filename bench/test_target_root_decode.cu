@@ -1,12 +1,14 @@
 #include "../pack/kimi_pack_v6.h"
 #include "../pack/kimi_shard_geometry.h"
 #include "../src/target_root_decode.h"
+#include "../comm/comm_decode_v5.cuh"
 #include "kimi_kernels.cuh"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -147,7 +149,14 @@ struct Scratch {
 };
 
 struct Mesh {
-    explicit Mesh(const std::string& directory, uint32_t size) : world(size) {
+    struct Link {
+        DeviceBuffer<Bf16> partial{KIMI_HIDDEN}, out{KIMI_HIDDEN};
+        cudaStream_t stream{};
+        Link() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create rank stream"); }
+        ~Link() { cudaStreamDestroy(stream); }
+    };
+
+    explicit Mesh(const std::string& directory, uint32_t size, bool use_transport) : world(size) {
         for (uint32_t rank = 0; rank < size; ++rank) {
             const auto path = directory + "/rank" + std::to_string(rank) + ".kimi";
             pack::PackedDenseLayer image;
@@ -161,10 +170,21 @@ struct Mesh {
                 throw std::runtime_error(path + ": replicated layer norms disagree");
             }
         }
+        if (use_transport) {
+            CommV5SimMesh* sim = nullptr;
+            if (kimi_comm_v5_sim_create(world, 256u * 1024u, 0, 22528, &sim) != COMM_V5_OK) {
+                throw std::runtime_error("create SimMesh transport");
+            }
+            transport.reset(sim);
+            for (uint32_t rank = 0u; rank < world; ++rank) links.emplace_back(std::make_unique<Link>());
+        }
     }
 
     uint32_t world;
     std::vector<std::unique_ptr<Rank>> ranks;
+    std::unique_ptr<CommV5SimMesh, decltype(&kimi_comm_v5_sim_destroy)> transport{
+        nullptr, kimi_comm_v5_sim_destroy};
+    std::vector<std::unique_ptr<Link>> links;
 
     Hidden run(Scratch& scratch, const Hidden& row, bool dense_stage) {
         scratch.normalize(row, ranks[0]->layer, dense_stage);
@@ -184,12 +204,49 @@ struct Mesh {
                                                            scratch.stream), "run KDA root projection");
             }
             values.push_back(scratch.download());
+            if (transport) {
+                auto& link = *links[rank];
+                check(cudaMemcpy(link.partial.ptr, scratch.partial.ptr, sizeof(Hidden), cudaMemcpyDeviceToDevice),
+                      "copy local contribution");
+                if (dense_stage) {
+                    check(cudaMemcpy(link.out.ptr, row.data(), sizeof(Hidden), cudaMemcpyHostToDevice),
+                          "upload dense residual");
+                }
+            }
         }
         Hidden result;
         for (uint32_t i = 0u; i < KIMI_HIDDEN; ++i) {
             float value = 0.0f;
             for (const auto& partial : values) value += __bfloat162float(partial[i]);
+            if (transport && dense_stage) value = __bfloat162float(__float2bfloat16_rn(value));
             result[i] = __float2bfloat16_rn(value + (dense_stage ? __bfloat162float(row[i]) : 0.0f));
+        }
+        if (transport) {
+            check(cudaDeviceSynchronize(), "complete rank buffer copies");
+            for (uint32_t rank = 0u; rank < world; ++rank) {
+                const auto mem = kimi_comm_v5_sim_dev_mem(transport.get(), rank);
+                const auto& link = *links[rank];
+                if (dense_stage) {
+                    kimi_comm_v5_ar_bf16_fused_add_residual(&mem, link.partial.ptr, link.out.ptr, KIMI_HIDDEN,
+                        KIMI_HIDDEN, nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, link.stream);
+                } else {
+                    kimi_comm_v5_ar_bf16_fused(&mem, link.partial.ptr, link.out.ptr, KIMI_HIDDEN,
+                        COMM_V5_SLOT_ATTN_AR, nullptr, 0u, link.stream);
+                }
+            }
+            for (uint32_t rank = 0u; rank < world; ++rank) {
+                Hidden actual;
+                const auto& link = *links[rank];
+                check(cudaStreamSynchronize(link.stream), "complete simulated rank reduction");
+                if (kimi_comm_v5_sim_get_error(transport.get(), rank) != COMM_V5_OK) {
+                    throw std::runtime_error("simulated transport failed");
+                }
+                check(cudaMemcpy(actual.data(), link.out.ptr, sizeof(Hidden), cudaMemcpyDeviceToHost),
+                      "read rank output");
+                if (std::memcmp(actual.data(), result.data(), sizeof(result)) != 0) {
+                    throw std::runtime_error("rank output differs from the CPU BF16 reduction oracle");
+                }
+            }
         }
         return result;
     }
@@ -227,12 +284,13 @@ void compare(const char* label, uint32_t step, const Hidden& reference, const Hi
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s TP6_PACK_DIR TP5_PACK_DIR EMBEDDING_ROWS_BF16\n", argv[0]);
+    const bool use_transport = argc == 5 && std::strcmp(argv[4], "--sim-mesh") == 0;
+    if (argc != 4 && !use_transport) {
+        std::fprintf(stderr, "usage: %s TP6_PACK_DIR TP5_PACK_DIR EMBEDDING_ROWS_BF16 [--sim-mesh]\n", argv[0]);
         return 2;
     }
     try {
-        Mesh tp6(argv[1], 6u), tp5(argv[2], 5u);
+        Mesh tp6(argv[1], 6u, use_transport), tp5(argv[2], 5u, use_transport);
         if (tp6.ranks[0]->norm_hashes != tp5.ranks[0]->norm_hashes)
             throw std::runtime_error("TP5 and TP6 replicated layer norms disagree");
         cudaStream_t stream;
@@ -241,6 +299,7 @@ int main(int argc, char** argv) {
         std::ifstream embeddings(argv[3], std::ios::binary);
         if (!embeddings) throw std::runtime_error("unable to open token embeddings");
         uint32_t step = 0;
+        if (use_transport) std::puts("Test production BF16 collectives on SimMesh and check each rank against the CPU oracle");
         Hidden input;
         while (embeddings.read(reinterpret_cast<char*>(input.data()), sizeof(input))) {
             const auto ref_attention = tp6.run(scratch, input, false);
