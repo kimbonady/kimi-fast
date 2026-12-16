@@ -562,6 +562,15 @@ cudaError_t launch_mla_post_in_norms_fused(
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
 
 // Fused v5 coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (supports d_state inside CUDA Graph!)
+// TP5 projections over 24 packed heads, with 19 or 20 live heads by rank.
+cudaError_t launch_mla_tp5_absorb_q(
+    const __nv_bfloat16* qb, const __nv_bfloat16* wuk, __nv_bfloat16* q_abs, __nv_bfloat16* q_rope,
+    uint32_t rows, uint32_t rank, uint32_t wuk_stride_rows, cudaStream_t stream);
+cudaError_t launch_mla_tp5_unabsorb_v(
+    const __nv_bfloat16* latent, const __nv_bfloat162* wuv, const __nv_bfloat16* gate,
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_scales,
+    uint32_t rows, uint32_t rank, cudaStream_t stream);
+
 void launch_mla_unabsorb_v_coalesced_state(
     const __nv_bfloat16* out_latent,      // [M, 16, 512]
     const __nv_bfloat162* wuv_packed,     // [16, 256, 128] bf16x2

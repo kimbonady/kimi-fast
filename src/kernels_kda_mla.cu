@@ -6,6 +6,7 @@
 #include "kimi_ptx.cuh"
 #include "kimi_mla_smem.cuh"
 #include "kimi_mla_key_tiles.cuh"
+#include "kimi_mla_projection.cuh"
 #include "kimi_mla_tc.cuh"
 #include <atomic>
 #if KIMI_AST_TIDE
@@ -1165,47 +1166,6 @@ void kimi_rms_norm_quant_kernel(
     }
 }
 
-// Absorb q_nope[M, 16, 128] @ W_uk[16, 128, 512] -> q_abs[M, 16, 512] + copy q_pe -> q_rope[M, 16, 64]
-// Grid: (16_heads, M), 256 threads (each thread computes 2 latent dims of 512!)
-__global__ __launch_bounds__(256, 2)
-void kimi_mla_absorb_q_kernel(
-    const __nv_bfloat16* __restrict__ q_b_out,  // [M, 16, 192] (128 nope + 64 pe)
-    const __nv_bfloat16* __restrict__ kv_b_w,   // [16, wuk_stride_rows, 512] (first 128 rows = W_uk)
-    __nv_bfloat16* __restrict__ out_q_abs,      // [M, 16, 512]
-    __nv_bfloat16* __restrict__ out_q_pe,       // [M, 16, 64]
-    const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m,
-    uint32_t wuk_stride_rows)
-{
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    uint32_t row = blockIdx.y;
-    uint32_t h   = blockIdx.x;
-    if (row >= M || h >= KIMI_HEADS_TP6) return;
-    pdl_wait();
-    pdl_launch_dependents();
-    uint32_t tid = threadIdx.x;
-
-    __shared__ float sm_qn[KIMI_NOPE_DIM];
-    const __nv_bfloat16* qb = q_b_out + (uint64_t(row) * KIMI_HEADS_TP6 + h) * (KIMI_NOPE_DIM + KIMI_ROPE_DIM);
-    if (tid < KIMI_NOPE_DIM) sm_qn[tid] = __bfloat162float(qb[tid]);
-    if (tid < KIMI_ROPE_DIM) {
-        out_q_pe[(uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_ROPE_DIM + tid] = qb[KIMI_NOPE_DIM + tid];
-    }
-    __syncthreads();
-
-    const __nv_bfloat16* wuk = kv_b_w + uint64_t(h) * (uint64_t(wuk_stride_rows) * KIMI_KV_LATENT);
-    float a0 = 0.0f, a1 = 0.0f;
-    uint32_t d0 = tid * 2u;
-    for (uint32_t i = 0u; i < KIMI_NOPE_DIM; i++) {
-        float qv = sm_qn[i];
-        __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(wuk + uint64_t(i) * KIMI_KV_LATENT + d0);
-        a0 = fmaf(qv, __bfloat162float(w2.x), a0);
-        a1 = fmaf(qv, __bfloat162float(w2.y), a1);
-    }
-    __nv_bfloat16* dst = out_q_abs + (uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT + d0;
-    *reinterpret_cast<uint32_t*>(dst) = f32x2_to_bf16x2(a0, a1);
-}
-
 static std::atomic<int> g_mla_multirow_mode{1};
 
 void set_mla_multirow_enabled(bool enabled) {
@@ -1545,53 +1505,6 @@ void kimi_dsa_k_norm_append_kernel(
     dst[tid] = __float2bfloat16_rn(y);
 }
 
-// Coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (331x faster W_uv, d_state Graph-safe!)
-// Reads wuv_packed[h][lp=0..255][d=0..127] as contiguous 128-thread coalesced 32-bit bf16x2 loads!
-__global__ __launch_bounds__(128, 4)
-void kimi_mla_unabsorb_v_coalesced_state_kernel(
-    const __nv_bfloat16* __restrict__ out_latent,
-    const __nv_bfloat162* __restrict__ wuv_packed,
-    const __nv_bfloat16* __restrict__ g_raw,
-    __nv_bfloat16* __restrict__ out_bf16,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_s,
-    const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m)
-{
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    uint32_t row = blockIdx.y;
-    uint32_t h   = blockIdx.x;
-    if (row >= M || h >= KIMI_HEADS_TP6) return;
-    uint32_t tid = threadIdx.x;   // 0..127
-    uint32_t warp = tid >> 5u, lane = tid & 31u;
-    pdl_wait();
-    pdl_launch_dependents();
-
-    __shared__ float sm_lat[KIMI_KV_LATENT];
-    const __nv_bfloat16* lp = out_latent + (uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT;
-    for (uint32_t i = tid; i < KIMI_KV_LATENT; i += 128u) sm_lat[i] = __bfloat162float(lp[i]);
-    __syncthreads();
-
-    const __nv_bfloat162* wbase = wuv_packed + uint64_t(h) * (256ull * 128ull) + tid;
-    float acc = 0.0f;
-#pragma unroll 8
-    for (uint32_t p = 0u; p < 256u; p++) {
-        __nv_bfloat162 w2 = wbase[uint64_t(p) * 128u];
-        acc = fmaf(sm_lat[p * 2u],      __bfloat162float(w2.x), acc);
-        acc = fmaf(sm_lat[p * 2u + 1u], __bfloat162float(w2.y), acc);
-    }
-    uint32_t ch = h * KIMI_HEAD_DIM + tid;
-    float gs = 1.0f / (1.0f + expf(-__bfloat162float(g_raw[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch])));
-    float y = acc * gs;
-    if (out_bf16) out_bf16[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(y);
-    if (out_q && out_s) {
-        float amax = warp_max_f32(fabsf(y));
-        uint32_t sb = act_scale_ue8m0(amax);
-        out_q[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch] = quant_e4m3_byte(y, sb);
-        if (lane == 0u) out_s[uint64_t(row) * (KIMI_KDA_OUT_TP6 / 32u) + h * 4u + warp] = static_cast<uint8_t>(sb);
-    }
-}
-
 // Multi-row register-reused coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant:
 //   Grid: (16_heads, 4_slices) = 64 CTAs saturating all 48 SMs; 32 threads/CTA (1 warp = 1 exact MXFP8 block).
 //   Preloads up to TILE_M rows of out_latent[r, h, 0..511] via uint4 into SMEM, then streams wuv_packed ONCE
@@ -1748,8 +1661,9 @@ void launch_mla_absorb_q(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel,
-                        q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream,
+                        kimi_mla_absorb_q_kernel<KIMI_HEADS_TP6>,
+                        q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows, KIMI_HEADS_TP6);
 }
 
 void launch_dsa_k_norm_append(
@@ -2107,8 +2021,35 @@ void launch_mla_unabsorb_v_coalesced_state(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_coalesced_state_kernel,
-                        out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream,
+                        kimi_mla_unabsorb_v_coalesced_state_kernel<KIMI_HEADS_TP6>,
+                        out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m, KIMI_HEADS_TP6);
+}
+
+cudaError_t launch_mla_tp5_absorb_q(
+    const __nv_bfloat16* qb, const __nv_bfloat16* wuk, __nv_bfloat16* q_abs, __nv_bfloat16* q_rope,
+    uint32_t rows, uint32_t rank, uint32_t wuk_stride_rows, cudaStream_t stream)
+{
+    const uint32_t heads = shards::attention_heads(5u, rank).count;
+    constexpr uint32_t packed = shards::packed_attention_heads(5u, 0u);
+    if (heads == 0u || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (wuk_stride_rows != 128u && wuk_stride_rows != 256u)) return cudaErrorInvalidValue;
+    return launch_pdl(dim3(packed, rows), dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel<packed>,
+                      qb, wuk, q_abs, q_rope, nullptr, rows, wuk_stride_rows, heads);
+}
+
+cudaError_t launch_mla_tp5_unabsorb_v(
+    const __nv_bfloat16* latent, const __nv_bfloat162* wuv, const __nv_bfloat16* gate,
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_scales,
+    uint32_t rows, uint32_t rank, cudaStream_t stream)
+{
+    const uint32_t heads = shards::attention_heads(5u, rank).count;
+    constexpr uint32_t packed = shards::packed_attention_heads(5u, 0u);
+    if (heads == 0u || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (out_fp8 == nullptr) != (out_scales == nullptr)) return cudaErrorInvalidValue;
+    return launch_pdl(dim3(packed, rows), dim3(128u), 0u, stream,
+                      kimi_mla_unabsorb_v_coalesced_state_kernel<packed>,
+                      latent, wuv, gate, out_bf16, out_fp8, out_scales, nullptr, rows, heads);
 }
 
 #if KIMI_AST_TIDE
