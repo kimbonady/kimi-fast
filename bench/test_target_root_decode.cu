@@ -345,6 +345,50 @@ struct Mesh {
         return result;
     }
 
+    Hidden run_attention_fp32(Scratch& scratch, const Hidden& row) {
+        using FloatHidden = std::array<float, KIMI_HIDDEN>;
+        struct AttentionBuffers {
+            DeviceBuffer<float> local{KIMI_HIDDEN}, sum{KIMI_HIDDEN};
+        };
+        std::vector<std::unique_ptr<AttentionBuffers>> buffers;
+        FloatHidden expected{};
+        scratch.normalize(row, ranks[0]->layer, false);
+        for (uint32_t r = 0u; r < world; ++r) {
+            buffers.emplace_back(std::make_unique<AttentionBuffers>());
+            const auto& d = *ranks[r];
+            const kimi::RootKdaScratch temp{scratch.qkvg.ptr, scratch.fa.ptr, scratch.fb.ptr, scratch.beta.ptr,
+                                            scratch.attn.ptr, scratch.aq.ptr, scratch.as.ptr};
+            check(kimi::launch_target_kda_root_partial_fp32(d.layer, world, r, scratch.nq.ptr, scratch.ns.ptr,
+                      d.history.ptr, d.kda.ptr, temp, buffers[r]->local.ptr, scratch.stream),
+                  "run FP32 KDA root projection");
+            check(cudaStreamSynchronize(scratch.stream), "complete FP32 attention projection");
+            if (!d.layer.is_dense_ffn) capture_kda_inputs(scratch, r);
+            FloatHidden contribution;
+            check(cudaMemcpy(contribution.data(), buffers[r]->local.ptr, sizeof(contribution), cudaMemcpyDeviceToHost),
+                  "read local FP32 attention projection");
+            for (size_t i = 0; i < expected.size(); ++i) expected[i] += contribution[i];
+        }
+        for (uint32_t r = 0u; r < world; ++r) {
+            const auto mem = kimi_comm_v5_sim_dev_mem(transport.get(), r);
+            kimi_comm_v5_ar_f32_plain_fused(&mem, buffers[r]->local.ptr, buffers[r]->sum.ptr, KIMI_HIDDEN,
+                COMM_V5_SLOT_ATTN_AR, nullptr, 0u, links[r]->stream);
+        }
+        Hidden rounded;
+        for (uint32_t r = 0u; r < world; ++r) {
+            check(cudaStreamSynchronize(links[r]->stream), "complete FP32 attention reduction");
+            if (kimi_comm_v5_sim_get_error(transport.get(), r) != COMM_V5_OK) {
+                throw std::runtime_error("simulated FP32 attention transport failed");
+            }
+            FloatHidden actual;
+            check(cudaMemcpy(actual.data(), buffers[r]->sum.ptr, sizeof(actual), cudaMemcpyDeviceToHost), "read FP32 reduction");
+            if (actual != expected) throw std::runtime_error("FP32 attention differs from the CPU rank sum");
+            if (r == 0u) {
+                for (size_t i = 0; i < actual.size(); ++i) rounded[i] = __float2bfloat16_rn(actual[i]);
+            }
+        }
+        return rounded;
+    }
+
     std::vector<float> state_by_head() const {
         std::vector<float> ordered(96u * kStateWidth);
         for (uint32_t rank = 0u; rank < world; ++rank) {
@@ -747,12 +791,14 @@ bool compare(const char* label, uint32_t step, const Hidden& reference, const Hi
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool plan = argc == 6 && std::strcmp(argv[4], "--route-plan") == 0;
-    const bool routed = argc == 6 && std::strcmp(argv[4], "--routed-layer") == 0;
-    const bool use_transport = routed || plan || (argc == 5 && std::strcmp(argv[4], "--sim-mesh") == 0);
-    if (argc != 4 && !use_transport) {
+    const bool fp32_attention = argc > 4 && std::strcmp(argv[argc - 1], "--fp32-attention") == 0;
+    const int mode_argc = argc - int(fp32_attention);
+    const bool plan = mode_argc == 6 && std::strcmp(argv[4], "--route-plan") == 0;
+    const bool routed = mode_argc == 6 && std::strcmp(argv[4], "--routed-layer") == 0;
+    const bool use_transport = routed || plan || (mode_argc == 5 && std::strcmp(argv[4], "--sim-mesh") == 0);
+    if ((mode_argc != 4 || fp32_attention) && !use_transport) {
         std::fprintf(stderr, "usage: %s TP6_PACK_DIR TP5_PACK_DIR EMBEDDING_ROWS_BF16 "
-                             "[--sim-mesh | --route-plan FILE | --routed-layer FIXTURE_DIR]\n", argv[0]);
+                             "[--sim-mesh | --route-plan FILE | --routed-layer FIXTURE_DIR] [--fp32-attention]\n", argv[0]);
         return 2;
     }
     try {
@@ -778,12 +824,14 @@ int main(int argc, char** argv) {
         if (!embeddings) throw std::runtime_error("unable to open token embeddings");
         uint32_t step = 0;
         if (use_transport) std::puts("Test production BF16 collectives on SimMesh and check each rank against the CPU oracle");
+        if (fp32_attention) std::puts("TP5 attention projection and transport use FP32, rounded after rank reduction");
         std::set<uint32_t> selected;
         bool numerical_pass = true;
         Hidden input;
         while (embeddings.read(reinterpret_cast<char*>(input.data()), sizeof(input))) {
             const auto ref_attention = tp6.run(scratch, input, false);
-            const auto actual_attention = tp5.run(scratch, input, false);
+            const auto actual_attention = fp32_attention ? tp5.run_attention_fp32(scratch, input)
+                                                        : tp5.run(scratch, input, false);
             check_kda_state(tp6, tp5, step);
             if (routed) numerical_pass &= compare("attention", step, ref_attention, actual_attention);
             if (layer_idx == 0u) {

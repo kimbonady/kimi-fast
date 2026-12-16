@@ -55,11 +55,11 @@ cudaError_t launch_tp5_embed_gather(
     return cudaSuccess;
 }
 
-cudaError_t launch_target_kda_root_partial(
+static cudaError_t launch_target_kda_root_attention(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,
     const uint8_t* norm_fp8, const uint8_t* norm_scale,
     __nv_bfloat16* conv_history, float* state,
-    const RootKdaScratch& scratch, __nv_bfloat16* partial, cudaStream_t stream)
+    const RootKdaScratch& scratch, cudaStream_t stream)
 {
     if ((world != 5u && world != 6u) || rank >= world || layer.is_mla) return cudaErrorInvalidValue;
     const uint32_t heads = shards::packed_attention_heads(world, rank);
@@ -103,9 +103,36 @@ cudaError_t launch_target_kda_root_partial(
         if (const auto status = cudaPeekAtLastError(); status != cudaSuccess) return status;
     }
 
+    return cudaSuccess;
+}
+
+cudaError_t launch_target_kda_root_partial(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    __nv_bfloat16* conv_history, float* state,
+    const RootKdaScratch& scratch, __nv_bfloat16* partial, cudaStream_t stream)
+{
+    const auto status = launch_target_kda_root_attention(
+        layer, world, rank, norm_fp8, norm_scale, conv_history, state, scratch, stream);
+    if (status != cudaSuccess) return status;
+    const uint32_t width = shards::packed_attention_heads(world, rank) * KIMI_HEAD_DIM;
     const Fp8Seg projection{layer.w_o, layer.s_o, partial, KIMI_HIDDEN};
     return launch_mxfp8_gemv_multi(scratch.output_fp8, scratch.output_scale, &projection,
                                   1u, width, nullptr, 1u, nullptr, stream) ? cudaSuccess : cudaErrorInvalidValue;
+}
+
+cudaError_t launch_target_kda_root_partial_fp32(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    __nv_bfloat16* conv_history, float* state,
+    const RootKdaScratch& scratch, float* partial, cudaStream_t stream)
+{
+    const auto status = launch_target_kda_root_attention(
+        layer, world, rank, norm_fp8, norm_scale, conv_history, state, scratch, stream);
+    if (status != cudaSuccess) return status;
+    const uint32_t width = shards::packed_attention_heads(world, rank) * KIMI_HEAD_DIM;
+    return launch_mxfp8_gemv_root_fp32(scratch.output_fp8, scratch.output_scale, layer.w_o, layer.s_o,
+                                      KIMI_HIDDEN, width, partial, stream);
 }
 
 cudaError_t launch_target_dense_root_partial(

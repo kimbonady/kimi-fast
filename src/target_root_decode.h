@@ -41,6 +41,12 @@ cudaError_t launch_target_kda_root_partial(
     __nv_bfloat16* conv_history, float* state,
     const RootKdaScratch& scratch, __nv_bfloat16* partial, cudaStream_t stream);
 
+cudaError_t launch_target_kda_root_partial_fp32(
+    const LoadedLayer& layer, uint32_t world, uint32_t rank,
+    const uint8_t* norm_fp8, const uint8_t* norm_scale,
+    __nv_bfloat16* conv_history, float* state,
+    const RootKdaScratch& scratch, float* partial, cudaStream_t stream);
+
 cudaError_t launch_target_dense_root_partial(
     const LoadedLayer& layer, uint32_t world, uint32_t rank,
     const uint8_t* norm_fp8, const uint8_t* norm_scale,
