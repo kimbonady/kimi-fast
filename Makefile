@@ -631,6 +631,7 @@ src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh i
 src/engine_decode.o: src/decode_pipeline.cuh src/ast_glint.cuh
 src/engine_decode.o src/engine_batch.o src/engine_api.o src/engine_prefill.o: src/decode_pipeline.h src/decode_pipeline_layout.h
 src/kimi_loader.o: kernels/kda_mla_v5.cuh
+src/kimi_pack_bridge.o: pack/kimi_shard_geometry.h pack/kimi_routed_expert_shard.h
 src/kimi_glp.o: include/kimi_glp.h
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
@@ -697,6 +698,9 @@ build/test_tp5_embeddings: bench/test_tp5_embeddings.cu $(LIB_OBJS) $(ALL_LIBS) 
 
 build/test_target_root_decode: bench/test_target_root_decode.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
+build/test_tp5_pack_boot: bench/test_tp5_pack_boot.cpp $(LIB_OBJS) $(ALL_LIBS) | build
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -lcudart -o $@
 
 # The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm objects.
 SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)

@@ -1605,10 +1605,8 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         if (!pw.begin_section(SEC_SHARED_K2)) return false;
         const auto shared = kimi::shards::shared_channels(opts.world_size, rank);
         const uint32_t shared_blocks = shared.count / kimi::shards::kRoutedUnitChannels;
-        constexpr size_t shared_unit = 56u * 4096u;
-        const size_t shared_code_bytes = shared_blocks * shared_unit;
-        const size_t shared_scale_bytes = 3u * (7168u + shared.count) * sizeof(uint16_t);
-        const size_t SH_BLOB_BYTES = 3u * shared_code_bytes + shared_scale_bytes;
+        const size_t shared_code_bytes = kimi::shards::shared_k2_code_bytes(shared.count);
+        const size_t SH_BLOB_BYTES = kimi::shards::shared_k2_weight_bytes(shared.count);
         std::vector<uint8_t> sh_blob(SH_BLOB_BYTES);
         std::vector<uint8_t> sh_dn_tmp(shared_code_bytes);
 
@@ -1630,7 +1628,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             auto it_sd = f_k2.tensors.find("shared.trellis.down.pmul1x-f16");
             if (it_sg == f_k2.tensors.end() || it_su == f_k2.tensors.end() || it_sd == f_k2.tensors.end()) return false;
 
-            const uint64_t sh_off = uint64_t(shared.first / kimi::shards::kRoutedUnitChannels) * shared_unit;
+            const uint64_t sh_off = kimi::shards::shared_k2_code_bytes(shared.first);
             if (!f_k2.read_range(it_sg->second, sh_off, sh_blob.data(), shared_code_bytes)) return false;
             if (!f_k2.read_range(it_su->second, sh_off, sh_blob.data() + shared_code_bytes, shared_code_bytes)) return false;
             if (!f_k2.read_range(it_sd->second, sh_off, sh_dn_tmp.data(), shared_code_bytes)) return false;

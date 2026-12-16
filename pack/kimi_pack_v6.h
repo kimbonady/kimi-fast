@@ -65,7 +65,7 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 // Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
-static constexpr uint32_t PACK_V6_FLAG_TP5_EXPERIMENT         = 1u << 10; // Experimental layout, rejected by the serving loader
+static constexpr uint32_t PACK_V6_FLAG_TP5_EXPERIMENT         = 1u << 10; // Requires explicit TP5 loader geometry
 static constexpr uint32_t PACK_V6_FLAG_TP5_ROTATED_MOE        = 1u << 11; // MoE stride is in each tensor descriptor
 
 // Special PackV6TensorDesc::layer_idx sentinels
@@ -430,6 +430,9 @@ struct LoadV6Options {
     bool       verify_checksums        = true;
     bool       verify_tensor_hashes    = false;          // Section hashes always verified when verify_checksums=true
     bool       allow_managed_fallback  = false;          // Strict HOST_NUMA VMM by default
+    uint32_t   tp5_rank                = UINT32_MAX;     // Require a TP5 pack for this rank when specified
+    uint32_t   tp5_layers              = 0u;             // Exact requested prefix starting at layer zero
+    bool       metadata_only          = false;          // Validate metadata without mapping or hashing payloads
 };
 
 struct LoadV6Stats {

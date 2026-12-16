@@ -3291,8 +3291,8 @@ cudaError_t launch_tp5_shared_k2_mlp(const __nv_bfloat16* input, const uint8_t* 
                                     float* output, cudaStream_t stream) {
     const uint32_t channels = shards::shared_channels(5u, rank).count;
     const uint32_t blocks = channels / 128u;
-    const size_t codes = size_t(blocks) * 56u * 4096u;
-    const size_t expected = 3u * codes + 3u * (KIMI_HIDDEN + channels) * sizeof(__half);
+    const size_t codes = shards::shared_k2_code_bytes(channels);
+    const size_t expected = shards::shared_k2_weight_bytes(channels);
     if (!input || !weights || !workspace || !output || blocks == 0u || rows == 0u || rows > 16u ||
         weight_bytes != expected || workspace_bytes < tp5_shared_k2_workspace_bytes(rank) ||
         ((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(workspace) |

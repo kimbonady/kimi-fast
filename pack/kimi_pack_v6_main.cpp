@@ -1,6 +1,7 @@
 // kimi_pack_v6_main.cpp — Standalone CLI Tool for Packing & Verifying rank{r}.kimi (ModelManifest v6)
 #include "kimi_pack_v6.h"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,8 @@ static void print_usage(const char* prog) {
         "  --alloc-threads <N>    Parallel VMM slab allocator threads (default: 4)\n"
         "  --verify-tensors       With --verify: also check every per-tensor XXH64 (default: header,\n"
         "                         manifest and section checksums only)\n"
+        "  --metadata-only        With --verify: check header and manifest without mapping CUDA memory\n"
+        "                         For TP5 verification, pass --experimental-tp5, --rank and --num-layers\n"
         "  --ec-mxfp8             [REMOVED] Unsupported; libkimi_fast requires raw L1 MXFP8\n"
         "  --compact-scales       Write lossless CompactExpertScales MoE layers. TP5 writes compact records\n"
         "                         directly. TP6 stages the full layout and converts it. <out> must not exist.\n"
@@ -52,8 +55,8 @@ static uint64_t read_self_rss_mb() {
 }
 
 static int run_verify(const std::string& path, uint32_t io_threads, uint32_t alloc_threads,
-                      bool verify_tensors, bool evict_cache) {
-    if (evict_cache) {
+                      bool verify_tensors, bool metadata_only, const kimi_v6::PackV6Options& requested) {
+    if (!metadata_only) {
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd >= 0) {
 #ifdef POSIX_FADV_DONTNEED
@@ -72,6 +75,11 @@ static int run_verify(const std::string& path, uint32_t io_threads, uint32_t all
     lo.verify_checksums = true;
     lo.verify_tensor_hashes = verify_tensors;
     lo.allow_managed_fallback = false;
+    lo.metadata_only = metadata_only;
+    if (requested.world_size == 5u) {
+        lo.tp5_rank = requested.rank;
+        lo.tp5_layers = requested.num_layers;
+    }
 
     kimi_v6::LoadedPackV6 lp;
     kimi_v6::LoadV6Stats st{};
@@ -81,6 +89,13 @@ static int run_verify(const std::string& path, uint32_t io_threads, uint32_t all
         return 1;
     }
     const auto& h = lp.header;
+    if (metadata_only) {
+        std::printf("[kimi_pack_v6 --verify] Metadata PASS %s: rank=%u/%u layers=%u..%u manifest=%016llx, "
+                    "logical weights=%.3f GiB\n", path.c_str(), h.rank, h.world_size, h.start_layer,
+                    h.start_layer + h.num_layers - 1u, static_cast<unsigned long long>(h.manifest_xxh64),
+                    double(st.logical_bytes) / double(1ull << 30));
+        return 0;
+    }
     double cached_delta_mb = double(st.cached_after_kb - st.cached_before_kb) / 1024.0;
     double avail_delta_mb  = double(st.mem_avail_after_kb - st.mem_avail_before_kb) / 1024.0;
     const char* path_str = st.used_direct_vmm ? "DIRECT_VMM"
@@ -175,12 +190,19 @@ static int pack_compact(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum
     return 0;
 }
 
+static bool read_uint32(const char* text, uint32_t& result) {
+    const auto* end = text + std::strlen(text);
+    const auto read = std::from_chars(text, end, result);
+    return read.ec == std::errc{} && read.ptr == end;
+}
+
 int main(int argc, char** argv) {
     kimi_v6::PackV6Options opts;
     std::string verify_path;
     uint32_t verify_threads = 4u;
     uint32_t alloc_threads = 4u;
     bool verify_tensors = false;
+    bool metadata_only = false;
     bool threads_explicit = false;
     bool compact_expert_scales = false;
 
@@ -194,7 +216,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             opts.out_path = argv[++i];
         } else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
-            opts.rank = static_cast<uint32_t>(std::atoi(argv[++i]));
+            if (!read_uint32(argv[++i], opts.rank)) { print_usage(argv[0]); return 1; }
         } else if (std::strcmp(argv[i], "--experimental-tp5") == 0) {
             opts.world_size = 5u;
         } else if (std::strcmp(argv[i], "--rotate-tp5-moe") == 0) {
@@ -202,7 +224,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--start-layer") == 0 && i + 1 < argc) {
             opts.start_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--num-layers") == 0 && i + 1 < argc) {
-            opts.num_layers = static_cast<uint32_t>(std::atoi(argv[++i]));
+            if (!read_uint32(argv[++i], opts.num_layers)) { print_usage(argv[0]); return 1; }
         } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             uint32_t n = static_cast<uint32_t>(std::atoi(argv[++i]));
             opts.num_threads = n;
@@ -212,6 +234,8 @@ int main(int argc, char** argv) {
             alloc_threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--verify-tensors") == 0) {
             verify_tensors = true;
+        } else if (std::strcmp(argv[i], "--metadata-only") == 0) {
+            metadata_only = true;
         } else if (std::strcmp(argv[i], "--ec-mxfp8") == 0) {
             std::fprintf(stderr,
                 "[kimi_pack_v6] ERROR: --ec-mxfp8 has been removed because libkimi_fast requires raw L1 MXFP8 shards.\n"
@@ -235,9 +259,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (metadata_only && (verify_path.empty() || verify_tensors)) {
+        std::fprintf(stderr, "--metadata-only requires --verify and excludes --verify-tensors\n");
+        return 1;
+    }
     if (!verify_path.empty()) {
         return run_verify(verify_path, threads_explicit ? verify_threads : 4u,
-                          alloc_threads, verify_tensors, true);
+                          alloc_threads, verify_tensors, metadata_only, opts);
     }
 
     if (opts.model_dir.empty() || opts.out_path.empty()) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace kimi::shards {
@@ -70,6 +71,14 @@ constexpr uint32_t packed_dense_channels(uint32_t world, uint32_t rank) {
 
 constexpr Range shared_channels(uint32_t world, uint32_t rank) {
     return distribute(6144u / kRoutedUnitChannels, world, rank, kRoutedUnitChannels);
+}
+
+constexpr size_t shared_k2_code_bytes(uint32_t channels) {
+    return size_t(channels / kRoutedUnitChannels) * 56u * 4096u;
+}
+
+constexpr size_t shared_k2_weight_bytes(uint32_t channels) {
+    return 3u * (shared_k2_code_bytes(channels) + (7168u + channels) * sizeof(uint16_t));
 }
 
 constexpr Range routed_down_rows(uint32_t world, uint32_t rank) {

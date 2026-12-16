@@ -356,7 +356,8 @@ constexpr uint64_t kBlobAlign = 256u;
 
 // Binding check of one compact MoE tensor (bridge, kimi_pack_compact --verify): 256 B aligned section offset and
 // base address, then validate_compact_layer. Nothing is read from a misaligned blob.
-inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_section, std::string* err) {
+inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_section, std::string* err,
+                               size_t stride = kCompactStride, size_t codes = kScalesOff) {
     if ((offset_in_section % kBlobAlign) != 0u) {
         if (err) *err = "compact MoE tensor section offset is not 256 B aligned";
         return false;
@@ -365,7 +366,7 @@ inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_
         if (err) *err = "compact MoE tensor base address is not 256 B aligned";
         return false;
     }
-    return validate_compact_layer(compact_layer, err);
+    return validate_compact_layer(compact_layer, err, stride, codes);
 }
 
 // Compacts one full layer (kFullLayerBytes) into `out` (kCompactLayerBytes, must not alias). Fails closed,
